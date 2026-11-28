@@ -59,6 +59,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+centaur-codemode-protocol = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tower.workspace = true
 

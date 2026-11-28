@@ -2259,7 +2259,7 @@ stored, so it cannot be returned again.
 |---|---|---|
 | `GET` | `/api/v1/console/api_clients` | Every client, unpaginated, by creation order (`meta.total`). |
 | `GET` | `/api/v1/console/api_clients/:id` | One client. |
-| `POST` | `/api/v1/console/api_clients` | `{"data": {"name", "scopes": [...], "principal"}}`. `scopes` is a subset of `sessions:read` and `sessions:write`; blank entries are dropped and at least one is required. The optional `principal` (oid or foreign ID) is attached as the default; if it matches nothing, returns `422` with `details.base = ["No principal matches \"x\"."]` and creates nothing. Returns `201` with `secret`. |
+| `POST` | `/api/v1/console/api_clients` | `{"data": {"name", "scopes": [...], "principal"}}`. `scopes` is a subset of `sessions:read`, `sessions:write`, and `devbox:proxy_token`; blank entries are dropped and at least one is required. The optional `principal` (oid or foreign ID) is attached as the default; if it matches nothing, returns `422` with `details.base = ["No principal matches \"x\"."]` and creates nothing. Returns `201` with `secret`. |
 | `PUT`/`PATCH` | `/api/v1/console/api_clients/:id` | Update `name` and/or `scopes`; omitted fields are kept. Never changes the secret. |
 | `DELETE` | `/api/v1/console/api_clients/:id` | Delete the client and its principal links. Returns `204`. |
 | `POST` | `/api/v1/console/api_clients/:id/rotate_secret` | Issue a new secret; the previous secret and its access tokens stop working immediately. Returns the client with `secret`. |

@@ -122,7 +122,35 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "ssh": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "workspace": { "type": "string", "minLength": 1 }
+          }
+        },
+        "tenancy": {
+          "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecretName": { "type": "string" },
+            "replicaCount": { "type": "integer", "minimum": 0 },
+            "resources": { "type": "object" },
+            "ingressSources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "namespace": { "type": "string" },
+                  "namespaceSelector": { "type": "object" },
+                  "podSelector": { "type": "object" }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "toolServer": {

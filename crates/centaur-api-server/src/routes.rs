@@ -57,7 +57,8 @@ use crate::{
         AppendMessagesRequest, AppendMessagesResponse, CreateSessionRequest, CreateSessionResponse,
         DiscordThreadContext, EmitWorkflowEventRequest, EventsQuery, ExecuteSessionRequest,
         ExecuteSessionResponse, GithubThreadContext, InterruptSessionExecutionRequest,
-        InterruptSessionExecutionResponse, LinearThreadContext, ListWorkflowRunsQuery,
+        InterruptSessionExecutionResponse, IssueDevboxProxyTokenRequest,
+        IssueDevboxProxyTokenResponse, LinearThreadContext, ListWorkflowRunsQuery,
         MattermostThreadContext, OnHarnessConflict, SessionContextResponse, SessionSseEvent,
         SlackThreadContext, stream_error_sse,
     },
@@ -319,6 +320,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             "/api/sandboxes/drain",
             post(drain_sandboxes),
             [(Method::POST, Capability::SandboxesDrain)],
+        )
+        .methods(
+            "/api/devbox/proxy-token",
+            post(issue_devbox_proxy_token),
+            [(Method::POST, Capability::DevboxProxyToken)],
         )
         .methods(
             "/api/slack/external-team-ids",
@@ -870,6 +876,52 @@ async fn drain_sandboxes(
         "busy": report.busy,
         "failed": failed,
     })))
+}
+
+/// Mints a short-lived Ed25519 tenancy iron-proxy token for an external devbox
+/// acting under `principal` (and optional `requester`). API clients may only
+/// mint tokens for principals attached to them (defaulting to their default
+/// principal when omitted).
+async fn issue_devbox_proxy_token(
+    State(state): State<AppState>,
+    api_client: Option<Extension<ApiClientContext>>,
+    Json(payload): Json<IssueDevboxProxyTokenRequest>,
+) -> Result<Json<IssueDevboxProxyTokenResponse>, ApiError> {
+    let runtime = state.runtime()?;
+    let (principal, requester) = if let Some(Extension(client)) = api_client {
+        let attached = client.principals(&state.console_db()?).await?;
+        let principal = select_principal(&attached, payload.principal.as_deref(), None)?;
+        let requester = match payload.requester.as_deref() {
+            Some(requested) => Some(select_principal(&attached, Some(requested), None)?),
+            None => None,
+        };
+        (principal, requester)
+    } else {
+        let principal = payload
+            .principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ApiError::BadRequest("principal is required".to_owned()))?
+            .to_owned();
+        (principal, payload.requester)
+    };
+    let devbox_id = payload.devbox_id.as_deref().unwrap_or("default");
+    let Some((token, claims)) = runtime
+        .issue_devbox_proxy_token(&principal, requester.as_deref(), devbox_id)
+        .await?
+    else {
+        return Err(ApiError::ServiceUnavailable(
+            "devbox proxy tokens are not configured (set CENTAUR_CODEMODE_TOKEN_SIGNING_KEY)"
+                .to_owned(),
+        ));
+    };
+    Ok(Json(IssueDevboxProxyTokenResponse {
+        token,
+        expires_at: claims.exp,
+        principal: claims.sub,
+        requester: claims.requester,
+    }))
 }
 
 /// Pauses a session's sandbox now, as its idle timeout would; the next turn

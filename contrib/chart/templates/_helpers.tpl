@@ -427,8 +427,20 @@ config, services/iron-proxy/iron-proxy-tenancy.yaml).
 {{- include "centaur.componentName" (dict "root" . "component" "codemode-iron-proxy") -}}
 {{- end -}}
 
+{{- define "centaur.tenancyIronProxyEnabled" -}}
+{{- if or .Values.codemode.executor.enabled (and .Values.ironProxy.tenancy .Values.ironProxy.tenancy.enabled) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "centaur.tenancySecretName" -}}
+{{- $tenancy := .Values.ironProxy.tenancy | default dict -}}
+{{- $name := .Values.codemode.executor.existingSecretName | default ($tenancy.existingSecretName | default "") -}}
+{{- required "codemode.executor.existingSecretName or ironProxy.tenancy.existingSecretName is required when tenancy iron-proxy is enabled" $name -}}
+{{- end -}}
+
 {{- /*
-One env entry from the Code Mode Secret (codemode.executor.existingSecretName).
+One env entry from the tenancy/Code Mode Secret.
 Params: root, name (env var), key (token-signing-key, token-public-key, or
 sync-token).
 */ -}}
@@ -436,6 +448,6 @@ sync-token).
 - name: {{ .name }}
   valueFrom:
     secretKeyRef:
-      name: {{ required "codemode.executor.existingSecretName is required when codemode.executor.enabled=true" .root.Values.codemode.executor.existingSecretName | quote }}
+      name: {{ include "centaur.tenancySecretName" .root | quote }}
       key: {{ .key }}
 {{- end -}}

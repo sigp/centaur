@@ -52,6 +52,8 @@ pub(crate) enum Capability {
     SlackProxy,
     SlackExternalTeamsRead,
     SlackExternalTeamsWrite,
+    /// Minting short-lived tenancy iron-proxy tokens for governed devboxes.
+    DevboxProxyToken,
     // Console session API.
     ConsoleRead,
     ConsolePending,
@@ -71,7 +73,7 @@ pub(crate) enum Capability {
 impl Capability {
     /// Every capability the static admin key holds. It deliberately excludes
     /// the Console session, operator, sandbox, and Slack proxy surfaces.
-    pub(crate) const API_RS: [Self; 10] = [
+    pub(crate) const API_RS: [Self; 11] = [
         Self::SessionsRead,
         Self::SessionsWrite,
         Self::SessionsSandboxRelease,
@@ -82,6 +84,7 @@ impl Capability {
         Self::WorkflowsActions,
         Self::SlackExternalTeamsRead,
         Self::SlackExternalTeamsWrite,
+        Self::DevboxProxyToken,
     ];
 
     /// The capabilities an API client OAuth scope grants.
@@ -89,6 +92,7 @@ impl Capability {
         match scope {
             "sessions:read" => &[Self::SessionsRead],
             "sessions:write" => &[Self::SessionsWrite, Self::SessionsSandboxRelease],
+            "devbox:proxy_token" => &[Self::DevboxProxyToken],
             _ => &[],
         }
     }
@@ -107,6 +111,7 @@ impl Capability {
             Self::SlackProxy => "slack.proxy",
             Self::SlackExternalTeamsRead => "slack_external_teams.read",
             Self::SlackExternalTeamsWrite => "slack_external_teams.write",
+            Self::DevboxProxyToken => "devbox.proxy_token",
             Self::ConsoleRead => "console.read",
             Self::ConsolePending => "console.pending",
             Self::ConsoleUser => "console.user",
@@ -123,7 +128,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 21] = [
+        const ALL: [Capability; 22] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -135,6 +140,7 @@ impl Capability {
             Capability::SlackProxy,
             Capability::SlackExternalTeamsRead,
             Capability::SlackExternalTeamsWrite,
+            Capability::DevboxProxyToken,
             Capability::ConsoleRead,
             Capability::ConsolePending,
             Capability::ConsoleUser,
@@ -198,7 +204,8 @@ impl Capability {
             | Self::WorkflowsActions
             | Self::SlackProxy
             | Self::SlackExternalTeamsRead
-            | Self::SlackExternalTeamsWrite => Surface::ApiRs,
+            | Self::SlackExternalTeamsWrite
+            | Self::DevboxProxyToken => Surface::ApiRs,
         }
     }
 }

@@ -111,9 +111,9 @@ spec:
               value: info
             - name: CENTAUR_SSH_TARGETS
               value: {{ .Values.proxySync.sshTargets | toJson | quote }}
-{{- if .Values.codemode.executor.enabled }}
-            # Code Mode principal config for the tenancy iron-proxy: the sync
-            # token authenticates the proxy, the public key verifies the turn
+{{- if include "centaur.tenancyIronProxyEnabled" . }}
+            # Principal config for the tenancy iron-proxy: the sync token
+            # authenticates the proxy, the public key verifies the tenant
             # token it forwards.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_SYNC_TOKEN" "key" "sync-token") | indent 12 }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
@@ -151,8 +151,8 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
-{{- if .Values.codemode.executor.enabled }}
-        # The Code Mode tenancy iron-proxy fetches turn principal configuration.
+{{- if include "centaur.tenancyIronProxyEnabled" . }}
+        # The tenancy iron-proxy fetches principal configuration for turn and devbox tokens.
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}

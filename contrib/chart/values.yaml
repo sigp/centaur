@@ -44,6 +44,34 @@ ironProxy:
   secretTtl: 10m
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
+  # Outbound remote-ssh through iron-proxy (docs/pages/operate/ssh.mdx).
+  # Requires CENTAUR_SSH_SEED (>=32 bytes) in secretManager.existingSecretName
+  # and allowed destinations in proxySync.sshTargets.
+  ssh:
+    enabled: false
+    workspace: /workspace
+  # Standalone shared tenancy iron-proxy (usable without brain.enabled for
+  # governed external devboxes that mint short-lived tokens via api-rs).
+  tenancy:
+    enabled: false
+    # Existing Secret with token-signing-key, token-public-key, and sync-token.
+    # Falls back to codemode.executor.existingSecretName when unset.
+    existingSecretName: ""
+    replicaCount: 1
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    # Additional callers permitted to reach tenancy iron-proxy on :8080.
+    # Same shape as networkPolicy.apiIngressSources:
+    # [{namespace, podSelector: {matchLabels: ...}}].
+    ingressSources: []
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into

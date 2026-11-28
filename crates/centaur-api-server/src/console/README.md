@@ -103,6 +103,7 @@ when no `Authorization` header is present) the Console session cookie.
 | `workflows.read` / `workflows.write` / `workflows.events` / `workflows.actions` | the workflow, scheduled-task, and Slack-button routes | api-rs |
 | `slack.proxy` | `/api/slack/*`, scoped by the sandbox token's channel lists | api-rs |
 | `slack_external_teams.read` / `.write` | the Slack Connect allowlist | api-rs |
+| `devbox.proxy_token` | `POST /api/devbox/proxy-token` (short-lived tenancy `iron-proxy` tokens for governed devboxes) | api-rs |
 | `console.read` | any enabled Console account | Console |
 | `console.pending` | `/me` and `/session`, including pending accounts | Console |
 | `console.user` | skills, scheduled tasks, personal SSH key, integrations for an active user | Console |
