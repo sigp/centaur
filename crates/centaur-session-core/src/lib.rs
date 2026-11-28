@@ -423,7 +423,8 @@ pub enum HarnessType {
     Codex,
     Amp,
     ClaudeCode,
-    Nanocodex,
+    /// Runs in the long-lived `centaur-brain` service instead of a sandbox.
+    Nanocode,
     Hermes,
     Pi,
     Omp,
@@ -1018,8 +1019,8 @@ mod tests {
         assert_eq!(HarnessType::from_str("codex").unwrap(), HarnessType::Codex);
         assert_eq!(HarnessType::from_str("amp").unwrap(), HarnessType::Amp);
         assert_eq!(
-            HarnessType::from_str("nanocodex").unwrap(),
-            HarnessType::Nanocodex
+            HarnessType::from_str("nanocode").unwrap(),
+            HarnessType::Nanocode
         );
         assert_eq!(
             HarnessType::from_str("claudecode").unwrap(),
@@ -1038,10 +1039,21 @@ mod tests {
             serde_json::from_value::<HarnessType>(serde_json::json!("codex")).unwrap(),
             HarnessType::Codex
         );
+        assert_eq!(
+            serde_json::to_value(HarnessType::Nanocode).unwrap(),
+            serde_json::json!("nanocode")
+        );
+        assert_eq!(HarnessType::Nanocode.to_string(), "nanocode");
+        assert_eq!(HarnessType::Nanocode.as_ref(), "nanocode");
+        assert_eq!(
+            serde_json::from_value::<HarnessType>(serde_json::json!("nanocode")).unwrap(),
+            HarnessType::Nanocode
+        );
     }
 
     #[test]
     fn harness_type_rejects_unsupported_values() {
         assert!(HarnessType::from_str("claude-code").is_err());
+        assert!(HarnessType::from_str("nanocodex").is_err());
     }
 }

@@ -1,9 +1,8 @@
 //! The server-rendered OAuth consent flow: `/oauth/:slug/start` and
 //! `/oauth/:slug/callback`.
 //!
-//! Port of `Oauth::FlowsController` and its supporting services. The signed
-//! state and the browser-binding cookie are carried in the same AES-256-GCM
-//! envelope as the Rust Console session cookie, so both halves share one
+//! The signed state and the browser-binding cookie are carried in the same
+//! AES-256-GCM envelope as the Console session cookie, so both halves share one
 //! secret without introducing a second key. The state and cookie are
 //! flow-scoped: the state is bound to the app, user, scopes, nonce, and the
 //! app's provider-config digest, and expires after ten minutes.
@@ -81,8 +80,7 @@ struct PageContext {
     user: ConsoleUser,
 }
 
-/// Runs `ApplicationController`'s `require_login` and `require_active_account`
-/// callbacks in order.
+/// Runs the login and active-account gates in order.
 async fn gate(state: &AppState, headers: &HeaderMap, uri: &Uri) -> Result<PageContext, Response> {
     let Some(config) = state.console_session().cloned() else {
         return Err(crate::ApiError::ServiceUnavailable(
@@ -152,7 +150,7 @@ fn provider_config_digest(config: &Map<String, Value>) -> String {
     hex::encode(sha2::Sha256::digest(json.as_bytes()))
 }
 
-/// Ruby's `Array#|`: first-occurrence order.
+/// Union with first-occurrence order.
 fn union(left: Vec<String>, right: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut result = left;
     for value in right {
@@ -329,7 +327,6 @@ fn authorization_url(
     Some(url.to_string())
 }
 
-/// `Broker::AuthorizationCodeClient#exchange`.
 async fn exchange_code(
     provider: &Provider,
     app: &DbOauthApp,
@@ -487,8 +484,10 @@ async fn exchange_code(
 enum UpsertFailure {
     AccountMismatch,
     Concurrent,
-    SaveFailed,
-    Internal,
+    /// The credential could not be built; the reason is a fixed label.
+    SaveFailed(&'static str),
+    /// A database step failed; carries the stage and the error text.
+    Internal(&'static str, String),
 }
 
 impl From<centaur_console_db::areas::oauth::FlowUpsertError> for UpsertFailure {
@@ -497,7 +496,7 @@ impl From<centaur_console_db::areas::oauth::FlowUpsertError> for UpsertFailure {
         match error {
             FlowUpsertError::AccountMismatch => Self::AccountMismatch,
             FlowUpsertError::UniqueViolation => Self::Concurrent,
-            FlowUpsertError::Console(_) => Self::Internal,
+            FlowUpsertError::Console(error) => Self::Internal("upsert", error.to_string()),
         }
     }
 }
@@ -520,7 +519,8 @@ async fn upsert_credential(
     result: &CodeExchangeResult,
     identity: &Identity,
 ) -> Result<i64, UpsertFailure> {
-    let encryption = OauthEncryption::from_env().ok_or(UpsertFailure::SaveFailed)?;
+    let encryption =
+        OauthEncryption::from_env().ok_or(UpsertFailure::SaveFailed("encryption_unavailable"))?;
     let now = centaur_console_db::timestamp::now();
     let refreshable = provider.refreshable_result(result);
     let scopes = match result.scope.as_ref() {
@@ -546,18 +546,21 @@ async fn upsert_credential(
         provider.foreign_id_subject(&subject)
     );
     if !url_safe(&foreign_id) {
-        return Err(UpsertFailure::SaveFailed);
+        return Err(UpsertFailure::SaveFailed("foreign_id_not_url_safe"));
     }
     let display = display_name(identity);
     let token_endpoint = provider.token_endpoint().unwrap_or_default();
     let name = format!("{} – {}", provider.display_name(), display);
     let external_user_key = random_token(16);
 
-    let mut tx = pool.begin().await.map_err(|_| UpsertFailure::Internal)?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| UpsertFailure::Internal("begin", error.to_string()))?;
     if app.shared {
         lock_oauth_app_row(&mut tx, &app.slug)
             .await
-            .map_err(|_| UpsertFailure::Internal)?;
+            .map_err(|error| UpsertFailure::Internal("lock_app", error.to_string()))?;
         if let Some(first) = first_credential_for_app(&mut tx, app.id).await?
             && first.provider_subject.as_deref() != Some(subject.as_str())
         {
@@ -633,8 +636,10 @@ async fn upsert_credential(
     upsert_wrapping_secret(&mut tx, credential.id, &spec).await?;
     centaur_console_db::areas::reconciliation::apply_for_credential(&mut tx, credential.id)
         .await
-        .map_err(|_| UpsertFailure::Internal)?;
-    tx.commit().await.map_err(|_| UpsertFailure::Internal)?;
+        .map_err(|error| UpsertFailure::Internal("reconcile", error.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|error| UpsertFailure::Internal("commit", error.to_string()))?;
     Ok(credential.id)
 }
 
@@ -736,10 +741,10 @@ pub(super) async fn callback(
         Ok(context) => context,
         Err(response) => return response,
     };
-    // Rails deletes the flow cookie inside `read_and_clear_flow_cookie`, which
-    // runs only after the signed state has been verified: a callback rejected
-    // for a bad state leaves the cookie in place. Mirror that exactly by letting
-    // the inner handler raise the flag where Rails deletes.
+    // The flow cookie is cleared inside `read_and_clear_flow_cookie`, which runs
+    // only after the signed state has been verified: a callback rejected for a
+    // bad state leaves the cookie in place. Let the inner handler raise the flag
+    // at the point of deletion.
     let mut clear_flow = false;
     let mut response =
         match callback_inner(&state, &context, &slug, &query, &headers, &mut clear_flow).await {
@@ -791,7 +796,7 @@ async fn callback_inner(
         ));
     }
 
-    // `read_and_clear_flow_cookie`: the cookie is dropped from here on, even
+    // The cookie is dropped from here on, even
     // when it is missing or fails the nonce check.
     *clear_flow = true;
     let Some(flow) = read_flow_cookie(&context.config, headers) else {
@@ -891,8 +896,8 @@ async fn callback_inner(
     .await
     {
         Ok(credential_id) => {
-            // Rails enqueues `Oauth::EnrichCredentialIdentityJob` here. Its
-            // failure must never fail the connect, so log and continue.
+            // Identity enrichment runs here. Its failure must never fail the
+            // connect, so log and continue.
             if app.provider == SLACK_KEY
                 && let Err(error) = super::enrich::enrich_after_connect(&pool, credential_id).await
             {
@@ -919,13 +924,11 @@ async fn callback_inner(
                 "Another consent for this account is in progress. Try again.",
             ));
         }
-        Err(UpsertFailure::SaveFailed | UpsertFailure::Internal) => {
-            return Err(result_page(
-                Some(&app),
-                "error",
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Connecting the integration failed while saving the credential.",
-            ));
+        Err(UpsertFailure::SaveFailed(reason)) => {
+            return Err(save_failed(&app, "build", reason));
+        }
+        Err(UpsertFailure::Internal(stage, error)) => {
+            return Err(save_failed(&app, stage, &error));
         }
     }
 
@@ -936,6 +939,24 @@ async fn callback_inner(
         "/console/integrations".to_owned()
     };
     Ok(redirect(&location, &context.config, &next, None))
+}
+
+/// Logs why the credential save failed (the page stays generic) and renders
+/// the error page.
+fn save_failed(app: &DbOauthApp, stage: &str, error: &str) -> Response {
+    tracing::error!(
+        app = %app.slug,
+        provider = %app.provider,
+        stage,
+        error,
+        "OAuth credential save failed"
+    );
+    result_page(
+        Some(app),
+        "error",
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Connecting the integration failed while saving the credential.",
+    )
 }
 
 async fn find_app(pool: &sqlx::PgPool, slug: &str) -> Result<Option<DbOauthApp>, Response> {

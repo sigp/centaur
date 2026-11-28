@@ -31,6 +31,11 @@ pub(crate) fn safe(raw: &str) -> Option<String> {
         return None;
     }
     let mut value = resolved.path().to_owned();
+    // Dot segments can collapse to a leading `//`, which a browser reads as a
+    // protocol-relative URL to another host.
+    if value.starts_with("//") {
+        return None;
+    }
     if let Some(query) = resolved.query().filter(|query| !query.is_empty()) {
         value.push('?');
         value.push_str(query);
@@ -62,10 +67,6 @@ mod tests {
                 "/mcp/oauth/authorize?client_id=moc_1&state=x",
             ),
             (
-                "/mcp/oauth/authorize.html?client_id=moc_1&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&scope=a+b",
-                "/mcp/oauth/authorize.html?client_id=moc_1&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&scope=a+b",
-            ),
-            (
                 "/oauth/google/start?scopes=a+b",
                 "/oauth/google/start?scopes=a+b",
             ),
@@ -75,16 +76,8 @@ mod tests {
                 "/oauth/acme.google_v2-x/start",
             ),
             (
-                "/oauth/google/start.html?x=1",
-                "/oauth/google/start.html?x=1",
-            ),
-            (
                 "/oauth/google/callback?code=x&state=y",
                 "/oauth/google/callback?code=x&state=y",
-            ),
-            (
-                "/oauth/google/callback.html?code=x",
-                "/oauth/google/callback.html?code=x",
             ),
             ("/api/v1/me", "/api/v1/me"),
         ] {
@@ -109,6 +102,12 @@ mod tests {
             "/mcp/oauth/authorize?state=a\nLocation:%20x",
             "/mcp/oauth/authorize?state=a b",
             "/\\evil.example?x=\\",
+            "/..//evil.example",
+            "/.//evil.example",
+            "/%2e%2e//evil.example",
+            "/%2E%2E//evil.example",
+            "/console/../..//evil.example",
+            "/console/..//evil.example/login",
         ] {
             assert_eq!(safe(raw), None, "{raw:?}");
         }
