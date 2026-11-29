@@ -52,13 +52,13 @@ spec:
 {{- include "centaur.podScheduling" (dict "values" .Values.proxySync "indent" 6) }}
       initContainers:
         # proxy-sync reads principals, proxies, and their grants from the Console
-        # database, so wait for the schema the Console worker applies.
+        # database, so wait for the schema api-rs applies.
 {{ include "centaur.consoleDbWait" (dict
   "root" .
   "name" "wait-for-console-schema"
   "database" $console.database.name
   "query" "SELECT to_regclass('public.users') IS NOT NULL"
-  "message" "waiting for the Console schema (Console worker)…") | nindent 8 }}
+  "message" "waiting for the Console schema (api-rs)…") | nindent 8 }}
       containers:
         - name: proxy-sync
           image: {{ printf "%s:%s" .Values.proxySync.image.repository .Values.proxySync.image.tag | quote }}
@@ -94,9 +94,9 @@ spec:
               value: {{ include "centaur.consoleUrl" . | quote }}
             # Proxies inject the sandbox token into requests to these hosts in
             # addition to CENTAUR_API_URL's and CENTAUR_CONSOLE_URL's. The
-            # compatibility Console Service also routes to api-rs, and sandboxes
-            # created before the Console moved there still call it by that name,
-            # so it needs the token too.
+            # compatibility Console Service also routes to api-rs, and connectors
+            # and tools default to it when CENTAUR_CONSOLE_URL is unset, so it
+            # needs the token too.
 {{- $proxyHosts := list (include "centaur.consoleName" .) }}
 {{- if $companyContext.enabled }}
 {{- $proxyHosts = append $proxyHosts (include "centaur.componentName" (dict "root" . "component" "company-context")) }}
@@ -111,6 +111,13 @@ spec:
               value: info
             - name: CENTAUR_SSH_TARGETS
               value: {{ .Values.proxySync.sshTargets | toJson | quote }}
+{{- if include "centaur.tenancyIronProxyEnabled" . }}
+            # Principal config for the tenancy iron-proxy: the sync token
+            # authenticates the proxy, the public key verifies the tenant
+            # token it forwards.
+{{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_SYNC_TOKEN" "key" "sync-token") | indent 12 }}
+{{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.proxySync.port }}
@@ -144,6 +151,12 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
+{{- if include "centaur.tenancyIronProxyEnabled" . }}
+        # The tenancy iron-proxy fetches principal configuration for turn and devbox tokens.
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
+{{- end }}
 {{- range .Values.networkPolicy.apiIngressSourceNamespaces }}
         - namespaceSelector:
             matchLabels:

@@ -20,10 +20,18 @@ include `ssh` to expose this tool.
 ## Deployment
 
 Deploy Console's database migrations before proxy-sync. SSH needs iron-proxy
-0.56.0 or newer and is disabled by default. Configure api-rs with:
+0.56.0 or newer and is disabled by default. Enable it in Helm:
 
-- `KUBERNETES_IRON_PROXY_SSH_ENABLED=true`
-- `KUBERNETES_IRON_PROXY_SSH_WORKSPACE=/workspace`
+```yaml
+ironProxy:
+  ssh:
+    enabled: true
+    workspace: /workspace
+```
+
+Or configure api-rs directly with `KUBERNETES_IRON_PROXY_SSH_ENABLED=true` and
+`KUBERNETES_IRON_PROXY_SSH_WORKSPACE=/workspace`. In both cases provide:
+
 - `CENTAUR_SSH_SEED`, a stable secret of at least 32 bytes. Add it to the
   infrastructure Secret api-rs already loads (`secretManager.existingSecretName`,
   `centaur-infra-env` by default). api-rs refuses to start with SSH enabled and no

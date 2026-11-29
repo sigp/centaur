@@ -61,6 +61,26 @@ if [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
     export CENTAUR_PERSISTENT_STATE=1
 fi
 
+# ── Browser trust store (Chrome / Electron read ~/.pki/nssdb, not SSL_CERT_FILE) ─
+# iron-proxy intercepts outbound TLS with its release CA. Importing that CA into
+# the user's NSS database keeps TLS verification enabled for agent-browser and
+# Chromium-based tools instead of failing every HTTPS navigation (issue #1802).
+_centaur_proxy_ca=""
+if [ -r "/firewall-certs/ca-cert.pem" ]; then
+    _centaur_proxy_ca="/firewall-certs/ca-cert.pem"
+elif [ -n "${SSL_CERT_FILE:-}" ] && [ -r "$SSL_CERT_FILE" ]; then
+    _centaur_proxy_ca="$SSL_CERT_FILE"
+fi
+if [ -n "$_centaur_proxy_ca" ] && command -v certutil >/dev/null 2>&1; then
+    mkdir -p "$HOME_DIR/.pki/nssdb"
+    certutil -d "sql:$HOME_DIR/.pki/nssdb" -N --empty-password 2>/dev/null || true
+    certutil -d "sql:$HOME_DIR/.pki/nssdb" -D -n "iron-proxy CA" 2>/dev/null || true
+    if ! certutil -d "sql:$HOME_DIR/.pki/nssdb" -A -t "C,," -n "iron-proxy CA" -i "$_centaur_proxy_ca" 2>/dev/null; then
+        echo "warning: failed to import proxy CA into $HOME_DIR/.pki/nssdb" >&2
+    fi
+fi
+unset _centaur_proxy_ca
+
 # ── Deployment guidance for the agent's prompt ────────────────────────────────
 # The chart passes overlay.systemPrompt as CENTAUR_AGENTS_OVERLAY;
 # compose-system-prompt appends ~/AGENTS_OVERLAY.md right after the root prompt.

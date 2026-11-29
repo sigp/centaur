@@ -28,8 +28,6 @@
       "type": "object",
       "properties": {
         "publicUrl": { "type": "string" },
-        "sentryDsn": { "type": "string" },
-        "railsEnv": { "type": "string" },
         "oktaOauth": {
           "type": "object",
           "properties": {
@@ -45,14 +43,6 @@
           "type": "object",
           "properties": {
             "enabled": { "type": "boolean" }
-          }
-        },
-        "image": {
-          "type": "object",
-          "properties": {
-            "repository": { "type": "string" },
-            "tag": { "type": "string" },
-            "pullPolicy": { "type": "string" }
           }
         },
         "database": {
@@ -83,16 +73,7 @@
             "host": { "type": "string" },
             "tls": { "type": "array" }
           }
-        },
-        "worker": {
-          "allOf": [{ "$ref": "#/definitions/podScheduling" }],
-          "type": "object",
-          "properties": {
-            "replicaCount": { "type": "integer" },
-            "resources": { "type": "object" }
-          }
-        },
-        "resources": { "type": "object" }
+        }
       }
     }
   },
@@ -141,7 +122,35 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "ssh": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "workspace": { "type": "string", "minLength": 1 }
+          }
+        },
+        "tenancy": {
+          "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecretName": { "type": "string" },
+            "replicaCount": { "type": "integer", "minimum": 0 },
+            "resources": { "type": "object" },
+            "ingressSources": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "namespace": { "type": "string" },
+                  "namespaceSelector": { "type": "object" },
+                  "podSelector": { "type": "object" }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "toolServer": {
@@ -291,6 +300,24 @@
           "properties": {
             "repository": { "type": "string" },
             "tag": { "type": "string" }
+          }
+        },
+        "executor": {
+          "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingSecretName": { "type": "string" },
+            "replicaCount": { "type": "integer", "minimum": 0 },
+            "resources": { "type": "object" },
+            "ironProxy": {
+              "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+              "type": "object",
+              "properties": {
+                "replicaCount": { "type": "integer", "minimum": 0 },
+                "resources": { "type": "object" }
+              }
+            }
           }
         }
       }
@@ -445,6 +472,36 @@
         }
       }
     },
+    "brain": {
+      "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "defaultModel": { "type": "string" },
+        "defaultThinking": { "type": "string" },
+        "openaiBaseUrl": { "type": "string" },
+        "trustReleaseCa": { "type": "boolean" },
+        "databaseUrl": {
+          "type": "object",
+          "properties": {
+            "existingSecretName": { "type": "string" },
+            "secretKey": { "type": "string" }
+          }
+        },
+        "extraEnv": { "type": "object" },
+        "resources": { "type": "object" },
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "pullPolicy": { "type": "string" }
+          }
+        }
+      }
+    },
     "apiRs": {
       "allOf": [{ "$ref": "#/definitions/podScheduling" }],
       "type": "object",
@@ -466,7 +523,7 @@
             "properties": {
               "harness": {
                 "type": "string",
-                "enum": ["codex", "amp", "claudecode", "nanocodex", "hermes", "pi", "omp"]
+                "enum": ["codex", "amp", "claudecode", "hermes", "pi", "omp"]
               },
               "repoCache": { "type": "string", "enum": ["all", "public", "none"] },
               "persona": { "type": "string", "minLength": 1 },

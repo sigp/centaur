@@ -292,15 +292,14 @@ async fn console_session_db_login_me_origin_write_and_logout() {
         "forms no longer carry a CSRF token"
     );
 
-    // Rails keeps `require_login` on logout: a signed-out browser is sent back
-    // to the form instead of getting an origin rejection. The port's logout is
-    // `POST /logout`; there is no Rack `_method` override.
+    // Logout keeps the login gate: a signed-out browser is sent back to the
+    // form instead of getting an origin rejection. Logout is `POST /logout`;
+    // there is no `_method` override.
     let response = send(&app, request(Method::POST, "/logout", &[], Body::empty())).await;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/login");
 
-    // HTML forms keep Rails' 422 for a forgery rejection. The port refuses a
-    // missing Origin, where Rails accepts a valid token without one.
+    // HTML forms answer a missing or cross-site Origin with a 422 page.
     let response = send(
         &app,
         request(
@@ -948,6 +947,98 @@ fn sandbox_claims(proxy_id: &str, sandbox_id: &str, principal_id: &str, now: i64
 }
 
 #[tokio::test]
+async fn console_session_db_admin_manages_own_api_keys_from_a_session() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let response = login(&app, &fixture.admin_email, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let session = cookie(&response).expect("signed-in session");
+    let session_header = ("cookie", session.as_str());
+
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/console/api_keys",
+            &[
+                origin(),
+                session_header,
+                ("content-type", "application/json"),
+            ],
+            Body::from(r#"{"data":{"name":"laptop"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let created = json_body(response).await;
+    let token = created["data"]["token"].as_str().unwrap().to_owned();
+    let id = created["data"]["id"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("iak_"));
+
+    // The new key authenticates the bearer API as its owner.
+    let response = send(
+        &app,
+        request(
+            Method::GET,
+            "/api/v1/api_keys",
+            &[("authorization", &format!("Bearer {token}"))],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = send(
+        &app,
+        request(
+            Method::GET,
+            "/api/v1/console/api_keys",
+            &[session_header],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let listed = json_body(response).await;
+    let keys = listed["data"].as_array().unwrap();
+    assert!(keys.iter().any(|key| key["id"] == id.as_str()));
+    assert!(keys.iter().all(|key| key.get("token").is_none()));
+
+    let response = send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/console/api_keys/{id}"),
+            &[origin(), session_header],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = send(
+        &app,
+        request(
+            Method::GET,
+            "/api/v1/api_keys",
+            &[("authorization", &format!("Bearer {token}"))],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
     let Some(fixture) = Fixture::new().await else {
         return;
@@ -1069,6 +1160,125 @@ async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
 }
 
 #[tokio::test]
+async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_principal() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let principal = fixture
+        .principal("slack_dm", Some("T-codemode-home"), fixture.admin)
+        .await;
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ('T-codemode-home', $1, 'general', 'U-bot', now(), now())",
+    )
+    .bind(fixture.name("channel"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+        .with_console_db(fixture.pool.clone())
+        .with_console_write_db(fixture.pool.clone())
+        .with_console_session(
+            ConsoleSessionConfig::from_settings(
+                Some(SESSION_SECRET),
+                Some("https://console.example.test"),
+            )
+            .unwrap()
+            .unwrap()
+            .with_sandbox_jwt(
+                SandboxJwtConfig::new(
+                    JWT_SECRET,
+                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                    crate::auth::SANDBOX_TOKEN_ISSUER,
+                )
+                .unwrap(),
+            ),
+        );
+    let probe_app = Router::new()
+        .nest(
+            "/api/v1/sandbox",
+            test_sandbox_routes(GuardedRoutes::new(state.clone())).into_router(),
+        )
+        .with_state(state.clone());
+    let app = build_router_with_app_state(state);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let principal_oid = oid("prn", principal);
+    let codemode_claims = |claims: &mut Value| {
+        claims["binding"] = json!("codemode");
+        claims["exp"] = json!(now + 900);
+        sandbox_token(JWT_SECRET, claims)
+    };
+
+    // No proxy exists for this token: the guard skips the proxy lookup and
+    // accepts the live principal. The delegated Console route still works.
+    let mut claims = sandbox_claims("", "codemode", &principal_oid, now);
+    let auth = format!("Bearer {}", codemode_claims(&mut claims));
+    let response = send(
+        &app,
+        request(
+            Method::GET,
+            "/api/v1/console/me",
+            &[("authorization", &auth)],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let me = json_body(response).await;
+    assert_eq!(me["data"]["auth_method"], "sandbox");
+    assert_eq!(me["data"]["user"]["id"], oid("usr", fixture.admin));
+
+    // Longer lifetimes, a non-empty proxy id, and an unknown principal are all
+    // rejected.
+    let mut too_long = sandbox_claims("", "codemode", &principal_oid, now);
+    too_long["binding"] = json!("codemode");
+    too_long["exp"] = json!(now + 901);
+    let mut with_proxy = sandbox_claims("prx_missing", "codemode", &principal_oid, now);
+    let mut unknown = sandbox_claims("", "codemode", &oid("prn", principal + 1_000_000), now);
+    for (case, claims) in [
+        ("long lifetime", sandbox_token(JWT_SECRET, &too_long)),
+        ("proxy id", codemode_claims(&mut with_proxy)),
+        ("unknown principal", codemode_claims(&mut unknown)),
+    ] {
+        let response = send(
+            &probe_app,
+            request(
+                Method::GET,
+                "/api/v1/sandbox/probe/sandbox",
+                &[("authorization", &format!("Bearer {claims}"))],
+                Body::empty(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(
+            json_body(response).await["error"]["message"],
+            "invalid sandbox token",
+            "{case}"
+        );
+    }
+
+    // The principal check is live: removing the principal revokes the token.
+    sqlx::query("DELETE FROM principals WHERE id = $1")
+        .bind(principal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let response = send(
+        &probe_app,
+        request(
+            Method::GET,
+            "/api/v1/sandbox/probe/sandbox",
+            &[("authorization", &auth)],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
     let Some(fixture) = Fixture::new().await else {
         return;
@@ -1150,6 +1360,23 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
     assert_eq!(me["data"]["auth_method"], "sandbox");
     assert_eq!(me["data"]["csrf_token"], Value::Null);
     assert_eq!(me["data"]["user"]["id"], oid("usr", fixture.admin));
+    assert_eq!(me["data"]["nav"]["api_keys"], false);
+
+    // A key outlives the delegation, so a sandbox cannot mint one.
+    let response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/console/api_keys",
+            &[
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(r#"{"data":{"name":"from-a-sandbox"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     let response = send(
         &app,
@@ -1182,7 +1409,7 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
     .await;
     assert_eq!(response.status(), StatusCode::CREATED);
 
-    // Rails' `SandboxAdminSecretWrites`: a sandbox may point a secret at an
+    // A sandbox may point a secret at an
     // external store, but never supply an inline value or an OAuth credential,
     // never edit an OAuth-backed secret, and never delete a secret.
     let secret_body = |source: Value| {
@@ -1482,10 +1709,8 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
 }
 
 /// The workflow runtime's in-process force-start path, against a real
-/// `WorkflowRuntime` and the absurd queue tables. The differential harness
-/// cannot compare `POST /workflows/:id/runs` because Rails reaches a separate
-/// workflows API there; this proves the Rust handler queues through the
-/// runtime production uses.
+/// `WorkflowRuntime` and the absurd queue tables: the handler queues through
+/// the runtime production uses.
 #[tokio::test]
 async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
     use std::sync::Arc;
@@ -1687,10 +1912,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             &workflows_dir.to_string_lossy(),
             std::collections::BTreeMap::new(),
         ),
-        WorkflowPrincipalRegistrar::new(IronControlClient::new(
-            "http://127.0.0.1:9",
-            "fake-test-api-key",
-        )),
+        WorkflowPrincipalRegistrar::new(IronControlClient::new(fixture.pool.clone())),
     )
     .await
     .expect("build the real workflow runtime");

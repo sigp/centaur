@@ -19,7 +19,6 @@ export const sidebar = [
       { text: 'SSH access', link: '/operate/ssh' },
       { text: 'API Clients', link: '/operate/api-clients' },
       { text: 'Mattermost', link: '/operate/mattermost' },
-      { text: 'Upgrade to the api-rs Console', link: '/operate/console-backend-cutover' },
     ],
   },
   {

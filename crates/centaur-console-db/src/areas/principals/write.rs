@@ -1,5 +1,5 @@
-//! Writes for the principals area, including the model callbacks Rails runs
-//! around them (default roles, sync-config cache bumps, reconciliation).
+//! Writes for the principals area, including the side effects that go with them
+//! (default roles, sync-config cache bumps, reconciliation).
 
 use std::collections::BTreeSet;
 
@@ -35,7 +35,6 @@ struct PrincipalDraft {
     slack_email: Option<String>,
     console_user_id: Option<i64>,
     sandbox_repo_cache: Option<String>,
-    sandbox_api_server_enabled: bool,
     sandbox_observability_enabled: Option<bool>,
     sandbox_sessions_read_enabled: Option<bool>,
     sandbox_workflows_read_enabled: Option<bool>,
@@ -59,7 +58,6 @@ impl PrincipalDraft {
             slack_email: None,
             console_user_id: None,
             sandbox_repo_cache: Some("all".to_owned()),
-            sandbox_api_server_enabled: true,
             sandbox_observability_enabled: Some(true),
             sandbox_sessions_read_enabled: Some(false),
             sandbox_workflows_read_enabled: Some(false),
@@ -83,7 +81,6 @@ impl PrincipalDraft {
             slack_email: row.slack_email.clone(),
             console_user_id: row.console_user_id,
             sandbox_repo_cache: Some(row.sandbox_repo_cache.clone()),
-            sandbox_api_server_enabled: row.sandbox_api_server_enabled,
             sandbox_observability_enabled: Some(row.sandbox_observability_enabled),
             sandbox_sessions_read_enabled: Some(row.sandbox_sessions_read_enabled),
             sandbox_workflows_read_enabled: Some(row.sandbox_workflows_read_enabled),
@@ -175,8 +172,8 @@ impl PrincipalDraft {
         Ok(())
     }
 
-    /// `Principal#link_console_user_by_slack_email`, called only when the body
-    /// carried a `slack_email` key.
+    /// Links the console user by Slack email, called only when the body carried
+    /// a `slack_email` key.
     async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
         if self.kind.as_deref() != Some("slack_dm") {
             return Ok(());
@@ -189,10 +186,12 @@ impl PrincipalDraft {
         else {
             return Ok(());
         };
-        self.console_user_id = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-            .bind(email.to_lowercase())
-            .fetch_optional(conn)
-            .await?;
+        self.console_user_id =
+            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 AND email <> $2")
+                .bind(email.to_lowercase())
+                .bind(crate::SYSTEM_USER_EMAIL)
+                .fetch_optional(conn)
+                .await?;
         Ok(())
     }
 
@@ -226,18 +225,16 @@ impl PrincipalDraft {
                 != Some(original.sandbox_workflows_write_enabled)
     }
 
-    /// The `foreign_id` the model validates: a blank one is no foreign id at
-    /// all.
+    /// The `foreign_id` a write validates: a blank one is no foreign id at all.
     fn non_blank_foreign_id(&self) -> Option<&str> {
         self.foreign_id
             .as_deref()
             .filter(|foreign_id| !foreign_id.trim().is_empty())
     }
 
-    /// Rails' `will_save_change_to_<attribute>`: a format validation runs only
-    /// on a value this write carried *and* changed, so the stored value of an
-    /// untouched or re-sent field is not re-checked. `None` is both "no rule"
-    /// and ActiveModel's `allow_nil: true` for a cleared field.
+    /// A format validation runs only on a value this write carried *and*
+    /// changed, so the stored value of an untouched or re-sent field is not
+    /// re-checked. `None` is both "no rule" and "cleared field".
     fn revalidated(&self, attribute: &str) -> Option<&str> {
         let original = self.original.as_ref();
         let (current, stored) = match attribute {
@@ -316,7 +313,7 @@ async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> 
 }
 
 /// The principal columns a write binds, in bind order.
-const PRINCIPAL_WRITE_COLUMNS: [&str; 14] = [
+const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
     "name",
     "kind",
     "labels",
@@ -326,7 +323,6 @@ const PRINCIPAL_WRITE_COLUMNS: [&str; 14] = [
     "slack_email",
     "console_user_id",
     "sandbox_repo_cache",
-    "sandbox_api_server_enabled",
     "sandbox_observability_enabled",
     "sandbox_sessions_read_enabled",
     "sandbox_workflows_read_enabled",
@@ -365,7 +361,6 @@ async fn persist_principal_row(
         .bind(&draft.slack_email)
         .bind(draft.console_user_id)
         .bind(&draft.sandbox_repo_cache)
-        .bind(draft.sandbox_api_server_enabled)
         .bind(draft.sandbox_observability_enabled)
         .bind(draft.sandbox_sessions_read_enabled)
         .bind(draft.sandbox_workflows_read_enabled)
@@ -386,7 +381,7 @@ async fn assign_default_roles(conn: &mut PgConnection, principal_id: i64) -> Res
     Ok(())
 }
 
-/// Applies a merged principal draft and runs the callbacks a save fires:
+/// Applies a merged principal draft and runs the side effects a save fires:
 /// default roles on insert, a sync-config bump on a changed update, the
 /// submitted permission set, and credential reconciliation.
 async fn persist_principal(
@@ -847,14 +842,13 @@ fn normalized_rows(rows: &[PermissionWrite]) -> Vec<PermissionDraft> {
 
 /// One channel's permission flags, normalized and ready to validate and write.
 ///
-/// Rails validates the record this becomes, after normalization, so the field
-/// rules are attributes on this draft rather than on the request row.
+/// The record this becomes is validated after normalization, so the field rules
+/// are attributes on this draft rather than on the request row.
 #[derive(Clone, Debug, garde::Validate)]
 #[garde(allow_unvalidated)]
 #[garde(custom(at_least_one_permission))]
 struct PermissionDraft {
-    /// Already `to_s.strip.upcase`d, as Rails' `normalize_channel_id` does
-    /// before validation.
+    /// Already trimmed and upper-cased, before validation.
     #[garde(custom(super::rules::channel_id))]
     channel_id: String,
     upload_enabled: bool,
@@ -907,7 +901,7 @@ impl PermissionDraft {
     }
 }
 
-/// `SlackChannelPermission#at_least_one_permission`.
+/// At least one of the permission flags is enabled.
 fn at_least_one_permission(row: &PermissionDraft, _: &()) -> garde::Result {
     if row.any_enabled() {
         return Ok(());
@@ -1241,7 +1235,6 @@ mod tests {
             slack_email: None,
             console_user_id: None,
             sandbox_repo_cache: "all".to_owned(),
-            sandbox_api_server_enabled: true,
             sandbox_observability_enabled: true,
             sandbox_sessions_read_enabled: false,
             sandbox_workflows_read_enabled: false,
