@@ -45,6 +45,11 @@ ironProxy:
   # Optional PEM root CA certificate appended to iron-proxy's upstream TLS trust
   # store (for in-cluster HTTPS upstreams such as llm-gateway).
   extraCaCert: ""
+  # Optional list of host-scoped HTTP header injection grants sourced from
+  # api-rs's environment (control_plane_env), e.g. Cloudflare Access service
+  # tokens for read-only Grafana MCP endpoints. Each entry:
+  # { id, host, header, valueEnv, formatter? }.
+  infraHeaderGrants: []
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
   # Outbound remote-ssh through iron-proxy (docs/pages/operate/ssh.mdx).

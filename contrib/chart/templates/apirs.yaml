@@ -392,6 +392,10 @@ spec:
             - name: KUBERNETES_IRON_PROXY_EXTRA_CA_CERT
               value: {{ .Values.ironProxy.extraCaCert | quote }}
 {{- end }}
+{{- if and .Values.ironProxy.infraHeaderGrants (gt (len .Values.ironProxy.infraHeaderGrants) 0) (not (hasKey .Values.apiRs.extraEnv "CENTAUR_INFRA_HEADER_GRANTS")) }}
+            - name: CENTAUR_INFRA_HEADER_GRANTS
+              value: {{ .Values.ironProxy.infraHeaderGrants | toJson | quote }}
+{{- end }}
 {{- if and .Values.llmGateway .Values.llmGateway.enabled (not (hasKey .Values.apiRs.extraEnv "CENTAUR_LLM_GATEWAY_CONFIG")) }}
             - name: CENTAUR_LLM_GATEWAY_CONFIG
               value: {{ dict "url" .Values.llmGateway.url "tokenEnv" (.Values.llmGateway.tokenEnv | default "LLM_GATEWAY_TOKEN") "disableDirectProviders" (ternary true .Values.llmGateway.disableDirectProviders (kindIs "invalid" .Values.llmGateway.disableDirectProviders)) "providers" (.Values.llmGateway.providers | default list) | toJson | quote }}

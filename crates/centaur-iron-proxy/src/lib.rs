@@ -5,10 +5,10 @@ mod source;
 
 pub use error::{IronProxyConfigError, Result};
 pub use fragment::{
-    LlmGatewayConfig, LlmGatewayProviderConfig, bedrock_enabled, bedrock_region,
-    bedrock_sandbox_env, custom_provider_auth_fragments, harness_auth_fragment, infra_fragment,
-    llm_gateway_auth_fragments, load_fragment_str, parse_llm_gateway_config, pg_sandbox_dsns,
-    placeholder_env,
+    InfraHeaderGrantConfig, LlmGatewayConfig, LlmGatewayProviderConfig, bedrock_enabled,
+    bedrock_region, bedrock_sandbox_env, custom_provider_auth_fragments, harness_auth_fragment,
+    infra_fragment, infra_header_grant_fragments, llm_gateway_auth_fragments, load_fragment_str,
+    parse_infra_header_grants, parse_llm_gateway_config, pg_sandbox_dsns, placeholder_env,
 };
 pub use model::{
     PgDsnSetting, PgDsnSettingValueFrom, PostgresClient, PostgresListener, PostgresUpstream,

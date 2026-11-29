@@ -338,3 +338,69 @@ fn llm_gateway_config_rejects_non_https_or_explicit_port() {
             .is_err()
     );
 }
+
+#[test]
+fn infra_header_grants_build_host_scoped_inject_fragments_without_placeholders() {
+    let raw = r#"[
+        {
+            "id": "grafana_mcp_lighthouse_cf_id",
+            "host": "grafana-mcp-project-lighthouse.insigp.io",
+            "header": "CF-Access-Client-Id",
+            "valueEnv": "GRAFANA_MCP_LIGHTHOUSE_CF_CLIENT_ID"
+        },
+        {
+            "id": "grafana_mcp_lighthouse_cf_secret",
+            "host": "grafana-mcp-project-lighthouse.insigp.io",
+            "header": "CF-Access-Client-Secret",
+            "valueEnv": "GRAFANA_MCP_LIGHTHOUSE_CF_CLIENT_SECRET"
+        }
+    ]"#;
+    let grants = parse_infra_header_grants(raw).unwrap();
+    assert_eq!(grants.len(), 2);
+    let fragments = infra_header_grant_fragments(&grants).unwrap();
+    assert_eq!(fragments.len(), 2);
+    // Inject secrets must not leak any placeholder env vars into sandboxes.
+    assert!(placeholder_env(&fragments).is_empty());
+
+    let first = &fragments[0].transforms[0].config.secrets[0];
+    assert_eq!(
+        first.id.as_deref(),
+        Some("INFRA_HEADER_grafana_mcp_lighthouse_cf_id")
+    );
+    assert_eq!(
+        first
+            .source
+            .as_ref()
+            .and_then(|s| s.get("type"))
+            .and_then(|v| v.as_str()),
+        Some("control_plane_env")
+    );
+    assert_eq!(
+        first
+            .inject
+            .as_ref()
+            .and_then(|i| i.get("header"))
+            .and_then(|v| v.as_str()),
+        Some("CF-Access-Client-Id")
+    );
+    assert_eq!(
+        first.rules[0].get("host").and_then(|v| v.as_str()),
+        Some("grafana-mcp-project-lighthouse.insigp.io")
+    );
+}
+
+#[test]
+fn infra_header_grants_reject_duplicate_ids_or_invalid_hosts() {
+    assert!(
+        parse_infra_header_grants(
+            r#"[{"id":"a","host":"https://grafana-mcp.insigp.io","header":"CF-Access-Client-Id","valueEnv":"FOO"}]"#
+        )
+        .is_err()
+    );
+    assert!(
+        parse_infra_header_grants(
+            r#"[{"id":"dup","host":"grafana-mcp.insigp.io","header":"CF-Access-Client-Id","valueEnv":"FOO"},{"id":"dup","host":"grafana-mcp.insigp.io","header":"CF-Access-Client-Secret","valueEnv":"BAR"}]"#
+        )
+        .is_err()
+    );
+}

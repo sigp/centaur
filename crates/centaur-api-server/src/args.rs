@@ -23,7 +23,8 @@ use centaur_iron_control::{
 };
 use centaur_iron_proxy::{
     ProxyFragment, SourceKind, SourcePolicy, bedrock_enabled, custom_provider_auth_fragments,
-    harness_auth_fragment, infra_fragment, llm_gateway_auth_fragments, parse_llm_gateway_config,
+    harness_auth_fragment, infra_fragment, infra_header_grant_fragments,
+    llm_gateway_auth_fragments, parse_infra_header_grants, parse_llm_gateway_config,
 };
 use centaur_sandbox_agent_k8s::{
     AgentSandboxBackend, AgentSandboxConfig, DeploymentRef, GitHubTokenRef, IronControlSettings,
@@ -2690,6 +2691,11 @@ struct IronProxyHarnessArgs {
     /// HTTPS LLM gateway instead of direct public provider hosts.
     #[arg(long = "llm-gateway-config", env = "CENTAUR_LLM_GATEWAY_CONFIG")]
     llm_gateway_config: Option<String>,
+    /// JSON array of infra-managed host-scoped HTTP header injections sourced
+    /// from api-rs's environment (`control_plane_env`), e.g. Cloudflare Access
+    /// service tokens for read-only Grafana MCP endpoints.
+    #[arg(long = "infra-header-grants", env = "CENTAUR_INFRA_HEADER_GRANTS")]
+    infra_header_grants: Option<String>,
 }
 
 impl IronProxyHarnessArgs {
@@ -2729,6 +2735,14 @@ impl IronProxyHarnessArgs {
     /// so sessions restarted onto another harness still get working
     /// credentials through the proxy.
     fn fragments(&self) -> Result<Vec<ProxyFragment>, ServerError> {
+        let header_grants = match self.infra_header_grants.as_deref() {
+            Some(raw) => parse_infra_header_grants(raw)?,
+            None => match env::var("CENTAUR_INFRA_HEADER_GRANTS") {
+                Ok(raw) => parse_infra_header_grants(&raw)?,
+                Err(_) => Vec::new(),
+            },
+        };
+        let header_fragments = infra_header_grant_fragments(&header_grants)?;
         let gateway = match self.llm_gateway_config.as_deref() {
             Some(raw) => parse_llm_gateway_config(raw)?,
             None => match env::var("CENTAUR_LLM_GATEWAY_CONFIG") {
@@ -2739,7 +2753,9 @@ impl IronProxyHarnessArgs {
         if let Some(gw) = &gateway
             && gw.disable_direct_providers
         {
-            return Ok(llm_gateway_auth_fragments(gw)?);
+            let mut fragments = llm_gateway_auth_fragments(gw)?;
+            fragments.extend(header_fragments);
+            return Ok(fragments);
         }
 
         let mut fragments = vec![self.fragment()?];
@@ -2782,6 +2798,7 @@ impl IronProxyHarnessArgs {
         if let Some(gw) = &gateway {
             fragments.extend(llm_gateway_auth_fragments(gw)?);
         }
+        fragments.extend(header_fragments);
         Ok(fragments)
     }
 }
@@ -4649,6 +4666,7 @@ mod tests {
                 engine: engine.clone(),
                 auth_mode: auth_mode.map(str::to_owned),
                 llm_gateway_config: None,
+                infra_header_grants: None,
             };
 
             let fragment = pi(None).fragment().unwrap();
@@ -4676,6 +4694,10 @@ mod tests {
                 r#"{"url":"https://llm-gateway.llm-gateway.svc.cluster.local","tokenEnv":"LLM_GATEWAY_TOKEN","disableDirectProviders":true,"providers":[{"id":"fireworks","apiKeyEnv":"FIREWORKS_API_KEY","header":"X-Fireworks-Api-Key"}]}"#
                     .to_owned(),
             ),
+            infra_header_grants: Some(
+                r#"[{"id":"grafana_mcp_cf_id","host":"grafana-mcp-project-lighthouse.insigp.io","header":"CF-Access-Client-Id","valueEnv":"GRAFANA_MCP_CF_CLIENT_ID"}]"#
+                    .to_owned(),
+            ),
         };
         let fragments = harness.fragments().unwrap();
         let hosts: Vec<String> = fragments
@@ -4690,6 +4712,7 @@ mod tests {
             vec![
                 "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
                 "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
+                "grafana-mcp-project-lighthouse.insigp.io".to_owned(),
             ]
         );
     }

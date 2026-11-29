@@ -312,6 +312,124 @@ transforms:
     Ok(fragments)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InfraHeaderGrantConfig {
+    pub id: String,
+    pub host: String,
+    pub header: String,
+    pub value_env: String,
+    #[serde(default)]
+    pub formatter: Option<String>,
+}
+
+fn valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    })
+}
+
+/// Parse and validate CENTAUR_INFRA_HEADER_GRANTS JSON.
+pub fn parse_infra_header_grants(raw: &str) -> Result<Vec<InfraHeaderGrantConfig>> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let grants: Vec<InfraHeaderGrantConfig> = serde_json::from_str(raw)
+        .map_err(|source| IronProxyConfigError::ParseInfraHeaderGrants { source })?;
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for grant in &grants {
+        if !valid_provider_id(&grant.id) {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "id must match [a-z][a-z0-9_-]*",
+            });
+        }
+        if !seen_ids.insert(grant.id.clone()) {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "duplicate grant id",
+            });
+        }
+        if !valid_dns_hostname(&grant.host) {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "host must be a valid lowercase DNS hostname without scheme or port",
+            });
+        }
+        if !valid_header_name(&grant.header) {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "header must be a valid HTTP header name",
+            });
+        }
+        if !valid_env_name(&grant.value_env) {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "valueEnv must match [A-Z][A-Z0-9_]*",
+            });
+        }
+        if let Some(formatter) = &grant.formatter
+            && formatter.trim().is_empty()
+        {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "formatter cannot be blank when provided",
+            });
+        }
+    }
+    Ok(grants)
+}
+
+/// Build hostname-scoped header-injection iron-proxy fragments sourced from
+/// api-rs's environment (`control_plane_env`), for infra-provisioned HTTPS
+/// services such as per-team Cloudflare Access service tokens on Grafana MCP.
+pub fn infra_header_grant_fragments(
+    grants: &[InfraHeaderGrantConfig],
+) -> Result<Vec<ProxyFragment>> {
+    let mut fragments = Vec::with_capacity(grants.len());
+    for grant in grants {
+        let formatter_line = match &grant.formatter {
+            Some(fmt) => format!(
+                "\n            formatter: {}",
+                serde_json::to_string(fmt).expect("string serialization cannot fail")
+            ),
+            None => String::new(),
+        };
+        fragments.push(load_fragment_str(&format!(
+            r#"
+transforms:
+  - name: secrets
+    config:
+      secrets:
+        - id: INFRA_HEADER_{id}
+          source:
+            type: control_plane_env
+            env: {value_env}
+          inject:
+            header: "{header}"{formatter_line}
+          rules: [{{ host: "{host}" }}]
+"#,
+            id = grant.id,
+            value_env = grant.value_env,
+            header = grant.header,
+            host = grant.host,
+        ))?);
+    }
+    Ok(fragments)
+}
+
 fn valid_provider_id(value: &str) -> bool {
     let mut characters = value.chars();
     characters

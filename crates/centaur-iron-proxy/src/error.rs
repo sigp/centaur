@@ -22,6 +22,10 @@ pub enum IronProxyConfigError {
     ParseLlmGatewayConfig { source: serde_json::Error },
     #[error("invalid CENTAUR_LLM_GATEWAY_CONFIG: {reason}")]
     InvalidLlmGatewayConfig { reason: &'static str },
+    #[error("failed to parse CENTAUR_INFRA_HEADER_GRANTS: {source}")]
+    ParseInfraHeaderGrants { source: serde_json::Error },
+    #[error("invalid CENTAUR_INFRA_HEADER_GRANTS entry {id:?}: {reason}")]
+    InvalidInfraHeaderGrant { id: String, reason: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, IronProxyConfigError>;
