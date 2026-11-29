@@ -42,6 +42,9 @@ ironProxy:
     - "::1/128"
   secretSource: onepassword
   secretTtl: 10m
+  # Optional PEM root CA certificate appended to iron-proxy's upstream TLS trust
+  # store (for in-cluster HTTPS upstreams such as llm-gateway).
+  extraCaCert: ""
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
   # Outbound remote-ssh through iron-proxy (docs/pages/operate/ssh.mdx).
@@ -72,6 +75,17 @@ ironProxy:
     # Same shape as networkPolicy.apiIngressSources:
     # [{namespace, podSelector: {matchLabels: ...}}].
     ingressSources: []
+
+# In-cluster HTTPS LLM gateway (services/llm-gateway). When enabled, api-rs
+# scopes upstream provider keys strictly to the gateway host (never direct
+# provider hosts), prunes legacy direct-provider infra grants, and configures
+# sandboxes to route OMP/Codex/Claude calls through the gateway.
+llmGateway:
+  enabled: false
+  url: ""
+  tokenEnv: LLM_GATEWAY_TOKEN
+  disableDirectProviders: true
+  providers: []
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into

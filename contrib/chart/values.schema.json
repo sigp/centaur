@@ -117,6 +117,7 @@
         },
         "secretSource": { "type": "string" },
         "secretTtl": { "type": "string" },
+        "extraCaCert": { "type": "string" },
         "clusterPodCidr": { "type": "string", "minLength": 1 },
         "upstreamDenyCidrs": {
           "type": "array",
@@ -148,6 +149,27 @@
                   "podSelector": { "type": "object" }
                 }
               }
+            }
+          }
+        }
+      }
+    },
+    "llmGateway": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "url": { "type": "string" },
+        "tokenEnv": { "type": "string" },
+        "disableDirectProviders": { "type": "boolean" },
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "apiKeyEnv", "header"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "apiKeyEnv": { "type": "string", "minLength": 1 },
+              "header": { "type": "string", "minLength": 1 }
             }
           }
         }

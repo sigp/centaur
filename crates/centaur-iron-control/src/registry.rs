@@ -106,6 +106,67 @@ pub fn gcp_auth_scopes_or_default(scopes: Vec<String>) -> Vec<String> {
 /// to the role. Idempotent: foreign-id upserts mean re-running converges.
 /// Returns the role's iron-control OID so callers can assign it to principals
 /// without a follow-up lookup.
+/// Register ``role`` and every secret in ``fragment``, then revoke any
+/// previously managed ``{role.foreign_id}-*`` static secret grants on that role
+/// that are no longer present in ``fragment``.
+pub async fn register_role_and_prune(
+    client: &IronControlClient,
+    role: &RoleSpec,
+    fragment: &ProxyFragment,
+    policy: &SourcePolicy,
+) -> Result<(String, usize), RegisterError> {
+    let inputs = secret_inputs_from_fragment(&role.foreign_id, fragment, policy)?;
+    let role_record = client
+        .upsert_role(&IdentityInput {
+            foreign_id: role.foreign_id.clone(),
+            name: role.name.clone(),
+            labels: managed_labels(),
+        })
+        .await?;
+    let existing = client.list_role_grants(&role_record.id).await?;
+    let mut keep_static_oids = BTreeSet::new();
+    for input in inputs {
+        let secret = match input {
+            SecretInput::Static(input) => {
+                let id = client.upsert_static_secret(&input).await?.id;
+                keep_static_oids.insert(id.clone());
+                GrantSecret::Static(id)
+            }
+            SecretInput::OAuthToken(input) => {
+                GrantSecret::OAuthToken(client.upsert_oauth_token_secret(&input).await?.id)
+            }
+            SecretInput::GcpAuth(input) => {
+                GrantSecret::GcpAuth(client.upsert_gcp_auth_secret(&input).await?.id)
+            }
+            SecretInput::GcpIdToken(input) => {
+                GrantSecret::GcpIdToken(client.upsert_gcp_id_token_secret(&input).await?.id)
+            }
+            SecretInput::PgDsn(input) => {
+                GrantSecret::PgDsn(client.upsert_pg_dsn_secret(&input).await?.id)
+            }
+            SecretInput::Hmac(input) => {
+                GrantSecret::Hmac(client.upsert_hmac_secret(&input).await?.id)
+            }
+            SecretInput::AwsAuth(input) => {
+                GrantSecret::AwsAuth(client.upsert_aws_auth_secret(&input).await?.id)
+            }
+        };
+        if !existing
+            .iter()
+            .any(|grant| grant.secret_id() == Some(secret.oid()))
+        {
+            client
+                .create_grant(&Grantee::Role(role_record.id.clone()), &secret)
+                .await?;
+        }
+    }
+    let prefix = format!("{}-", role.foreign_id);
+    let pruned = client
+        .prune_role_managed_static_grants(&role_record.id, &keep_static_oids, &prefix)
+        .await?;
+    Ok((role_record.id, pruned))
+}
+
 pub async fn register_role(
     client: &IronControlClient,
     role: &RoleSpec,
@@ -395,6 +456,16 @@ fn source_from_secret(
     if let Some(source) = &secret.source {
         if let Some(broker) = token_broker_source(role, source, "")? {
             return Ok(broker);
+        }
+        if yaml_str(source, "type") == Some("control_plane_env") {
+            let env_name = yaml_str(source, "env")
+                .ok_or_else(|| malformed(role, "control_plane_env source missing env"))?;
+            if let Ok(value) = std::env::var(env_name)
+                && !value.trim().is_empty()
+            {
+                return Ok(SecretSource::control_plane(value));
+            }
+            return Ok(source_from_placeholder(policy, env_name, None));
         }
         if let Some(placeholder) = yaml_str(source, "placeholder") {
             return Ok(source_from_placeholder(

@@ -82,6 +82,16 @@ impl SecretSource {
             config: serde_json::json!({ "credential_id": credential_id.into() }),
         }
     }
+
+    /// An inline control-plane source; iron-control stores the value encrypted
+    /// in the Console database and delivers it to proxies on sync.
+    pub fn control_plane(secret: impl Into<String>) -> Self {
+        Self {
+            source_type: "control_plane".to_owned(),
+            secret: Some(secret.into()),
+            config: serde_json::json!({}),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

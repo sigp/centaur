@@ -113,6 +113,27 @@ if [ -n "${HTTPS_PROXY:-}" ] && command -v python3 >/dev/null; then
     unset _proxy_var
 fi
 
+# ── In-cluster LLM gateway routing for OMP / Codex / Claude Code ─────────────
+# When CENTAUR_LLM_GATEWAY_URL is set, render ~/.omp/agent/{models,settings}.yml
+# from the gateway's /v1/catalog, disable all built-in direct providers, and
+# steer OpenAI/Anthropic SDK base URLs through the gateway.
+if [ -n "${CENTAUR_LLM_GATEWAY_URL:-}" ]; then
+    _gw_base="${CENTAUR_LLM_GATEWAY_URL%/}"
+    export OPENAI_BASE_URL="${_gw_base}/v1/openai"
+    export ANTHROPIC_BASE_URL="${_gw_base}/v1/anthropic"
+    if [ -n "${HTTPS_PROXY:-}" ] && [ -z "${PI_PROXY:-}" ]; then
+        export PI_PROXY="$HTTPS_PROXY"
+    fi
+    if command -v configure-llm-gateway-omp >/dev/null 2>&1; then
+        if configure-llm-gateway-omp --gateway-url "$_gw_base" --omp-dir "$HOME_DIR/.omp"; then
+            export PI_CONFIG_FILES="$HOME_DIR/.omp/agent/settings.yml"
+        else
+            echo "warning: configure-llm-gateway-omp failed; OMP gateway catalog unavailable" >&2
+        fi
+    fi
+    unset _gw_base
+fi
+
 mkdir -p "$HOME_DIR/.config/amp" "$HOME_DIR/.pi/agent"
 
 # Pi: declare Gemini models newer than Pi's bundled catalog. The `google`

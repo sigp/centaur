@@ -201,6 +201,10 @@ spec:
             - name: IRON_PROXY_UPSTREAM_DENY_CIDRS
               value: {{ join "," . | quote }}
 {{- end }}
+{{- with .Values.ironProxy.extraCaCert }}
+            - name: IRON_PROXY_EXTRA_CA_CERT
+              value: {{ . | quote }}
+{{- end }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
             - name: OP_CONNECT_HOST
               value: {{ include "centaur.onepasswordConnectUrl" . | quote }}

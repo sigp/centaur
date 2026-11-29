@@ -285,3 +285,56 @@ fn shipped_proxy_allowlist_preserves_integration_headers() {
             .any(|header| header.as_str() == Some("version"))
     );
 }
+
+#[test]
+fn llm_gateway_fragments_scope_token_and_provider_keys_to_gateway_host() {
+    let raw = r#"{
+        "url": "https://llm-gateway.llm-gateway.svc.cluster.local",
+        "tokenEnv": "LLM_GATEWAY_TOKEN",
+        "disableDirectProviders": true,
+        "providers": [
+            {"id": "fireworks", "apiKeyEnv": "FIREWORKS_API_KEY", "header": "X-Fireworks-Api-Key"},
+            {"id": "anthropic", "apiKeyEnv": "ANTHROPIC_API_KEY", "header": "X-Anthropic-Api-Key"}
+        ]
+    }"#;
+    let cfg = parse_llm_gateway_config(raw).unwrap().unwrap();
+    assert!(cfg.disable_direct_providers);
+    let fragments = llm_gateway_auth_fragments(&cfg).unwrap();
+    assert_eq!(fragments.len(), 3);
+
+    let placeholders = placeholder_env(&fragments);
+    assert_eq!(
+        placeholders.get("LLM_GATEWAY_TOKEN").map(String::as_str),
+        Some("LLM_GATEWAY_TOKEN")
+    );
+    assert_eq!(
+        placeholders.get("FIREWORKS_API_KEY").map(String::as_str),
+        Some("FIREWORKS_API_KEY")
+    );
+    assert_eq!(
+        placeholders.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("ANTHROPIC_API_KEY")
+    );
+
+    // Every rule targets ONLY the gateway host, never api.fireworks.ai or api.anthropic.com.
+    for frag in &fragments {
+        for transform in &frag.transforms {
+            for secret in &transform.config.secrets {
+                assert_eq!(secret.rules.len(), 1);
+                assert_eq!(
+                    secret.rules[0].get("host").and_then(|v| v.as_str()),
+                    Some("llm-gateway.llm-gateway.svc.cluster.local")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn llm_gateway_config_rejects_non_https_or_explicit_port() {
+    assert!(parse_llm_gateway_config(r#"{"url":"http://llm-gateway.svc.cluster.local"}"#).is_err());
+    assert!(
+        parse_llm_gateway_config(r#"{"url":"https://llm-gateway.svc.cluster.local:8443"}"#)
+            .is_err()
+    );
+}

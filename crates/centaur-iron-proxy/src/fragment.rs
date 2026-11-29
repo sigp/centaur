@@ -190,6 +190,128 @@ fn invalid_custom_provider(provider: &str, reason: &'static str) -> IronProxyCon
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LlmGatewayConfig {
+    pub url: String,
+    #[serde(default = "default_llm_gateway_token_env")]
+    pub token_env: String,
+    #[serde(default = "default_true")]
+    pub disable_direct_providers: bool,
+    #[serde(default)]
+    pub providers: Vec<LlmGatewayProviderConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LlmGatewayProviderConfig {
+    pub id: String,
+    pub api_key_env: String,
+    pub header: String,
+}
+
+fn default_llm_gateway_token_env() -> String {
+    "LLM_GATEWAY_TOKEN".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn valid_header_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Parse and validate CENTAUR_LLM_GATEWAY_CONFIG JSON.
+pub fn parse_llm_gateway_config(raw: &str) -> Result<Option<LlmGatewayConfig>> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let config: LlmGatewayConfig = serde_json::from_str(raw)
+        .map_err(|source| IronProxyConfigError::ParseLlmGatewayConfig { source })?;
+    if https_dns_host(&config.url).is_none() {
+        return Err(IronProxyConfigError::InvalidLlmGatewayConfig {
+            reason: "url must be an HTTPS URL with a DNS hostname and no explicit port",
+        });
+    }
+    if !valid_env_name(&config.token_env) {
+        return Err(IronProxyConfigError::InvalidLlmGatewayConfig {
+            reason: "tokenEnv must match [A-Z][A-Z0-9_]*",
+        });
+    }
+    for provider in &config.providers {
+        if !valid_provider_id(&provider.id) {
+            return Err(IronProxyConfigError::InvalidLlmGatewayConfig {
+                reason: "provider id must match [a-z][a-z0-9_-]*",
+            });
+        }
+        if !valid_env_name(&provider.api_key_env) {
+            return Err(IronProxyConfigError::InvalidLlmGatewayConfig {
+                reason: "provider apiKeyEnv must match [A-Z][A-Z0-9_]*",
+            });
+        }
+        if !valid_header_name(&provider.header) {
+            return Err(IronProxyConfigError::InvalidLlmGatewayConfig {
+                reason: "provider header must be a valid HTTP header name",
+            });
+        }
+    }
+    Ok(Some(config))
+}
+
+/// Build hostname-scoped iron-proxy fragments for an in-cluster LLM gateway:
+/// 1. The team gateway token (sourced inline via `control_plane_env` from api-rs's env,
+///    falling back to the deployment's SourcePolicy) replacing Authorization and X-Api-Key
+///    strictly on the gateway host.
+/// 2. One upstream provider key replacement per configured provider (sourced via the
+///    deployment's SourcePolicy, e.g. 1password_connect) replacing its X-<Provider>-Api-Key
+///    header strictly on the gateway host — never on direct public provider hosts.
+pub fn llm_gateway_auth_fragments(config: &LlmGatewayConfig) -> Result<Vec<ProxyFragment>> {
+    let host =
+        https_dns_host(&config.url).ok_or(IronProxyConfigError::InvalidLlmGatewayConfig {
+            reason: "url must be an HTTPS URL with a DNS hostname and no explicit port",
+        })?;
+    let mut fragments = Vec::with_capacity(1 + config.providers.len());
+    fragments.push(load_fragment_str(&format!(
+        r#"
+transforms:
+  - name: secrets
+    config:
+      secrets:
+        - id: LLM_GATEWAY_TOKEN
+          source:
+            type: control_plane_env
+            env: {token_env}
+          replace:
+            proxy_value: {token_env}
+            match_headers: ["Authorization", "X-Api-Key"]
+          rules: [{{ host: {host} }}]
+"#,
+        token_env = config.token_env,
+    ))?);
+    for provider in &config.providers {
+        fragments.push(load_fragment_str(&format!(
+            r#"
+transforms:
+  - name: secrets
+    config:
+      secrets:
+        - id: LLM_GATEWAY_PROVIDER_{provider_id}
+          replace:
+            proxy_value: {api_key_env}
+            match_headers: ["{header}"]
+          rules: [{{ host: {host} }}]
+"#,
+            provider_id = provider.id,
+            api_key_env = provider.api_key_env,
+            header = provider.header,
+        ))?);
+    }
+    Ok(fragments)
+}
+
 fn valid_provider_id(value: &str) -> bool {
     let mut characters = value.chars();
     characters

@@ -31,6 +31,22 @@ log_json "info" "ca_loaded" "loaded CA from mounted volume at $CA_MOUNT_DIR"
 cp "$CA_CERT" "$CERT_SHARE/ca-cert.pem"
 log_json "info" "ca_shared" "CA cert shared at /certs/ca-cert.pem"
 
+# ── Optional extra upstream root CA (e.g. in-cluster llm-gateway CA) ──────
+# Go's crypto/x509 honors SSL_CERT_FILE when verifying upstream TLS servers.
+# Combine the system bundle with the operator-provided PEM into writable
+# /etc/iron-proxy/ca-bundle.crt so both public HTTPS and internal TLS verify.
+if [ -n "${IRON_PROXY_EXTRA_CA_CERT:-}" ]; then
+    CA_BUNDLE="$CONFIG_DIR/ca-bundle.crt"
+    if [ -r /etc/ssl/certs/ca-certificates.crt ]; then
+        cat /etc/ssl/certs/ca-certificates.crt > "$CA_BUNDLE"
+    else
+        : > "$CA_BUNDLE"
+    fi
+    printf '\n%s\n' "$IRON_PROXY_EXTRA_CA_CERT" >> "$CA_BUNDLE"
+    export SSL_CERT_FILE="$CA_BUNDLE"
+    log_json "info" "extra_ca_loaded" "combined system CAs with IRON_PROXY_EXTRA_CA_CERT into $CA_BUNDLE"
+fi
+
 # ── Tenancy mode: one shared proxy serving every Code Mode turn, each tunnel
 # authenticated by its turn token. The baked config is read-only; its
 # environment (IRON_TENANCY_*, IRON_TENANT_PUBLIC_KEYS) fills in the rest. ──

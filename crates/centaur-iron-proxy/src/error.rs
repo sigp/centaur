@@ -18,6 +18,10 @@ pub enum IronProxyConfigError {
     },
     #[error("invalid OPENAI_BASE_URL {value:?}: {reason}")]
     InvalidOpenAiBaseUrl { value: String, reason: String },
+    #[error("failed to parse CENTAUR_LLM_GATEWAY_CONFIG: {source}")]
+    ParseLlmGatewayConfig { source: serde_json::Error },
+    #[error("invalid CENTAUR_LLM_GATEWAY_CONFIG: {reason}")]
+    InvalidLlmGatewayConfig { reason: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, IronProxyConfigError>;

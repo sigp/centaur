@@ -19,11 +19,11 @@ use centaur_api_server::{
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
-    SessionRegistrar, register_role,
+    SessionRegistrar, register_role, register_role_and_prune,
 };
 use centaur_iron_proxy::{
     ProxyFragment, SourceKind, SourcePolicy, bedrock_enabled, custom_provider_auth_fragments,
-    harness_auth_fragment, infra_fragment,
+    harness_auth_fragment, infra_fragment, llm_gateway_auth_fragments, parse_llm_gateway_config,
 };
 use centaur_sandbox_agent_k8s::{
     AgentSandboxBackend, AgentSandboxConfig, DeploymentRef, GitHubTokenRef, IronControlSettings,
@@ -1929,7 +1929,23 @@ async fn register_role_with_retry(
 ) -> Result<String, RegisterError> {
     let mut backoff = IRON_CONTROL_REGISTER_INITIAL_BACKOFF;
     for attempt in 1..=IRON_CONTROL_REGISTER_MAX_ATTEMPTS {
-        match register_role(client, spec, fragment, policy).await {
+        let outcome = if spec.foreign_id == "infra" {
+            register_role_and_prune(client, spec, fragment, policy)
+                .await
+                .map(|(role_id, pruned)| {
+                    if pruned > 0 {
+                        info!(
+                            role = %spec.foreign_id,
+                            pruned,
+                            "pruned stale Centaur-managed static secret grants from infra role"
+                        );
+                    }
+                    role_id
+                })
+        } else {
+            register_role(client, spec, fragment, policy).await
+        };
+        match outcome {
             Ok(role_id) => return Ok(role_id),
             Err(error)
                 if attempt < IRON_CONTROL_REGISTER_MAX_ATTEMPTS
@@ -2372,6 +2388,13 @@ struct IronProxyArgs {
         value_parser = parse_label_selector_arg
     )]
     company_context_pod_label_selector: Option<BTreeMap<String, String>>,
+    /// Extra PEM root CA certificate appended to per-sandbox iron-proxy trust stores
+    /// (for in-cluster HTTPS upstreams such as llm-gateway).
+    #[arg(
+        long = "kubernetes-iron-proxy-extra-ca-cert",
+        env = "KUBERNETES_IRON_PROXY_EXTRA_CA_CERT"
+    )]
+    extra_ca_cert: Option<String>,
 }
 
 impl IronProxyArgs {
@@ -2425,6 +2448,11 @@ impl IronProxyArgs {
         config.ssh = self.ssh_config()?;
 
         self.source.apply_to_config(&mut config);
+        if let Some(extra_ca) = non_empty(self.extra_ca_cert.as_deref()) {
+            config
+                .extra_env
+                .insert("IRON_PROXY_EXTRA_CA_CERT".to_owned(), extra_ca.to_owned());
+        }
         config.fragments = harness_fragments;
         config.env_from_secret_names = self.env_from_secret_names();
         if let Some(labels) = self
@@ -2658,6 +2686,10 @@ struct IronProxyHarnessArgs {
         env = "KUBERNETES_IRON_PROXY_HARNESS_AUTH_MODE"
     )]
     auth_mode: Option<String>,
+    /// JSON config for routing LLM provider keys strictly through an in-cluster
+    /// HTTPS LLM gateway instead of direct public provider hosts.
+    #[arg(long = "llm-gateway-config", env = "CENTAUR_LLM_GATEWAY_CONFIG")]
+    llm_gateway_config: Option<String>,
 }
 
 impl IronProxyHarnessArgs {
@@ -2697,6 +2729,19 @@ impl IronProxyHarnessArgs {
     /// so sessions restarted onto another harness still get working
     /// credentials through the proxy.
     fn fragments(&self) -> Result<Vec<ProxyFragment>, ServerError> {
+        let gateway = match self.llm_gateway_config.as_deref() {
+            Some(raw) => parse_llm_gateway_config(raw)?,
+            None => match env::var("CENTAUR_LLM_GATEWAY_CONFIG") {
+                Ok(raw) => parse_llm_gateway_config(&raw)?,
+                Err(_) => None,
+            },
+        };
+        if let Some(gw) = &gateway
+            && gw.disable_direct_providers
+        {
+            return Ok(llm_gateway_auth_fragments(gw)?);
+        }
+
         let mut fragments = vec![self.fragment()?];
         for engine in [
             HarnessType::Codex,
@@ -2733,6 +2778,9 @@ impl IronProxyHarnessArgs {
             && let Some(fragment) = harness_auth_fragment("amazon-bedrock", "api_key")?
         {
             fragments.push(fragment);
+        }
+        if let Some(gw) = &gateway {
+            fragments.extend(llm_gateway_auth_fragments(gw)?);
         }
         Ok(fragments)
     }
@@ -4600,6 +4648,7 @@ mod tests {
             let pi = |auth_mode: Option<&str>| IronProxyHarnessArgs {
                 engine: engine.clone(),
                 auth_mode: auth_mode.map(str::to_owned),
+                llm_gateway_config: None,
             };
 
             let fragment = pi(None).fragment().unwrap();
@@ -4615,6 +4664,34 @@ mod tests {
             let error = pi(Some("access_token")).fragment().unwrap_err();
             assert!(error.to_string().contains("only api_key"), "{error}");
         }
+    }
+
+    #[test]
+    fn llm_gateway_disable_direct_providers_omits_public_provider_hosts() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let harness = IronProxyHarnessArgs {
+            engine: HarnessType::Omp,
+            auth_mode: None,
+            llm_gateway_config: Some(
+                r#"{"url":"https://llm-gateway.llm-gateway.svc.cluster.local","tokenEnv":"LLM_GATEWAY_TOKEN","disableDirectProviders":true,"providers":[{"id":"fireworks","apiKeyEnv":"FIREWORKS_API_KEY","header":"X-Fireworks-Api-Key"}]}"#
+                    .to_owned(),
+            ),
+        };
+        let fragments = harness.fragments().unwrap();
+        let hosts: Vec<String> = fragments
+            .iter()
+            .flat_map(|f| &f.transforms)
+            .flat_map(|t| &t.config.secrets)
+            .flat_map(|s| &s.rules)
+            .filter_map(|r| r.get("host").and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        assert_eq!(
+            hosts,
+            vec![
+                "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
+                "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
+            ]
+        );
     }
 
     #[test]

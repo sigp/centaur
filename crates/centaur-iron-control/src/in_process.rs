@@ -8,7 +8,7 @@
 //! Writes need an operator for Console's `created_by_id` columns: the Console
 //! system user (`centaur_console_db::SYSTEM_USER_EMAIL`), created on first use.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use centaur_console_db::areas::admin::{
     ProxyChange, ProxyRow, admin_proxy, create_proxy as db_create_proxy,
@@ -16,7 +16,8 @@ use centaur_console_db::areas::admin::{
 };
 use centaur_console_db::areas::principals::{
     GrantWrite, Grantee as DbGrantee, PermissionWrite, PrincipalError, PrincipalWrite, RoleWrite,
-    assign_role as db_assign_role, create_grant as db_create_grant, grant_payload, list_grants,
+    assign_role as db_assign_role, create_grant as db_create_grant,
+    destroy_grant as db_destroy_grant, grant_payload, list_grants,
     upsert_principal as db_upsert_principal, upsert_role as db_upsert_role,
     upsert_slack_channel_permission as db_upsert_slack_channel_permission,
 };
@@ -137,6 +138,56 @@ pub(crate) async fn create_grant(
     grant_payload(&row)
         .map(grant_from_payload)
         .map_err(|error| principal_error("create grant", error))
+}
+
+/// Revoke grants on ``role`` whose granted static secret carries a
+/// ``foreign_id`` starting with ``foreign_id_prefix`` and is not in
+/// ``keep_secret_oids``. Operator-created secrets (no matching prefix) are
+/// left untouched.
+pub(crate) async fn prune_role_managed_static_grants(
+    pool: &PgPool,
+    role: &str,
+    keep_secret_oids: &BTreeSet<String>,
+    foreign_id_prefix: &str,
+) -> Result<usize> {
+    let role_id = decode_oid(ROLE_OID_PREFIX, role).ok_or_else(|| not_found("role", role))?;
+    let rows = list_grants(pool, DbGrantee::Role(role_id))
+        .await
+        .map_err(|error| principal_error("list role grants for prune", error))?;
+    let mut removed = 0;
+    for row in rows {
+        let Some(static_id) = row.static_secret_id else {
+            continue;
+        };
+        let payload = grant_payload(&row)
+            .map_err(|error| principal_error("encode grant payload for prune", error))?;
+        let Some(secret_oid) = payload.static_secret_id.as_deref() else {
+            continue;
+        };
+        if keep_secret_oids.contains(secret_oid) {
+            continue;
+        }
+        let foreign_id: Option<String> =
+            sqlx::query_scalar("SELECT foreign_id FROM static_secrets WHERE id = $1")
+                .bind(static_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|error| IronControlError::InProcess {
+                    operation: "lookup static secret foreign_id",
+                    message: error.to_string(),
+                })?
+                .flatten();
+        if foreign_id
+            .as_deref()
+            .is_some_and(|fid| fid.starts_with(foreign_id_prefix))
+        {
+            db_destroy_grant(pool, &payload.id)
+                .await
+                .map_err(|error| principal_error("prune stale role grant", error))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub(crate) async fn upsert_static_secret(

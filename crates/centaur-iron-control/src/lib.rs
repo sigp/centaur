@@ -33,8 +33,8 @@ pub use principal::{
 };
 pub use registry::{
     GCP_AUTH_DEFAULT_SCOPE, RegisterError, RoleSecretWriter, RoleSpec, SecretInput, TranslateError,
-    gcp_auth_scopes_or_default, grant_inputs_to_role, register_role, secret_inputs_from_fragment,
-    source_from_placeholder, unique_foreign_id,
+    gcp_auth_scopes_or_default, grant_inputs_to_role, register_role, register_role_and_prune,
+    secret_inputs_from_fragment, source_from_placeholder, unique_foreign_id,
 };
 pub use session::SessionRegistrar;
 pub use util::{managed_labels, slugify};

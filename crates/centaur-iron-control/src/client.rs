@@ -146,6 +146,24 @@ impl IronControlClient {
         in_process::list_role_grants(&self.pool, role).await
     }
 
+    /// Revoke grants on ``role`` for Centaur-managed static secrets (whose
+    /// ``foreign_id`` starts with ``foreign_id_prefix``) that are not in
+    /// ``keep_secret_oids``.
+    pub async fn prune_role_managed_static_grants(
+        &self,
+        role: &str,
+        keep_secret_oids: &std::collections::BTreeSet<String>,
+        foreign_id_prefix: &str,
+    ) -> Result<usize> {
+        in_process::prune_role_managed_static_grants(
+            &self.pool,
+            role,
+            keep_secret_oids,
+            foreign_id_prefix,
+        )
+        .await
+    }
+
     // ----- proxies ---------------------------------------------------------
 
     /// Register a proxy owned by ``principal_id``, optionally bound to the
