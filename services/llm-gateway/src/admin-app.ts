@@ -1,4 +1,6 @@
+import { readFileSync } from "fs";
 import { Hono, type Context } from "hono";
+import { join } from "path";
 import type { TeamTokenPolicy } from "./auth";
 import { AccessAuthError, type AdminAuthenticator, type AdminIdentity } from "./cf-access";
 import type { LlmStore, TeamPolicyPatch, TeamProviderLimitPatch } from "./db";
@@ -357,12 +359,40 @@ export function createAdminApp(deps: AdminAppDeps): Hono {
     return c.json({ items });
   });
 
+  const FONT_FILES = new Set([
+    "GeneralSans-Extralight.woff2",
+    "GeneralSans-Regular.woff2",
+    "GeneralSans-Medium.woff2",
+    "GeneralSans-Bold.woff2",
+  ]);
+  const fontCache = new Map<string, Uint8Array>();
+  app.get("/assets/fonts/:name", (c) => {
+    const name = c.req.param("name");
+    if (!FONT_FILES.has(name)) return c.notFound();
+    let bytes = fontCache.get(name);
+    if (!bytes) {
+      try {
+        bytes = new Uint8Array(readFileSync(join(import.meta.dir, "assets", "fonts", name)));
+        fontCache.set(name, bytes);
+      } catch {
+        return c.notFound();
+      }
+    }
+    return new Response(bytes as unknown as BodyInit, {
+      status: 200,
+      headers: {
+        "content-type": "font/woff2",
+        "cache-control": "public, max-age=31536000, immutable",
+      },
+    });
+  });
+
   app.get("/", async (c) => {
     const auth = await requireAuth(c);
     if (auth instanceof Response) return auth;
     return c.html(renderAdminUiHtml(), 200, {
       "content-security-policy":
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';",
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",
       "cache-control": "no-store",

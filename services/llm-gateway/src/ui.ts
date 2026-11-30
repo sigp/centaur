@@ -1,250 +1,433 @@
 export function renderAdminUiHtml(): string {
   return `<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-product="sigma-prime" data-theme="dark">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>LLM Gateway · Sigma Prime</title>
+<script>
+  try {
+    var saved = localStorage.getItem('sp-theme');
+    if (saved === 'light' || saved === 'dark') {
+      document.documentElement.setAttribute('data-theme', saved);
+    }
+  } catch (e) {}
+</script>
 <style>
+  /* General Sans by Indian Type Foundry, distributed under the Fontshare licence (https://fontshare.com/terms). */
+  @font-face { font-family: 'General Sans'; font-weight: 200; font-style: normal; font-display: swap; src: url('/assets/fonts/GeneralSans-Extralight.woff2') format('woff2'); }
+  @font-face { font-family: 'General Sans'; font-weight: 400; font-style: normal; font-display: swap; src: url('/assets/fonts/GeneralSans-Regular.woff2') format('woff2'); }
+  @font-face { font-family: 'General Sans'; font-weight: 500; font-style: normal; font-display: swap; src: url('/assets/fonts/GeneralSans-Medium.woff2') format('woff2'); }
+  @font-face { font-family: 'General Sans'; font-weight: 700; font-style: normal; font-display: swap; src: url('/assets/fonts/GeneralSans-Bold.woff2') format('woff2'); }
+
+  /* @sigp/design-tokens@1.1.1 — sigma-prime monochrome foundation */
   :root {
-    --bg: #0b0e14;
-    --panel: #121722;
-    --panel-2: #171e2c;
-    --border: #232c3d;
-    --border-hi: #33415a;
-    --text: #e6ecf5;
-    --muted: #8a97ad;
-    --accent: #60a5fa;
-    --accent-dim: rgba(96, 165, 250, 0.14);
-    --green: #34d399;
-    --amber: #fbbf24;
-    --red: #f87171;
-    --purple: #a78bfa;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    --sp-font-sans: 'General Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+    --sp-font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+    --sp-text-xs: 12px;
+    --sp-text-sm: 13px;
+    --sp-text-md: 14px;
+    --sp-text-base: 16px;
+    --sp-text-lg: 18px;
+    --sp-text-xl: 20px;
+    --sp-text-3xl: 26px;
+    --sp-leading-tight: 1;
+    --sp-leading-snug: 1.3;
+    --sp-leading-normal: 1.45;
+    --sp-tracking-tight: -0.02em;
+    --sp-tracking-caps: 0.05em;
+    --sp-weight-regular: 400;
+    --sp-weight-medium: 500;
+    --sp-weight-bold: 700;
+    --sp-space-1: 4px;
+    --sp-space-2: 8px;
+    --sp-space-3: 12px;
+    --sp-space-4: 16px;
+    --sp-space-5: 20px;
+    --sp-space-6: 24px;
+    --sp-radius-xs: 2px;
+    --sp-radius-sm: 3px;
+    --sp-radius-md: 4px;
+    --sp-radius-xl: 6px;
+    --sp-control-sm: 30px;
+    --sp-control-md: 36px;
+    --sp-header: 60px;
+    --sp-content-xl: 1440px;
+    --sp-duration-fast: 150ms;
+    --sp-ease: cubic-bezier(.2, .7, .2, 1);
   }
+  :root, [data-theme="dark"] {
+    --sp-page: #0c0c0c;
+    --sp-canvas: #080808;
+    --sp-surface: #161616;
+    --sp-surface-raised: #202020;
+    --sp-surface-overlay: #292929;
+    --sp-surface-input: #080808;
+    --sp-surface-inset: #080808;
+    --sp-surface-hover: #292929;
+    --sp-surface-selected: rgba(255, 255, 255, 0.1);
+    --sp-text: #ededed;
+    --sp-text-secondary: #c4c4c4;
+    --sp-text-muted: #a3a3a3;
+    --sp-text-disabled: #737373;
+    --sp-border: #333333;
+    --sp-border-strong: #737373;
+    --sp-border-interactive: #a3a3a3;
+    --sp-accent: #ffffff;
+    --sp-accent-hover: #e5e5e5;
+    --sp-accent-tint: rgba(255, 255, 255, 0.12);
+    --sp-accent-border: rgba(255, 255, 255, 0.45);
+    --sp-on-accent: #000000;
+    --sp-focus: #ffffff;
+    --sp-brand-ink: #ffffff;
+    --sp-chart-grid: #333333;
+    --sp-chart-axis: #a3a3a3;
+    --sp-shadow-2: 0 6px 20px rgba(0,0,0,.55);
+    --sp-shadow-3: 0 18px 48px rgba(0,0,0,.65);
+    --sp-success: #61cb7c;
+    --sp-success-tint: rgba(97, 203, 124, 0.14);
+    --sp-success-border: rgba(97, 203, 124, 0.45);
+    --sp-warning: #f0b135;
+    --sp-warning-tint: rgba(240, 177, 53, 0.14);
+    --sp-warning-border: rgba(240, 177, 53, 0.45);
+    --sp-danger: #fa6863;
+    --sp-danger-tint: rgba(250, 104, 99, 0.14);
+    --sp-danger-border: rgba(250, 104, 99, 0.45);
+    --sp-info: #8faed0;
+    --sp-info-tint: rgba(143, 174, 208, 0.14);
+    --sp-info-border: rgba(143, 174, 208, 0.45);
+    --sp-series-1: #3b9eff;
+    --sp-series-2: #f79133;
+    --sp-series-3: #00d4aa;
+    --sp-series-4: #deba42;
+    --sp-series-5: #cd52ad;
+    --sp-series-6: #61cb7c;
+    --sp-series-7: #c2bdfc;
+    --sp-series-8: #fa6863;
+  }
+  [data-theme="light"] {
+    --sp-page: #fafafa;
+    --sp-canvas: #eeeeee;
+    --sp-surface: #ffffff;
+    --sp-surface-raised: #f5f5f5;
+    --sp-surface-overlay: #f5f5f5;
+    --sp-surface-input: #f5f5f5;
+    --sp-surface-inset: #eeeeee;
+    --sp-surface-hover: #e5e5e5;
+    --sp-surface-selected: rgba(0, 0, 0, 0.06);
+    --sp-text: #1a1a1a;
+    --sp-text-secondary: #525252;
+    --sp-text-muted: #666666;
+    --sp-text-disabled: #a3a3a3;
+    --sp-border: #d4d4d4;
+    --sp-border-strong: #737373;
+    --sp-border-interactive: #737373;
+    --sp-accent: #000000;
+    --sp-accent-hover: #333333;
+    --sp-accent-tint: rgba(0, 0, 0, 0.08);
+    --sp-accent-border: rgba(0, 0, 0, 0.45);
+    --sp-on-accent: #ffffff;
+    --sp-focus: #000000;
+    --sp-brand-ink: #000000;
+    --sp-chart-grid: #d4d4d4;
+    --sp-chart-axis: #737373;
+    --sp-shadow-2: 0 3px 6px rgba(0,0,0,.12), 0 3px 6px rgba(0,0,0,.16);
+    --sp-shadow-3: 0 10px 20px rgba(0,0,0,.16), 0 6px 6px rgba(0,0,0,.18);
+    --sp-success: #007f35;
+    --sp-success-tint: rgba(0, 127, 53, 0.1);
+    --sp-success-border: rgba(0, 127, 53, 0.45);
+    --sp-warning: #986200;
+    --sp-warning-tint: rgba(152, 98, 0, 0.1);
+    --sp-warning-border: rgba(152, 98, 0, 0.45);
+    --sp-danger: #cc272e;
+    --sp-danger-tint: rgba(204, 39, 46, 0.1);
+    --sp-danger-border: rgba(204, 39, 46, 0.45);
+    --sp-info: #516f8e;
+    --sp-info-tint: rgba(81, 111, 142, 0.1);
+    --sp-info-border: rgba(81, 111, 142, 0.45);
+    --sp-series-1: #0e6fcf;
+    --sp-series-2: #c46200;
+    --sp-series-3: #00838f;
+    --sp-series-4: #8a6d00;
+    --sp-series-5: #a83fb8;
+    --sp-series-6: #05893e;
+    --sp-series-7: #5a3ecb;
+    --sp-series-8: #cc272e;
+  }
+
   * { box-sizing: border-box; }
-  body {
+  html, body {
     margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    font-size: 14px;
-    line-height: 1.45;
+    background: var(--sp-page);
+    color: var(--sp-text);
+    font-family: var(--sp-font-sans);
+    font-size: var(--sp-text-md);
+    line-height: var(--sp-leading-normal);
+    -webkit-font-smoothing: antialiased;
   }
-  a { color: var(--accent); text-decoration: none; }
+  a { color: var(--sp-text); text-decoration: underline; text-underline-offset: 2px; }
   button, input, select {
     font-family: inherit;
-    font-size: 13px;
-    color: var(--text);
+    font-size: var(--sp-text-sm);
+    color: var(--sp-text);
   }
+  :focus-visible {
+    outline: 2px solid var(--sp-focus);
+    outline-offset: 2px;
+  }
+
+  /* Suite header chrome (60px height, monochrome brand mark) */
   .topbar {
     position: sticky;
     top: 0;
     z-index: 20;
-    background: rgba(11, 14, 20, 0.92);
-    backdrop-filter: blur(8px);
-    border-bottom: 1px solid var(--border);
-    padding: 12px 24px;
+    min-height: var(--sp-header);
+    background: var(--sp-canvas);
+    border-bottom: 1px solid var(--sp-border);
+    padding: 10px var(--sp-space-6);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: var(--sp-space-4);
     flex-wrap: wrap;
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 10px;
-    font-weight: 600;
+    font-weight: var(--sp-weight-medium);
     font-size: 15px;
+    letter-spacing: var(--sp-tracking-tight);
   }
-  .dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--green);
-    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+  .brand-mark {
+    width: 22px;
+    height: 20px;
+    color: var(--sp-brand-ink);
+    flex-shrink: 0;
   }
+  .brand-sep { color: var(--sp-border-strong); font-weight: 400; }
+
   .badge {
     display: inline-flex;
     align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: var(--sp-radius-sm);
     font-size: 11px;
-    font-weight: 600;
+    font-weight: var(--sp-weight-medium);
     letter-spacing: 0.02em;
-    border: 1px solid var(--border-hi);
-    background: var(--panel-2);
-    color: var(--muted);
+    border: 1px solid var(--sp-border);
+    background: var(--sp-surface-raised);
+    color: var(--sp-text-secondary);
+    text-transform: uppercase;
   }
-  .badge.admin { color: var(--accent); border-color: rgba(96,165,250,0.4); background: var(--accent-dim); }
-  .badge.ok { color: var(--green); border-color: rgba(52,211,153,0.35); background: rgba(52,211,153,0.1); }
-  .badge.warn { color: var(--amber); border-color: rgba(251,191,36,0.35); background: rgba(251,191,36,0.1); }
-  .badge.err { color: var(--red); border-color: rgba(248,113,113,0.35); background: rgba(248,113,113,0.1); }
+  .badge.admin { color: var(--sp-text); border-color: var(--sp-accent-border); background: var(--sp-accent-tint); }
+  .badge.ok { color: var(--sp-success); border-color: var(--sp-success-border); background: var(--sp-success-tint); }
+  .badge.warn { color: var(--sp-warning); border-color: var(--sp-warning-border); background: var(--sp-warning-tint); }
+  .badge.err { color: var(--sp-danger); border-color: var(--sp-danger-border); background: var(--sp-danger-tint); }
+
   .nav {
     display: flex;
-    gap: 4px;
-    background: var(--panel);
+    gap: 2px;
+    background: var(--sp-surface);
     padding: 3px;
-    border-radius: 8px;
-    border: 1px solid var(--border);
+    border-radius: var(--sp-radius-md);
+    border: 1px solid var(--sp-border);
   }
   .nav button {
     background: transparent;
-    border: none;
-    padding: 6px 14px;
-    border-radius: 6px;
+    border: 1px solid transparent;
+    padding: 5px 12px;
+    border-radius: var(--sp-radius-sm);
     cursor: pointer;
-    color: var(--muted);
-    font-weight: 500;
+    color: var(--sp-text-muted);
+    font-weight: var(--sp-weight-medium);
+    transition: background var(--sp-duration-fast) var(--sp-ease), color var(--sp-duration-fast) var(--sp-ease);
   }
+  .nav button:hover { color: var(--sp-text); }
   .nav button.active {
-    background: var(--panel-2);
-    color: var(--text);
-    box-shadow: inset 0 0 0 1px var(--border-hi);
+    background: var(--sp-surface-raised);
+    color: var(--sp-text);
+    border-color: var(--sp-border);
   }
-  .controls { display: flex; align-items: center; gap: 10px; }
+
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* Buttons (@sigp/ui sharp 4px corners, high-contrast monochrome primary) */
   .btn {
-    background: var(--panel-2);
-    border: 1px solid var(--border-hi);
-    border-radius: 6px;
-    padding: 6px 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: var(--sp-control-md);
+    padding: 0 12px;
+    background: var(--sp-surface-raised);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-md);
     cursor: pointer;
-    font-weight: 500;
+    font-weight: var(--sp-weight-medium);
+    transition: background var(--sp-duration-fast) var(--sp-ease), border-color var(--sp-duration-fast) var(--sp-ease);
   }
-  .btn:hover:not(:disabled) { border-color: var(--accent); }
-  .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
-  .btn.primary:hover:not(:disabled) { background: #1d4ed8; }
-  .btn.danger { color: var(--red); border-color: rgba(248,113,113,0.4); }
-  .btn.sm { padding: 4px 9px; font-size: 12px; }
+  .btn:hover:not(:disabled) { background: var(--sp-surface-hover); border-color: var(--sp-border-interactive); }
+  .btn.primary { background: var(--sp-accent); border-color: var(--sp-accent); color: var(--sp-on-accent); }
+  .btn.primary:hover:not(:disabled) { background: var(--sp-accent-hover); border-color: var(--sp-accent-hover); }
+  .btn.danger { color: var(--sp-danger); border-color: var(--sp-danger-border); background: var(--sp-danger-tint); }
+  .btn.danger:hover:not(:disabled) { border-color: var(--sp-danger); }
+  .btn.sm { height: var(--sp-control-sm); padding: 0 10px; font-size: var(--sp-text-xs); }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
   select, input[type="text"], input[type="number"] {
-    background: var(--bg);
-    border: 1px solid var(--border-hi);
-    border-radius: 6px;
-    padding: 6px 9px;
+    height: var(--sp-control-sm);
+    background: var(--sp-surface-input);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-md);
+    padding: 0 9px;
   }
-  input[type="number"] { width: 105px; font-family: var(--mono); }
-  input:disabled, select:disabled { opacity: 0.55; cursor: not-allowed; }
-  .container { max-width: 1380px; margin: 0 auto; padding: 20px 24px 56px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 18px; }
+  select:hover:not(:disabled), input:hover:not(:disabled) { border-color: var(--sp-border-interactive); }
+  input[type="number"] { width: 108px; font-family: var(--sp-font-mono); }
+  input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
+  input[type="checkbox"] { accent-color: var(--sp-accent); width: 14px; height: 14px; cursor: pointer; }
+
+  .container { max-width: var(--sp-content-xl); margin: 0 auto; padding: var(--sp-space-6) var(--sp-space-6) 56px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sp-space-4); margin-bottom: var(--sp-space-4); }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-space-4); margin-bottom: var(--sp-space-4); }
   @media (max-width: 960px) { .grid-4 { grid-template-columns: repeat(2, 1fr); } .grid-2 { grid-template-columns: 1fr; } }
+
   .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px 18px;
-    margin-bottom: 16px;
+    background: var(--sp-surface);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-md);
+    padding: var(--sp-space-4) var(--sp-space-5);
+    margin-bottom: var(--sp-space-4);
   }
-  .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-  .kpi-val { font-size: 26px; font-weight: 650; font-family: var(--mono); margin-top: 6px; }
-  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--sp-text-muted);
+    text-transform: uppercase;
+    letter-spacing: var(--sp-tracking-caps);
+    font-weight: var(--sp-weight-medium);
+  }
+  .kpi-val {
+    font-size: var(--sp-text-3xl);
+    font-weight: var(--sp-weight-medium);
+    letter-spacing: var(--sp-tracking-tight);
+    font-family: var(--sp-font-mono);
+    margin-top: 6px;
+  }
+  .kpi-sub { font-size: var(--sp-text-xs); color: var(--sp-text-muted); margin-top: 4px; }
   .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-bottom: 12px;
+    margin-bottom: var(--sp-space-3);
     flex-wrap: wrap;
   }
-  .card-title { font-size: 14px; font-weight: 600; }
+  .card-title { font-size: var(--sp-text-md); font-weight: var(--sp-weight-medium); letter-spacing: var(--sp-tracking-tight); }
+
   table { width: 100%; border-collapse: collapse; }
   th, td {
     text-align: left;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border);
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--sp-border);
     vertical-align: middle;
   }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
-  td.num, th.num { text-align: right; font-family: var(--mono); }
+  th {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: var(--sp-tracking-caps);
+    color: var(--sp-text-muted);
+    font-weight: var(--sp-weight-medium);
+  }
+  tr:last-child td { border-bottom: none; }
+  td.num, th.num { text-align: right; font-family: var(--sp-font-mono); }
   tr.clickable { cursor: pointer; }
-  tr.clickable:hover { background: rgba(96, 165, 250, 0.06); }
-  .mono { font-family: var(--mono); font-size: 12.5px; }
-  .muted { color: var(--muted); }
+  tr.clickable:hover { background: var(--sp-surface-selected); }
+  .mono { font-family: var(--sp-font-mono); font-size: 12.5px; }
+  .muted { color: var(--sp-text-muted); }
+
   .bar-track {
     width: 100%;
-    height: 8px;
-    background: var(--bg);
-    border-radius: 999px;
+    height: 6px;
+    background: var(--sp-surface-inset);
+    border-radius: var(--sp-radius-xs);
     overflow: hidden;
-    border: 1px solid var(--border);
+    border: 1px solid var(--sp-border);
   }
-  .bar-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease; }
-  .bar-fill.green { background: var(--green); }
-  .bar-fill.amber { background: var(--amber); }
-  .bar-fill.red { background: var(--red); }
-  .legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .bar-fill { height: 100%; transition: width 0.25s var(--sp-ease); }
+  .bar-fill.green { background: var(--sp-success); }
+  .bar-fill.amber { background: var(--sp-warning); }
+  .bar-fill.red { background: var(--sp-danger); }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: var(--sp-text-xs); color: var(--sp-text-secondary); }
   .legend-item { display: inline-flex; align-items: center; gap: 6px; }
-  .swatch { width: 10px; height: 10px; border-radius: 2px; }
+  .swatch { width: 10px; height: 10px; border-radius: var(--sp-radius-xs); }
+
   .team-card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px 18px;
-    margin-bottom: 16px;
+    background: var(--sp-surface);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-md);
+    padding: var(--sp-space-4) var(--sp-space-5);
+    margin-bottom: var(--sp-space-4);
   }
   .team-fields {
     display: flex;
     flex-wrap: wrap;
     gap: 14px;
     align-items: flex-end;
-    padding: 12px;
-    background: var(--panel-2);
-    border-radius: 8px;
-    border: 1px solid var(--border);
+    padding: 12px 14px;
+    background: var(--sp-surface-raised);
+    border-radius: var(--sp-radius-md);
+    border: 1px solid var(--sp-border);
     margin: 12px 0;
   }
-  .field { display: flex; flex-direction: column; gap: 4px; }
-  .field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
-  .models-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    margin-top: 8px;
-  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 11px; color: var(--sp-text-muted); text-transform: uppercase; letter-spacing: var(--sp-tracking-caps); font-weight: var(--sp-weight-medium); }
+  .models-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
   .model-chip {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     padding: 4px 9px;
-    border-radius: 6px;
-    background: var(--bg);
-    border: 1px solid var(--border-hi);
-    font-size: 12px;
-    font-family: var(--mono);
+    border-radius: var(--sp-radius-sm);
+    background: var(--sp-surface-input);
+    border: 1px solid var(--sp-border);
+    font-size: var(--sp-text-xs);
+    font-family: var(--sp-font-mono);
   }
-  .filters { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; align-items: center; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
+
   .toast {
     position: fixed;
     right: 20px;
     bottom: 20px;
-    background: var(--panel-2);
-    border: 1px solid var(--border-hi);
+    background: var(--sp-surface-overlay);
+    border: 1px solid var(--sp-border-strong);
     padding: 10px 14px;
-    border-radius: 8px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-    z-index: 50;
-    font-size: 13px;
+    border-radius: var(--sp-radius-md);
+    box-shadow: var(--sp-shadow-2);
+    z-index: 70;
+    font-size: var(--sp-text-sm);
     display: none;
   }
-  .toast.ok { border-color: var(--green); }
-  .toast.err { border-color: var(--red); }
+  .toast.ok { border-color: var(--sp-success); }
+  .toast.err { border-color: var(--sp-danger); }
+
   .modal-bg {
     position: fixed;
     inset: 0;
-    background: rgba(0,0,0,0.65);
+    background: rgba(0,0,0,0.68);
     display: none;
     align-items: center;
     justify-content: center;
-    z-index: 40;
+    z-index: 60;
     padding: 20px;
   }
   .modal {
-    background: var(--panel);
-    border: 1px solid var(--border-hi);
-    border-radius: 10px;
+    background: var(--sp-surface);
+    border: 1px solid var(--sp-border-strong);
+    border-radius: var(--sp-radius-md);
+    box-shadow: var(--sp-shadow-3);
     max-width: 820px;
     width: 100%;
     max-height: 85vh;
@@ -252,56 +435,62 @@ export function renderAdminUiHtml(): string {
     padding: 18px 20px;
   }
   pre {
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    background: var(--sp-surface-inset);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-sm);
     padding: 10px;
     overflow: auto;
     max-height: 280px;
-    font-family: var(--mono);
-    font-size: 12px;
+    font-family: var(--sp-font-mono);
+    font-size: var(--sp-text-xs);
     white-space: pre-wrap;
     word-break: break-word;
   }
-  .empty { text-align: center; padding: 28px; color: var(--muted); }
-  .pill-toggle { display: inline-flex; border: 1px solid var(--border-hi); border-radius: 6px; overflow: hidden; }
-  .pill-toggle button { border: none; background: transparent; padding: 4px 10px; cursor: pointer; color: var(--muted); font-size: 12px; }
-  .pill-toggle button.active { background: var(--accent-dim); color: var(--accent); font-weight: 600; }
+  .empty { text-align: center; padding: 28px; color: var(--sp-text-muted); }
+  .pill-toggle { display: inline-flex; border: 1px solid var(--sp-border); border-radius: var(--sp-radius-md); overflow: hidden; background: var(--sp-surface-input); }
+  .pill-toggle button { border: none; background: transparent; padding: 4px 10px; cursor: pointer; color: var(--sp-text-muted); font-size: var(--sp-text-xs); font-weight: var(--sp-weight-medium); }
+  .pill-toggle button.active { background: var(--sp-accent); color: var(--sp-on-accent); }
 </style>
 </head>
 <body>
-  <div class="topbar">
+  <header class="topbar">
     <div class="brand">
-      <span class="dot"></span>
+      <svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="222 228 122 112" fill="none" stroke="currentColor" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+        <path d="M318.995,274.74c0,0-33.923,0-54.085,0s-27.587,15.874-27.587,27.075s10.497,27.075,27.587,27.075s27.074-14.466,27.074-27.075c0-12.609,0-25.155,0-25.155" fill="none" stroke="currentColor" stroke-width="19.6" stroke-miterlimit="10" />
+        <line x1="331.41" y1="238.926" x2="331.41" y2="271.676" stroke="currentColor" stroke-width="13" />
+      </svg>
+      <span>Sigma Prime</span>
+      <span class="brand-sep">/</span>
       <span>LLM Gateway</span>
       <span id="env-badge" class="badge">...</span>
     </div>
-    <div class="nav">
+    <nav class="nav" aria-label="Primary">
       <button data-tab="overview" class="active">Overview</button>
       <button data-tab="teams">Teams &amp; Limits</button>
       <button data-tab="calls">Calls &amp; Denials</button>
       <button data-tab="audit">Audit Log</button>
-    </div>
+    </nav>
     <div class="controls">
-      <select id="days-select">
+      <select id="days-select" aria-label="Time window">
         <option value="7">Last 7d</option>
         <option value="14" selected>Last 14d</option>
         <option value="30">Last 30d</option>
       </select>
       <button id="refresh-btn" class="btn sm">Refresh</button>
+      <button id="theme-btn" class="btn sm" title="Toggle light/dark mode">Theme</button>
       <span id="user-badge" class="badge">...</span>
     </div>
-  </div>
+  </header>
 
-  <div class="container">
+  <main class="container">
     <div id="tab-overview"></div>
     <div id="tab-teams" style="display:none"></div>
     <div id="tab-calls" style="display:none"></div>
     <div id="tab-audit" style="display:none"></div>
-  </div>
+  </main>
 
   <div id="modal-bg" class="modal-bg">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true">
       <div class="card-head">
         <span class="card-title" id="modal-title">Call Detail</span>
         <button id="modal-close" class="btn sm">Close</button>
@@ -310,11 +499,11 @@ export function renderAdminUiHtml(): string {
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status"></div>
 
 <script>
 (() => {
-  const PALETTE = ['#60a5fa','#34d399','#a78bfa','#fbbf24','#f472b6','#38bdf8','#fb923c','#94a3b8'];
+  const SERIES_VARS = ['--sp-series-1','--sp-series-2','--sp-series-3','--sp-series-4','--sp-series-5','--sp-series-6','--sp-series-7','--sp-series-8'];
   const state = {
     me: null,
     tab: 'overview',
@@ -327,6 +516,9 @@ export function renderAdminUiHtml(): string {
     auditData: null,
   };
 
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
+  }
   function esc(v) {
     return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
   }
@@ -358,6 +550,9 @@ export function renderAdminUiHtml(): string {
   }
 
   function renderStackedChart(rows, days) {
+    const palette = SERIES_VARS.map(cssVar);
+    const gridColor = cssVar('--sp-chart-grid');
+    const axisColor = cssVar('--sp-chart-axis');
     const dayKeys = [];
     const now = new Date();
     for (let i = days - 1; i >= 0; i--) {
@@ -377,7 +572,7 @@ export function renderAdminUiHtml(): string {
       if (!m) return 0;
       let s = 0; for (const v of m.values()) s += v; return s;
     }));
-    const W = 900, H = 210, padL = 54, padR = 12, padT = 14, padB = 28;
+    const W = 900, H = 210, padL = 56, padR = 12, padT = 14, padB = 28;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const slot = plotW / dayKeys.length;
     const barW = Math.max(6, Math.min(34, slot * 0.68));
@@ -385,8 +580,8 @@ export function renderAdminUiHtml(): string {
     for (let i = 0; i <= 4; i++) {
       const y = padT + (plotH * i) / 4;
       const val = maxDay * (1 - i / 4);
-      svg += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="#1e2738" stroke-width="1"/>';
-      svg += '<text x="' + (padL - 8) + '" y="' + (y + 4) + '" text-anchor="end" fill="#8a97ad" font-size="10" font-family="monospace">' + esc(usd(val)) + '</text>';
+      svg += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '" stroke="' + esc(gridColor) + '" stroke-width="1"/>';
+      svg += '<text x="' + (padL - 8) + '" y="' + (y + 4) + '" text-anchor="end" fill="' + esc(axisColor) + '" font-size="10" font-family="monospace">' + esc(usd(val)) + '</text>';
     }
     dayKeys.forEach((day, idx) => {
       const x = padL + idx * slot + (slot - barW) / 2;
@@ -399,18 +594,18 @@ export function renderAdminUiHtml(): string {
           const h = (v / maxDay) * plotH;
           const y = padT + plotH - acc - h;
           acc += h;
-          const col = PALETTE[si % PALETTE.length];
-          svg += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(1, h).toFixed(1) + '" rx="2" fill="' + col + '"><title>' + esc(day + ' · ' + s + ': ' + usd(v)) + '</title></rect>';
+          const col = palette[si % palette.length];
+          svg += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(1, h).toFixed(1) + '" rx="2" fill="' + esc(col) + '"><title>' + esc(day + ' · ' + s + ': ' + usd(v)) + '</title></rect>';
         });
       }
       const step = days > 20 ? 3 : days > 10 ? 2 : 1;
       if (idx % step === 0 || idx === dayKeys.length - 1) {
-        svg += '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="#8a97ad" font-size="10" font-family="monospace">' + esc(day.slice(5)) + '</text>';
+        svg += '<text x="' + (x + barW / 2).toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" fill="' + esc(axisColor) + '" font-size="10" font-family="monospace">' + esc(day.slice(5)) + '</text>';
       }
     });
     svg += '</svg>';
     const legend = series.length
-      ? '<div class="legend">' + series.map((s, si) => '<span class="legend-item"><span class="swatch" style="background:' + PALETTE[si % PALETTE.length] + '"></span>' + esc(s) + ' (' + usd(seriesTotals.get(s)) + ')</span>').join('') + '</div>'
+      ? '<div class="legend">' + series.map((s, si) => '<span class="legend-item"><span class="swatch" style="background:' + esc(palette[si % palette.length]) + '"></span>' + esc(s) + ' (' + usd(seriesTotals.get(s)) + ')</span>').join('') + '</div>'
       : '<div class="empty">No spend recorded in this window yet.</div>';
     return svg + legend;
   }
@@ -442,13 +637,13 @@ export function renderAdminUiHtml(): string {
       + '</div>'
 
       + '<div class="card">'
-      + '  <div class="card-head"><span class="card-title">Team Budget Burn</span><span class="muted" style="font-size:12px">Click "Teams &amp; Limits" to adjust caps</span></div>'
+      + '  <div class="card-head"><span class="card-title">Team Budget Burn</span><span class="muted" style="font-size:12px">Use "Teams &amp; Limits" to adjust caps</span></div>'
       + '  <table><thead><tr><th>Team</th><th>Status</th><th>Daily Burn</th><th class="num">Today / Cap</th><th>Monthly Burn</th><th class="num">MTD / Cap</th></tr></thead><tbody>'
       + d.teamBurn.map((t) => {
           const dp = pct(t.todayUsd, t.dailyBudgetUsd);
           const mp = pct(t.monthUsd, t.monthlyBudgetUsd);
           return '<tr>'
-            + '<td class="mono" style="font-weight:600">' + esc(t.team) + '</td>'
+            + '<td class="mono" style="font-weight:500">' + esc(t.team) + '</td>'
             + '<td>' + (t.enabled ? '<span class="badge ok">Active</span>' : '<span class="badge err">Disabled</span>') + '</td>'
             + '<td style="width:18%"><div class="bar-track"><div class="bar-fill ' + burnClass(dp) + '" style="width:' + dp.toFixed(1) + '%"></div></div></td>'
             + '<td class="num">' + usd(t.todayUsd) + ' <span class="muted">/ ' + usd(t.dailyBudgetUsd) + '</span></td>'
@@ -499,7 +694,7 @@ export function renderAdminUiHtml(): string {
           return '<div class="team-card" data-team="' + esc(t.team) + '">'
             + '<div class="card-head">'
             + '  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
-            + '    <span style="font-size:16px;font-weight:650" class="mono">' + esc(t.team) + '</span>'
+            + '    <span style="font-size:16px;font-weight:500" class="mono">' + esc(t.team) + '</span>'
             + (t.enabled ? '<span class="badge ok">Active</span>' : '<span class="badge err">Disabled</span>')
             + (t.requireZdr ? '<span class="badge">ZDR Locked</span>' : '')
             + '    <span class="muted mono" style="font-size:12px">Today ' + usd(t.spend.todayUsd) + ' · MTD ' + usd(t.spend.monthUsd) + ' (' + num(t.spend.monthCalls) + ' calls)</span>'
@@ -508,16 +703,16 @@ export function renderAdminUiHtml(): string {
             + '</div>'
 
             + '<div class="team-fields">'
-            + '  <div class="field"><label>Team Active</label><label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text);text-transform:none"><input type="checkbox" class="t-enabled" ' + (t.enabled ? 'checked' : '') + ' ' + dis + '/> Enabled</label></div>'
+            + '  <div class="field"><label>Team Active</label><label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--sp-text);text-transform:none"><input type="checkbox" class="t-enabled" ' + (t.enabled ? 'checked' : '') + ' ' + dis + '/> Enabled</label></div>'
             + '  <div class="field"><label>Daily Cap ($)</label><input type="number" step="0.01" min="0" class="t-daily" value="' + esc(t.dailyBudgetUsd) + '" ' + dis + '/></div>'
             + '  <div class="field"><label>Monthly Cap ($)</label><input type="number" step="0.01" min="0" class="t-monthly" value="' + esc(t.monthlyBudgetUsd) + '" ' + dis + '/></div>'
             + '  <div class="field"><label>Per-User Daily ($)</label><input type="number" step="0.01" min="0" placeholder="none" class="t-udaily" value="' + (t.userDailyBudgetUsd ?? '') + '" ' + dis + '/></div>'
             + '  <div class="field"><label>Per-User Monthly ($)</label><input type="number" step="0.01" min="0" placeholder="none" class="t-umonthly" value="' + (t.userMonthlyBudgetUsd ?? '') + '" ' + dis + '/></div>'
-            + (isAdmin ? '  <button class="btn primary save-team-btn">Save Team Policy</button>' : '')
+            + (isAdmin ? '  <button class="btn primary sm save-team-btn">Save Team Policy</button>' : '')
             + '</div>'
 
             + '<div style="margin:10px 0 14px">'
-            + '  <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:6px">'
+            + '  <label style="font-size:12px;color:var(--sp-text-muted);display:inline-flex;align-items:center;gap:6px">'
             + '    <input type="checkbox" class="t-all-models" ' + (allModelsChecked ? 'checked' : '') + ' ' + dis + '/> Allow all approved catalog models'
             + '  </label>'
             + '  <div class="models-grid t-models-box" style="' + (allModelsChecked ? 'display:none' : '') + '">'
@@ -525,7 +720,7 @@ export function renderAdminUiHtml(): string {
             + '  </div>'
             + '</div>'
 
-            + '<div style="font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;margin-bottom:6px">Per-Provider Limits</div>'
+            + '<div style="font-size:11px;font-weight:500;color:var(--sp-text-muted);text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px">Per-Provider Limits</div>'
             + '<table><thead><tr><th>Provider</th><th class="num">Today / MTD</th><th>Enabled</th><th>Daily Cap ($)</th><th>Monthly Cap ($)</th><th>RPM Limit</th>' + (isAdmin ? '<th></th>' : '') + '</tr></thead><tbody>'
             + t.providerLimits.map((pl) => '<tr data-provider="' + esc(pl.provider) + '">'
                 + '<td><div style="font-weight:500">' + esc(pl.providerName) + '</div><div class="mono muted" style="font-size:11px">' + esc(pl.provider) + '</div></td>'
@@ -742,6 +937,11 @@ export function renderAdminUiHtml(): string {
     renderCalls();
   }
 
+  function updateThemeButton() {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    document.getElementById('theme-btn').textContent = cur === 'dark' ? 'Light' : 'Dark';
+  }
+
   async function loadAll() {
     try {
       const [me, overview, teamsData, auditData] = await Promise.all([
@@ -779,9 +979,18 @@ export function renderAdminUiHtml(): string {
   });
   document.getElementById('days-select').onchange = (e) => { state.days = Number(e.target.value); loadAll(); };
   document.getElementById('refresh-btn').onclick = () => loadAll();
+  document.getElementById('theme-btn').onclick = () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('sp-theme', next); } catch (e) {}
+    updateThemeButton();
+    if (state.overview) renderOverview();
+  };
   document.getElementById('modal-close').onclick = () => { document.getElementById('modal-bg').style.display = 'none'; };
   document.getElementById('modal-bg').onclick = (e) => { if (e.target.id === 'modal-bg') e.target.style.display = 'none'; };
 
+  updateThemeButton();
   loadAll();
 })();
 </script>

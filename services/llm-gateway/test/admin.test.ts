@@ -119,7 +119,14 @@ describe("llm-gateway admin UI & per-provider limits", () => {
 
     const uiRes = await admin.request("/", { headers: { "x-admin-user": "viewer@sigmaprime.io" } });
     expect(uiRes.status).toBe(200);
-    expect(await uiRes.text()).toContain("LLM Gateway");
+    const html = await uiRes.text();
+    expect(html).toContain("LLM Gateway");
+    expect(html).toContain('data-product="sigma-prime"');
+
+    const fontRes = await admin.request("/assets/fonts/GeneralSans-Regular.woff2");
+    expect(fontRes.status).toBe(200);
+    expect(fontRes.headers.get("content-type")).toBe("font/woff2");
+    expect((await admin.request("/assets/fonts/../index.ts")).status).toBe(404);
 
     const viewerPut = await admin.request("/api/admin/teams/builder", {
       method: "PUT",
