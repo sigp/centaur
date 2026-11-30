@@ -51,6 +51,7 @@ const TEST_MODELS = parseModelsFile({
       upstream: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
       format: "openai",
       max_tokens_field: "max_completion_tokens",
+      omp_api: "openai-responses",
       zdr: true,
       force_params: { store: false },
       key_env: "BEDROCK_API_KEY",
@@ -404,9 +405,11 @@ describe("llm-gateway", () => {
     const { app } = buildTestHarness(async () => new Response("{}"));
     const res = await app.request("/v1/catalog");
     expect(res.status).toBe(200);
-    const body = (await res.json()) as { default_model: string; providers: Record<string, { key_header: string }> };
+    const body = (await res.json()) as { default_model: string; providers: Record<string, { key_header: string; omp_api?: string }> };
     expect(body.default_model).toBe("deepseek-v4p1-flash-1017");
     expect(body.providers.fireworks!.key_header).toBe("X-Fireworks-Api-Key");
+    expect(body.providers.fireworks!.omp_api).toBeUndefined();
+    expect(body.providers.bedrock_openai!.omp_api).toBe("openai-responses");
 
     const modelsRes = await app.request("/v1/openai/models", {
       headers: { authorization: `Bearer ${TEAM_TOKEN}` },

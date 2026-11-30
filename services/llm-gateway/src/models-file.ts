@@ -3,6 +3,7 @@ import { readFileSync } from "fs";
 export type ModelFormat = "openai" | "anthropic";
 export type UpstreamProtocol = "standard" | "bedrock-anthropic";
 export type MaxTokensField = "max_tokens" | "max_completion_tokens";
+export type OmpApi = "openai-completions" | "openai-responses" | "anthropic-messages";
 
 export interface ModelFilePrice {
   input: number;
@@ -17,6 +18,7 @@ export interface ModelFileProvider {
   format: ModelFormat;
   upstream_protocol: UpstreamProtocol;
   max_tokens_field: MaxTokensField | null;
+  omp_api: OmpApi | null;
   zdr: boolean;
   force_params: Record<string, unknown>;
   key_env: string;
@@ -51,6 +53,7 @@ const ALLOWED_PROVIDER = new Set([
   "format",
   "upstream_protocol",
   "max_tokens_field",
+  "omp_api",
   "zdr",
   "force_params",
   "key_env",
@@ -174,6 +177,21 @@ export function parseModelsFile(raw: unknown): ModelsFile {
     if (maxTokensField !== null && maxTokensField !== "max_tokens" && maxTokensField !== "max_completion_tokens") {
       fail(`providers.${id}.max_tokens_field`, "must be max_tokens or max_completion_tokens");
     }
+    const ompApi = p.omp_api === undefined ? null : stringValue(p.omp_api, `providers.${id}.omp_api`);
+    if (
+      ompApi !== null &&
+      ompApi !== "openai-completions" &&
+      ompApi !== "openai-responses" &&
+      ompApi !== "anthropic-messages"
+    ) {
+      fail(`providers.${id}.omp_api`, "must be openai-completions, openai-responses, or anthropic-messages");
+    }
+    if (ompApi === "anthropic-messages" && format !== "anthropic") {
+      fail(`providers.${id}.omp_api`, "anthropic-messages requires format: anthropic");
+    }
+    if ((ompApi === "openai-completions" || ompApi === "openai-responses") && format !== "openai") {
+      fail(`providers.${id}.omp_api`, `${ompApi} requires format: openai`);
+    }
     const keyEnv = stringValue(p.key_env, `providers.${id}.key_env`);
     if (!ENV_NAME.test(keyEnv)) fail(`providers.${id}.key_env`, "must be an environment variable name");
     const keyHeader = p.key_header === undefined
@@ -187,6 +205,7 @@ export function parseModelsFile(raw: unknown): ModelsFile {
       format,
       upstream_protocol: upstreamProtocol,
       max_tokens_field: maxTokensField,
+      omp_api: ompApi,
       zdr: booleanValue(p.zdr, `providers.${id}.zdr`),
       force_params: jsonObject(p.force_params ?? {}, `providers.${id}.force_params`),
       key_env: keyEnv,

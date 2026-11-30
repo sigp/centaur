@@ -85,6 +85,43 @@ def _provider_slug(provider_id: str) -> str:
     return f"sigp-{provider_id}"
 
 
+def _provider_api(prov: dict[str, Any]) -> str:
+    explicit = prov.get("omp_api")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return "anthropic-messages" if prov.get("format") == "anthropic" else "openai-completions"
+
+
+def build_gateway_aliases(catalog: dict[str, Any]) -> dict[str, str]:
+    raw_providers = catalog.get("providers") or {}
+    raw_models = catalog.get("models") or []
+    alias_to_qualified: dict[str, str] = {}
+    for model in raw_models:
+        prov_id = model.get("provider")
+        alias = model.get("alias")
+        if not prov_id or not alias or prov_id not in raw_providers:
+            continue
+        alias_to_qualified[alias.lower()] = f"{_provider_slug(prov_id)}/{alias}"
+
+    retired = catalog.get("retired") or {}
+    if isinstance(retired, dict):
+        for short_name, target in retired.items():
+            if not isinstance(short_name, str) or not isinstance(target, str):
+                continue
+            resolved = target
+            seen: set[str] = set()
+            while resolved in retired and resolved not in seen:
+                seen.add(resolved)
+                nxt = retired[resolved]
+                if not isinstance(nxt, str):
+                    break
+                resolved = nxt
+            qualified = alias_to_qualified.get(resolved.lower())
+            if qualified:
+                alias_to_qualified.setdefault(short_name.lower(), qualified)
+    return dict(sorted(alias_to_qualified.items()))
+
+
 def render_omp_files(gateway_url: str, catalog: dict[str, Any], disabled_providers: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
     base = gateway_url.rstrip("/")
     raw_providers = catalog.get("providers") or {}
@@ -117,7 +154,7 @@ def render_omp_files(gateway_url: str, catalog: dict[str, Any], disabled_provide
         }
         if omp.get("tokenizer"):
             entry["tokenizer"] = str(omp["tokenizer"])
-        if prov.get("format") == "openai":
+        if _provider_api(prov) == "openai-completions":
             entry["compat"] = {
                 "supportsStore": False,
                 "supportsDeveloperRole": True,
@@ -137,7 +174,7 @@ def render_omp_files(gateway_url: str, catalog: dict[str, Any], disabled_provide
         is_anthropic = prov.get("format") == "anthropic"
         providers_doc[slug] = {
             "baseUrl": f"{base}/v1/anthropic" if is_anthropic else f"{base}/v1/openai",
-            "api": "anthropic-messages" if is_anthropic else "openai-completions",
+            "api": _provider_api(prov),
             "apiKey": "LLM_GATEWAY_TOKEN",
             "auth": "apiKey",
             "headers": {
@@ -186,11 +223,13 @@ def main() -> int:
     catalog = _fetch_catalog(args.gateway_url)
     disabled = _installed_omp_providers()
     models_doc, settings_doc = render_omp_files(args.gateway_url, catalog, disabled)
+    aliases_doc = build_gateway_aliases(catalog)
 
     agent_dir = args.omp_dir / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
     (agent_dir / "models.yml").write_text(_dump_yaml(models_doc), encoding="utf-8")
     (agent_dir / "settings.yml").write_text(_dump_yaml(settings_doc), encoding="utf-8")
+    (agent_dir / "gateway-aliases.json").write_text(json.dumps(aliases_doc, indent=2) + "\n", encoding="utf-8")
     return 0
 
 

@@ -93,6 +93,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
             id: p.id,
             name: p.name,
             format: p.format,
+            ...(p.omp_api ? { omp_api: p.omp_api } : {}),
             zdr: p.zdr,
             key_env: p.key_env,
             key_header: p.key_header,
