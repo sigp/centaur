@@ -19,8 +19,9 @@ USER 1001:1001
 
 ENV PORT=8443 \
     METRICS_PORT=9090 \
+    ADMIN_PORT=8080 \
     MODELS_FILE=/app/models.yml
 
-EXPOSE 8443 9090
+EXPOSE 8443 9090 8080
 
 CMD ["bun", "run", "src/index.ts"]

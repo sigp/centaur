@@ -1,6 +1,7 @@
 export interface GatewayConfig {
   port: number;
   metricsPort: number;
+  adminPort: number | null;
   tlsCertFile: string | null;
   tlsKeyFile: string | null;
   modelsFile: string;
@@ -9,6 +10,12 @@ export interface GatewayConfig {
   upstreamTimeoutMs: number;
   maxBodyBytes: number;
   captureBodies: boolean;
+  environment: string;
+  cfAccessTeamDomain: string | null;
+  cfAccessAud: string | null;
+  cfAccessGithubOrg: string;
+  adminEmails: Set<string>;
+  adminGithubTeams: Set<string>;
 }
 
 function intEnv(name: string, fallback: number): number {
@@ -21,12 +28,29 @@ function intEnv(name: string, fallback: number): number {
   return parsed;
 }
 
+function optionalPortEnv(name: string, fallback: number | null): number | null {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (parsed === 0) return null;
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(`${name} must be a non-negative integer, got '${raw}'`);
+  }
+  return parsed;
+}
+
 function boolEnv(name: string, fallback: boolean): boolean {
   const raw = process.env[name]?.trim().toLowerCase();
   if (!raw) return fallback;
   if (raw === "true" || raw === "1" || raw === "yes") return true;
   if (raw === "false" || raw === "0" || raw === "no") return false;
   throw new Error(`${name} must be true or false, got '${raw}'`);
+}
+
+function csvSet(name: string, fallback: string[] = []): Set<string> {
+  const raw = process.env[name]?.trim();
+  const items = raw ? raw.split(",") : fallback;
+  return new Set(items.map((s) => s.trim().toLowerCase()).filter(Boolean));
 }
 
 export function loadConfig(): GatewayConfig {
@@ -38,6 +62,7 @@ export function loadConfig(): GatewayConfig {
   return {
     port: intEnv("PORT", 8443),
     metricsPort: intEnv("METRICS_PORT", 9090),
+    adminPort: optionalPortEnv("ADMIN_PORT", 8080),
     tlsCertFile,
     tlsKeyFile,
     modelsFile: process.env.MODELS_FILE?.trim() || "/app/models.yml",
@@ -46,5 +71,11 @@ export function loadConfig(): GatewayConfig {
     upstreamTimeoutMs: intEnv("UPSTREAM_TIMEOUT_MS", 300_000),
     maxBodyBytes: intEnv("MAX_BODY_BYTES", 32 * 1024 * 1024),
     captureBodies: boolEnv("CAPTURE_BODIES", true),
+    environment: process.env.GATEWAY_ENVIRONMENT?.trim() || "production",
+    cfAccessTeamDomain: process.env.CF_ACCESS_TEAM_DOMAIN?.trim() || null,
+    cfAccessAud: process.env.CF_ACCESS_AUD?.trim() || null,
+    cfAccessGithubOrg: process.env.CF_ACCESS_GITHUB_ORG?.trim() || "sigp",
+    adminEmails: csvSet("ADMIN_EMAILS"),
+    adminGithubTeams: csvSet("ADMIN_GITHUB_TEAMS", ["devops", "devops-leads", "sigp-devops", "executive-directors"]),
   };
 }

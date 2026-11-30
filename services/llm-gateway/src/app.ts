@@ -1,9 +1,10 @@
 import { Hono, type Context } from "hono";
 import { authenticateCaller, type CallerIdentity, type TeamTokenPolicy } from "./auth";
 import { createBedrockAnthropicSseTransform } from "./bedrock-stream";
-import { newCallId, type LlmStore } from "./db";
+import { newCallId, type EffectiveTeamPolicy, type LlmStore } from "./db";
 import { MetricsRegistry } from "./metrics";
 import type { ModelFormat, ModelsFile } from "./models-file";
+import { PolicyCache } from "./policy-cache";
 import {
   buildUpstream,
   callUpstream,
@@ -29,6 +30,7 @@ export interface GatewayDeps {
   captureBodies: boolean;
   fetchImpl?: FetchLike;
   providerEnv?: EnvMap;
+  policyCache?: PolicyCache;
 }
 
 function errorJson(c: Context, status: number, message: string, type = "gateway_error") {
@@ -40,35 +42,77 @@ function disableBunTimeout(c: Context): void {
   server?.timeout?.(c.req.raw, 0);
 }
 
-async function checkBudgets(store: LlmStore, caller: CallerIdentity): Promise<void> {
-  const spend = await store.getSpend(caller.team, caller.principal);
-  const { policy } = caller;
-  if (spend.teamDailyUsd >= policy.dailyBudgetUsd) {
+async function checkBudgets(
+  store: LlmStore,
+  caller: CallerIdentity,
+  effective: EffectiveTeamPolicy,
+  providerId: string,
+): Promise<void> {
+  const providerLimit = effective.providerLimits.get(providerId) ?? null;
+  if (providerLimit && !providerLimit.enabled) {
     throw new PolicyError(
-      `team '${caller.team}' daily budget exceeded ($${spend.teamDailyUsd.toFixed(2)} / $${policy.dailyBudgetUsd.toFixed(2)})`,
+      `provider '${providerId}' is disabled for team '${caller.team}'`,
+      403,
+      "provider_disabled",
+    );
+  }
+
+  const spend = await store.getSpend(caller.team, caller.principal, providerId);
+  if (spend.teamDailyUsd >= effective.dailyBudgetUsd) {
+    throw new PolicyError(
+      `team '${caller.team}' daily budget exceeded ($${spend.teamDailyUsd.toFixed(2)} / $${effective.dailyBudgetUsd.toFixed(2)})`,
       402,
       "team_daily",
     );
   }
-  if (spend.teamMonthlyUsd >= policy.monthlyBudgetUsd) {
+  if (spend.teamMonthlyUsd >= effective.monthlyBudgetUsd) {
     throw new PolicyError(
-      `team '${caller.team}' monthly budget exceeded ($${spend.teamMonthlyUsd.toFixed(2)} / $${policy.monthlyBudgetUsd.toFixed(2)})`,
+      `team '${caller.team}' monthly budget exceeded ($${spend.teamMonthlyUsd.toFixed(2)} / $${effective.monthlyBudgetUsd.toFixed(2)})`,
       402,
       "team_monthly",
     );
   }
-  if (policy.userDailyBudgetUsd !== null && spend.userDailyUsd >= policy.userDailyBudgetUsd) {
+  if (
+    providerLimit &&
+    providerLimit.dailyBudgetUsd !== null &&
+    spend.providerDailyUsd >= providerLimit.dailyBudgetUsd
+  ) {
     throw new PolicyError(
-      `principal '${caller.principal}' daily budget exceeded ($${spend.userDailyUsd.toFixed(2)} / $${policy.userDailyBudgetUsd.toFixed(2)})`,
+      `team '${caller.team}' daily budget for provider '${providerId}' exceeded ($${spend.providerDailyUsd.toFixed(2)} / $${providerLimit.dailyBudgetUsd.toFixed(2)})`,
+      402,
+      "provider_daily",
+    );
+  }
+  if (
+    providerLimit &&
+    providerLimit.monthlyBudgetUsd !== null &&
+    spend.providerMonthlyUsd >= providerLimit.monthlyBudgetUsd
+  ) {
+    throw new PolicyError(
+      `team '${caller.team}' monthly budget for provider '${providerId}' exceeded ($${spend.providerMonthlyUsd.toFixed(2)} / $${providerLimit.monthlyBudgetUsd.toFixed(2)})`,
+      402,
+      "provider_monthly",
+    );
+  }
+  if (effective.userDailyBudgetUsd !== null && spend.userDailyUsd >= effective.userDailyBudgetUsd) {
+    throw new PolicyError(
+      `principal '${caller.principal}' daily budget exceeded ($${spend.userDailyUsd.toFixed(2)} / $${effective.userDailyBudgetUsd.toFixed(2)})`,
       402,
       "user_daily",
     );
   }
-  if (policy.userMonthlyBudgetUsd !== null && spend.userMonthlyUsd >= policy.userMonthlyBudgetUsd) {
+  if (effective.userMonthlyBudgetUsd !== null && spend.userMonthlyUsd >= effective.userMonthlyBudgetUsd) {
     throw new PolicyError(
-      `principal '${caller.principal}' monthly budget exceeded ($${spend.userMonthlyUsd.toFixed(2)} / $${policy.userMonthlyBudgetUsd.toFixed(2)})`,
+      `principal '${caller.principal}' monthly budget exceeded ($${spend.userMonthlyUsd.toFixed(2)} / $${effective.userMonthlyBudgetUsd.toFixed(2)})`,
       402,
       "user_monthly",
+    );
+  }
+  if (providerLimit && providerLimit.rpmLimit !== null && spend.providerRpmCount >= providerLimit.rpmLimit) {
+    throw new PolicyError(
+      `team '${caller.team}' rate limit for provider '${providerId}' exceeded (${spend.providerRpmCount} / ${providerLimit.rpmLimit} rpm)`,
+      429,
+      "provider_rpm",
     );
   }
 }
@@ -76,6 +120,7 @@ async function checkBudgets(store: LlmStore, caller: CallerIdentity): Promise<vo
 export function createGatewayApp(deps: GatewayDeps): Hono {
   const app = new Hono();
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const policyCache = deps.policyCache ?? new PolicyCache(deps.store, deps.teamPolicies);
 
   app.get("/healthz", async (c) => {
     const ok = await deps.store.ping();
@@ -113,14 +158,20 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     });
   });
 
-  const handleListModels = (c: Context) => {
+  const handleListModels = async (c: Context) => {
     const caller = authenticateCaller(c.req.raw.headers, deps.teamPolicies);
+    const effective = caller ? await policyCache.getForTeam(caller.team) : null;
     const models = deps.modelsFile.models.filter((m) => {
       const p = deps.modelsFile.providers[m.provider];
       if (!p) return false;
       if (caller) {
-        if (caller.policy.requireZdr && !p.zdr) return false;
-        if (caller.policy.allowedModels && !caller.policy.allowedModels.has(m.alias)) return false;
+        if (effective && !effective.enabled) return false;
+        const provLimit = effective?.providerLimits.get(p.id);
+        if (provLimit && !provLimit.enabled) return false;
+        const requireZdr = effective ? effective.requireZdr : caller.policy.requireZdr;
+        const allowedModels = effective ? effective.allowedModels : caller.policy.allowedModels;
+        if (requireZdr && !p.zdr) return false;
+        if (allowedModels && !allowedModels.has(m.alias)) return false;
         return true;
       }
       return p.zdr;
@@ -213,19 +264,54 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
         budgetRefused: err.status === 402 ? err.code : null,
       });
       c.header("X-Llm-Gateway-Call-Id", callId);
-      return errorJson(c, err.status, safeMsg, err.status === 402 ? "budget_exceeded" : "gateway_policy_error");
+      const errType =
+        err.status === 402 ? "budget_exceeded" : err.status === 429 ? "rate_limit_exceeded" : "gateway_policy_error";
+      return errorJson(c, err.status, safeMsg, errType);
+    };
+
+    const effective: EffectiveTeamPolicy = (await policyCache.getForTeam(caller.team)) ?? {
+      team: caller.team,
+      enabled: true,
+      requireZdr: caller.policy.requireZdr,
+      dailyBudgetUsd: caller.policy.dailyBudgetUsd,
+      monthlyBudgetUsd: caller.policy.monthlyBudgetUsd,
+      userDailyBudgetUsd: caller.policy.userDailyBudgetUsd,
+      userMonthlyBudgetUsd: caller.policy.userMonthlyBudgetUsd,
+      allowedModels: caller.policy.allowedModels,
+      providerLimits: new Map(),
+      updatedBy: "config",
+      updatedAt: new Date(0).toISOString(),
+    };
+
+    if (!effective.enabled) {
+      return recordDenied(
+        new PolicyError(`team '${caller.team}' is disabled`, 403, "team_disabled"),
+        null,
+        null,
+        false,
+      );
+    }
+
+    const effectiveTokenPolicy: TeamTokenPolicy = {
+      ...caller.policy,
+      requireZdr: effective.requireZdr,
+      dailyBudgetUsd: effective.dailyBudgetUsd,
+      monthlyBudgetUsd: effective.monthlyBudgetUsd,
+      userDailyBudgetUsd: effective.userDailyBudgetUsd,
+      userMonthlyBudgetUsd: effective.userMonthlyBudgetUsd,
+      allowedModels: effective.allowedModels,
     };
 
     let resolved;
     try {
-      resolved = resolveModel(deps.modelsFile, requestedModel, caller.policy, format);
+      resolved = resolveModel(deps.modelsFile, requestedModel, effectiveTokenPolicy, format);
     } catch (err) {
       if (err instanceof PolicyError) return recordDenied(err, null, null, false);
       throw err;
     }
 
     try {
-      await checkBudgets(deps.store, caller);
+      await checkBudgets(deps.store, caller, effective, resolved.provider.id);
     } catch (err) {
       if (err instanceof PolicyError) {
         return recordDenied(err, resolved.model.alias, resolved.provider.id, resolved.provider.zdr);

@@ -1,10 +1,13 @@
 import { readFileSync } from "fs";
+import { createAdminApp } from "./admin-app";
 import { createGatewayApp, createOpsApp } from "./app";
 import { loadTeamsConfig } from "./auth";
+import { createCfAccessAuthenticator } from "./cf-access";
 import { loadConfig } from "./config";
 import { PostgresLlmStore } from "./db";
 import { MetricsRegistry } from "./metrics";
 import { loadModelsFile } from "./models-file";
+import { PolicyCache } from "./policy-cache";
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -16,7 +19,9 @@ async function main(): Promise<void> {
   const teamPolicies = loadTeamsConfig(cfg.teamsConfigFile);
   const store = new PostgresLlmStore(cfg.databaseUrl);
   await store.migrate();
+  await store.seedTeamPolicies(teamPolicies);
 
+  const policyCache = new PolicyCache(store, teamPolicies);
   const metrics = new MetricsRegistry();
   const apiApp = createGatewayApp({
     modelsFile,
@@ -26,6 +31,7 @@ async function main(): Promise<void> {
     upstreamTimeoutMs: cfg.upstreamTimeoutMs,
     maxBodyBytes: cfg.maxBodyBytes,
     captureBodies: cfg.captureBodies,
+    policyCache,
   });
   const opsApp = createOpsApp({ store, metrics });
 
@@ -52,6 +58,27 @@ async function main(): Promise<void> {
     fetch: opsApp.fetch,
   });
 
+  const adminServer = cfg.adminPort
+    ? Bun.serve({
+        hostname: "0.0.0.0",
+        port: cfg.adminPort,
+        fetch: createAdminApp({
+          modelsFile,
+          teamPolicies,
+          store,
+          policyCache,
+          environment: cfg.environment,
+          authenticate: createCfAccessAuthenticator({
+            teamDomain: cfg.cfAccessTeamDomain,
+            audience: cfg.cfAccessAud,
+            githubOrg: cfg.cfAccessGithubOrg,
+            adminEmails: cfg.adminEmails,
+            adminGithubTeams: cfg.adminGithubTeams,
+          }),
+        }).fetch,
+      })
+    : null;
+
   console.log(
     JSON.stringify({
       level: "info",
@@ -59,6 +86,8 @@ async function main(): Promise<void> {
       api_port: apiServer.port,
       tls: Boolean(tls),
       metrics_port: opsServer.port,
+      admin_port: adminServer?.port ?? null,
+      cf_access_enabled: Boolean(cfg.cfAccessTeamDomain && cfg.cfAccessAud),
       models: modelsFile.models.length,
       providers: Object.keys(modelsFile.providers).length,
       teams: teamPolicies.length,
@@ -72,6 +101,7 @@ async function main(): Promise<void> {
     console.log(JSON.stringify({ level: "info", event: "shutdown", signal }));
     apiServer.stop(true);
     opsServer.stop(true);
+    adminServer?.stop(true);
     await store.close();
     process.exit(0);
   };
