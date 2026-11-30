@@ -1,6 +1,8 @@
 import { readFileSync } from "fs";
 
 export type ModelFormat = "openai" | "anthropic";
+export type UpstreamProtocol = "standard" | "bedrock-anthropic";
+export type MaxTokensField = "max_tokens" | "max_completion_tokens";
 
 export interface ModelFilePrice {
   input: number;
@@ -13,6 +15,8 @@ export interface ModelFileProvider {
   name: string;
   upstream: string;
   format: ModelFormat;
+  upstream_protocol: UpstreamProtocol;
+  max_tokens_field: MaxTokensField | null;
   zdr: boolean;
   force_params: Record<string, unknown>;
   key_env: string;
@@ -41,7 +45,17 @@ const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ENV_NAME = /^[A-Z][A-Z0-9_]{0,127}$/;
 const HEADER_NAME = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
 const ALLOWED_TOP = new Set(["providers", "models", "default_model", "roles", "retired"]);
-const ALLOWED_PROVIDER = new Set(["name", "upstream", "format", "zdr", "force_params", "key_env", "key_header"]);
+const ALLOWED_PROVIDER = new Set([
+  "name",
+  "upstream",
+  "format",
+  "upstream_protocol",
+  "max_tokens_field",
+  "zdr",
+  "force_params",
+  "key_env",
+  "key_header",
+]);
 const ALLOWED_MODEL = new Set(["alias", "provider", "upstream_model", "name", "price", "omp"]);
 const ALLOWED_PRICE = new Set(["input", "output", "cached_input"]);
 const ALLOWED_OMP = new Set(["reasoning", "tokenizer", "contextWindow", "maxTokens", "supportsReasoningEffort"]);
@@ -145,6 +159,21 @@ export function parseModelsFile(raw: unknown): ModelsFile {
     const upstream = validateUrl(stringValue(p.upstream, `providers.${id}.upstream`), `providers.${id}.upstream`);
     const format = stringValue(p.format, `providers.${id}.format`);
     if (format !== "openai" && format !== "anthropic") fail(`providers.${id}.format`, "must be openai or anthropic");
+    const upstreamProtocol = p.upstream_protocol === undefined
+      ? "standard"
+      : stringValue(p.upstream_protocol, `providers.${id}.upstream_protocol`);
+    if (upstreamProtocol !== "standard" && upstreamProtocol !== "bedrock-anthropic") {
+      fail(`providers.${id}.upstream_protocol`, "must be standard or bedrock-anthropic");
+    }
+    if (upstreamProtocol === "bedrock-anthropic" && format !== "anthropic") {
+      fail(`providers.${id}.upstream_protocol`, "bedrock-anthropic requires format: anthropic");
+    }
+    const maxTokensField = p.max_tokens_field === undefined
+      ? null
+      : stringValue(p.max_tokens_field, `providers.${id}.max_tokens_field`);
+    if (maxTokensField !== null && maxTokensField !== "max_tokens" && maxTokensField !== "max_completion_tokens") {
+      fail(`providers.${id}.max_tokens_field`, "must be max_tokens or max_completion_tokens");
+    }
     const keyEnv = stringValue(p.key_env, `providers.${id}.key_env`);
     if (!ENV_NAME.test(keyEnv)) fail(`providers.${id}.key_env`, "must be an environment variable name");
     const keyHeader = p.key_header === undefined
@@ -156,6 +185,8 @@ export function parseModelsFile(raw: unknown): ModelsFile {
       name,
       upstream,
       format,
+      upstream_protocol: upstreamProtocol,
+      max_tokens_field: maxTokensField,
       zdr: booleanValue(p.zdr, `providers.${id}.zdr`),
       force_params: jsonObject(p.force_params ?? {}, `providers.${id}.force_params`),
       key_env: keyEnv,

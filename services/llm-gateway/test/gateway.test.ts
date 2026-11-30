@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { createGatewayApp, createOpsApp } from "../src/app";
 import { parseTeamsConfig, sha256Hex } from "../src/auth";
+import { encodeEventStreamFrame } from "../src/bedrock-stream";
 import { MemoryLlmStore } from "../src/db";
 import { MetricsRegistry } from "../src/metrics";
 import { parseModelsFile } from "../src/models-file";
-import type { FetchLike } from "../src/providers";
+import type { EnvMap, FetchLike } from "../src/providers";
 
 const TEST_MODELS = parseModelsFile({
   providers: {
@@ -35,6 +36,26 @@ const TEST_MODELS = parseModelsFile({
       key_env: "NON_ZDR_API_KEY",
       key_header: "X-Non-Zdr-Api-Key",
     },
+    bedrock_claude: {
+      name: "AWS Bedrock Claude",
+      upstream: "https://bedrock-runtime.us-east-1.amazonaws.com",
+      format: "anthropic",
+      upstream_protocol: "bedrock-anthropic",
+      zdr: true,
+      force_params: {},
+      key_env: "BEDROCK_API_KEY",
+      key_header: "X-Bedrock-Api-Key",
+    },
+    bedrock_openai: {
+      name: "AWS Bedrock OpenAI",
+      upstream: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+      format: "openai",
+      max_tokens_field: "max_completion_tokens",
+      zdr: true,
+      force_params: { store: false },
+      key_env: "BEDROCK_API_KEY",
+      key_header: "X-Bedrock-Api-Key",
+    },
   },
   models: [
     {
@@ -61,6 +82,22 @@ const TEST_MODELS = parseModelsFile({
       price: { input: 0.5, output: 1.0, cached_input: 0.1 },
       omp: { reasoning: false, tokenizer: "gpt", contextWindow: 64000, maxTokens: 8192, supportsReasoningEffort: false },
     },
+    {
+      alias: "claude-sonnet-5-5",
+      provider: "bedrock_claude",
+      upstream_model: "global.anthropic.claude-sonnet-5-5",
+      name: "Claude Sonnet 5.5",
+      price: { input: 2.0, output: 10.0, cached_input: 0.1 },
+      omp: { reasoning: true, tokenizer: "claude", contextWindow: 1000000, maxTokens: 64000, supportsReasoningEffort: true },
+    },
+    {
+      alias: "gpt-6.2-sol",
+      provider: "bedrock_openai",
+      upstream_model: "openai.gpt-6.2-sol",
+      name: "GPT-6.2 Sol",
+      price: { input: 2.0, output: 10.0, cached_input: 0.1 },
+      omp: { reasoning: true, tokenizer: "gpt", contextWindow: 1000000, maxTokens: 64000, supportsReasoningEffort: true },
+    },
   ],
   default_model: "deepseek-v4p1-flash-1017",
   roles: { smol: "deepseek-v4p1-flash-1017" },
@@ -71,7 +108,7 @@ const TEAM_TOKEN = "team-lighthouse-secret-token-0123456789";
 const BUDGET_TOKEN = "team-capped-secret-token-0123456789abcdef";
 const PINNED_USER_TOKEN = "user-alice-secret-token-0123456789abcdef";
 
-function buildTestHarness(fetchImpl: FetchLike) {
+function buildTestHarness(fetchImpl: FetchLike, providerEnv: EnvMap = {}) {
   const store = new MemoryLlmStore();
   const metrics = new MetricsRegistry();
   const teamPolicies = parseTeamsConfig({
@@ -110,6 +147,7 @@ function buildTestHarness(fetchImpl: FetchLike) {
     maxBodyBytes: 1024 * 1024,
     captureBodies: true,
     fetchImpl,
+    providerEnv,
   });
   const ops = createOpsApp({ store, metrics });
   return { app, ops, store, metrics };
@@ -417,5 +455,120 @@ describe("llm-gateway", () => {
     expect(call.inputTokens).toBe(400);
     expect(call.cacheReadTokens).toBe(100);
     expect(call.outputTokens).toBe(100);
+  });
+
+  test("rewrites max_tokens to max_completion_tokens and falls back to central env provider key", async () => {
+    const centralKey = "ABSK_central_bedrock_secret_987654321";
+    let seenAuth = "";
+    let seenBody: Record<string, unknown> = {};
+    const { app, store } = buildTestHarness(
+      async (_input, init) => {
+        seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+        seenBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return Response.json({
+          id: "chatcmpl_1",
+          model: "openai.gpt-6.2-sol",
+          choices: [{ index: 0, message: { role: "assistant", content: `ok ${centralKey}` }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        });
+      },
+      { BEDROCK_API_KEY: centralKey },
+    );
+
+    const res = await app.request("/v1/openai/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TEAM_TOKEN}`, "x-bedrock-api-key": "BEDROCK_API_KEY" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", max_tokens: 128, store: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(seenAuth).toBe(`Bearer ${centralKey}`);
+    expect(seenBody.max_tokens).toBeUndefined();
+    expect(seenBody.max_completion_tokens).toBe(128);
+    expect(seenBody.store).toBe(false);
+    const bodyText = await res.text();
+    expect(bodyText).not.toContain(centralKey);
+    expect(JSON.stringify(store.calls.at(-1)?.responseJson)).not.toContain(centralKey);
+  });
+
+  test("proxies Bedrock Runtime Anthropic invoke and EventStream streaming to standard Anthropic SSE", async () => {
+    const centralKey = "ABSK_central_bedrock_claude_secret_12345";
+    let seenUrl = "";
+    let seenAuth = "";
+    let seenAccept = "";
+    let seenBody: Record<string, unknown> = {};
+
+    const encoder = new TextEncoder();
+    const makeChunk = (obj: unknown) =>
+      encodeEventStreamFrame(
+        { ":message-type": "event", ":event-type": "chunk" },
+        encoder.encode(JSON.stringify({ bytes: Buffer.from(JSON.stringify(obj), "utf8").toString("base64") })),
+      );
+    const frame1 = makeChunk({
+      type: "message_start",
+      message: { id: "msg_bdrk_1", type: "message", role: "assistant", model: "claude-sonnet-5-5", usage: { input_tokens: 100, cache_read_input_tokens: 50, output_tokens: 0 } },
+    });
+    const frame2 = makeChunk({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+    const frame3 = makeChunk({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `hello ${centralKey}` } });
+    const frame4 = makeChunk({ type: "content_block_stop", index: 0 });
+    const frame5 = makeChunk({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 25 } });
+    const frame6 = makeChunk({ type: "message_stop" });
+
+    const merged = new Uint8Array(frame1.length + frame2.length + frame3.length + frame4.length + frame5.length + frame6.length);
+    let off = 0;
+    for (const f of [frame1, frame2, frame3, frame4, frame5, frame6]) {
+      merged.set(f, off);
+      off += f.length;
+    }
+
+    const { app, store } = buildTestHarness(
+      async (input, init) => {
+        seenUrl = String(input);
+        const h = new Headers(init?.headers);
+        seenAuth = h.get("authorization") ?? "";
+        seenAccept = h.get("accept") ?? "";
+        seenBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Split across arbitrary mid-frame byte boundaries to verify incremental framing.
+            controller.enqueue(merged.subarray(0, 17));
+            controller.enqueue(merged.subarray(17, 130));
+            controller.enqueue(merged.subarray(130));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } });
+      },
+      { BEDROCK_API_KEY: centralKey },
+    );
+
+    const res = await app.request("/v1/anthropic/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TEAM_TOKEN}`,
+        "x-bedrock-api-key": "BEDROCK_API_KEY",
+        "anthropic-beta": "interleaved-thinking-2025-05-14,oauth-2025-04-20",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-5-5", stream: true, max_tokens: 64, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/event-stream");
+    const sseText = await res.text();
+    expect(seenUrl).toBe("https://bedrock-runtime.us-east-1.amazonaws.com/model/global.anthropic.claude-sonnet-5-5/invoke-with-response-stream");
+    expect(seenAuth).toBe(`Bearer ${centralKey}`);
+    expect(seenAccept).toBe("application/vnd.amazon.eventstream");
+    expect(seenBody.anthropic_version).toBe("bedrock-2023-05-31");
+    expect(seenBody.model).toBeUndefined();
+    expect(seenBody.stream).toBeUndefined();
+    expect(seenBody.anthropic_beta).toEqual(["interleaved-thinking-2025-05-14"]);
+    expect(sseText).toContain("event: message_start");
+    expect(sseText).toContain("event: message_stop");
+    expect(sseText).toContain("[redacted]");
+    expect(sseText).not.toContain(centralKey);
+    const call = store.calls.at(-1)!;
+    expect(call.inputTokens).toBe(150);
+    expect(call.cacheReadTokens).toBe(50);
+    expect(call.outputTokens).toBe(25);
+    expect(call.costUsd).toBeGreaterThan(0);
+    expect(JSON.stringify(call.responseJson)).not.toContain(centralKey);
   });
 });

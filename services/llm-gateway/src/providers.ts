@@ -5,6 +5,7 @@ import {
   type ModelFileProvider,
   type ModelFormat,
   type ModelsFile,
+  type UpstreamProtocol,
 } from "./models-file";
 import { replaceSecrets, scrubSecrets } from "./scrub";
 import type { GatewayEndpoint } from "./streaming";
@@ -85,8 +86,25 @@ function isPlaceholder(value: string, keyEnv: string): boolean {
   return false;
 }
 
-export function extractProviderKey(headers: Headers, provider: ModelFileProvider): string | null {
-  const candidates = [headers.get(provider.key_header), headers.get("x-provider-key")];
+export type EnvMap = Record<string, string | undefined>;
+
+const BEDROCK_ANTHROPIC_ALLOWED_BETAS = new Set([
+  "interleaved-thinking-2025-05-14",
+  "fine-grained-tool-streaming-2025-05-14",
+  "context-1m-2025-08-07",
+  "effort-2025-11-24",
+  "token-efficient-tools-2025-02-19",
+  "dev-full-thinking-2025-05-14",
+  "context-management-2025-06-27",
+  "computer-use-2025-01-24",
+]);
+
+export function extractProviderKey(
+  headers: Headers,
+  provider: ModelFileProvider,
+  env: EnvMap = process.env,
+): string | null {
+  const candidates = [headers.get(provider.key_header), headers.get("x-provider-key"), env[provider.key_env] ?? null];
   for (const raw of candidates) {
     const value = raw?.trim() || "";
     if (!value || isPlaceholder(value, provider.key_env)) continue;
@@ -95,12 +113,19 @@ export function extractProviderKey(headers: Headers, provider: ModelFileProvider
   return null;
 }
 
-export function collectAllHeaderSecrets(headers: Headers, file: ModelsFile, rawToken: string): string[] {
+export function collectAllHeaderSecrets(
+  headers: Headers,
+  file: ModelsFile,
+  rawToken: string,
+  env: EnvMap = process.env,
+): string[] {
   const out = new Set<string>();
   if (rawToken) out.add(rawToken);
   for (const provider of Object.values(file.providers)) {
     const value = headers.get(provider.key_header)?.trim();
     if (value && !isPlaceholder(value, provider.key_env)) out.add(value);
+    const envValue = env[provider.key_env]?.trim();
+    if (envValue && !isPlaceholder(envValue, provider.key_env)) out.add(envValue);
   }
   const generic = headers.get("x-provider-key")?.trim();
   if (generic && generic.length >= 8) out.add(generic);
@@ -157,6 +182,7 @@ export interface BuiltUpstream {
   headers: Record<string, string>;
   payload: Record<string, unknown>;
   key: string;
+  upstreamProtocol: UpstreamProtocol;
 }
 
 export function buildUpstream(
@@ -165,9 +191,10 @@ export function buildUpstream(
   body: Record<string, unknown>,
   clientHeaders: Headers,
   stream: boolean,
+  env: EnvMap = process.env,
 ): BuiltUpstream {
   const { provider, model } = resolved;
-  const key = extractProviderKey(clientHeaders, provider);
+  const key = extractProviderKey(clientHeaders, provider, env);
   if (!key) {
     throw new PolicyError(PROVIDER_KEY_ERROR, 502, "missing_provider_key");
   }
@@ -181,7 +208,26 @@ export function buildUpstream(
     model: model.upstream_model,
   };
 
-  if (endpoint === "messages") {
+  if (endpoint === "messages" && provider.upstream_protocol === "bedrock-anthropic") {
+    const encodedModel = encodeURIComponent(model.upstream_model);
+    url = `${base}/model/${encodedModel}/${stream ? "invoke-with-response-stream" : "invoke"}`;
+    headers.authorization = `Bearer ${key}`;
+    delete payload.model;
+    delete payload.stream;
+    payload.anthropic_version = "bedrock-2023-05-31";
+    const betaHeader = clientHeaders.get("anthropic-beta");
+    if (betaHeader) {
+      const existing = Array.isArray(payload.anthropic_beta)
+        ? payload.anthropic_beta.filter((b): b is string => typeof b === "string")
+        : [];
+      const merged = new Set(existing);
+      for (const raw of betaHeader.split(",")) {
+        const flag = raw.trim();
+        if (flag && BEDROCK_ANTHROPIC_ALLOWED_BETAS.has(flag)) merged.add(flag);
+      }
+      if (merged.size) payload.anthropic_beta = [...merged];
+    }
+  } else if (endpoint === "messages") {
     url = `${base}/v1/messages`;
     headers["x-api-key"] = key;
     headers["anthropic-version"] = clientHeaders.get("anthropic-version") || "2023-06-01";
@@ -195,6 +241,12 @@ export function buildUpstream(
   } else {
     url = `${base}/chat/completions`;
     headers.authorization = `Bearer ${key}`;
+    if (provider.max_tokens_field === "max_completion_tokens" && payload.max_tokens !== undefined) {
+      if (payload.max_completion_tokens === undefined) {
+        payload.max_completion_tokens = payload.max_tokens;
+      }
+      delete payload.max_tokens;
+    }
     if (stream) {
       payload.stream = true;
       if (payload.stream_options === undefined) {
@@ -203,7 +255,7 @@ export function buildUpstream(
     }
   }
 
-  return { url, headers, payload, key };
+  return { url, headers, payload, key, upstreamProtocol: provider.upstream_protocol };
 }
 
 async function readResult(res: Response, started: number, secrets: string[]): Promise<UpstreamResult> {
@@ -266,9 +318,10 @@ export async function openUpstreamStream(
   const started = performance.now();
   let res: Response;
   try {
+    const accept = built.upstreamProtocol === "bedrock-anthropic" ? "application/vnd.amazon.eventstream" : "text/event-stream";
     res = await fetchImpl(built.url, {
       method: "POST",
-      headers: { ...built.headers, accept: "text/event-stream" },
+      headers: { ...built.headers, accept },
       body: JSON.stringify(built.payload),
       signal: AbortSignal.timeout(timeoutMs),
     });

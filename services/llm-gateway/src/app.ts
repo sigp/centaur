@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import { authenticateCaller, type CallerIdentity, type TeamTokenPolicy } from "./auth";
+import { createBedrockAnthropicSseTransform } from "./bedrock-stream";
 import { newCallId, type LlmStore } from "./db";
 import { MetricsRegistry } from "./metrics";
 import type { ModelFormat, ModelsFile } from "./models-file";
@@ -12,6 +13,7 @@ import {
   openUpstreamStream,
   PolicyError,
   resolveModel,
+  type EnvMap,
   type FetchLike,
 } from "./providers";
 import { replaceSecrets, scrubSecrets, SecretStreamRedactor } from "./scrub";
@@ -26,6 +28,7 @@ export interface GatewayDeps {
   maxBodyBytes: number;
   captureBodies: boolean;
   fetchImpl?: FetchLike;
+  providerEnv?: EnvMap;
 }
 
 function errorJson(c: Context, status: number, message: string, type = "gateway_error") {
@@ -157,7 +160,8 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
       return errorJson(c, 400, "request body must be valid JSON", "invalid_request_error");
     }
 
-    const secrets = collectAllHeaderSecrets(c.req.raw.headers, deps.modelsFile, caller.rawToken);
+    const providerEnv = deps.providerEnv ?? process.env;
+    const secrets = collectAllHeaderSecrets(c.req.raw.headers, deps.modelsFile, caller.rawToken, providerEnv);
     const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
     if (!requestedModel) {
       return errorJson(c, 400, "model is required", "invalid_request_error");
@@ -230,7 +234,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
 
     let built;
     try {
-      built = buildUpstream(resolved, endpoint, body, c.req.raw.headers, streaming);
+      built = buildUpstream(resolved, endpoint, body, c.req.raw.headers, streaming, providerEnv);
     } catch (err) {
       if (err instanceof PolicyError) {
         return recordDenied(err, resolved.model.alias, resolved.provider.id, resolved.provider.zdr);
@@ -322,7 +326,11 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     const assembler = assemblerFor(endpoint);
     const decoder = new SseDecoder();
     const redactor = new SecretStreamRedactor(secrets);
-    const reader = opened.response.body!.getReader();
+    const sourceStream =
+      built.upstreamProtocol === "bedrock-anthropic"
+        ? opened.response.body!.pipeThrough(createBedrockAnthropicSseTransform())
+        : opened.response.body!;
+    const reader = sourceStream.getReader();
     let recorded = false;
 
     const finish = async (streamError: string | null) => {
