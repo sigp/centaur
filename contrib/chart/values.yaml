@@ -646,6 +646,16 @@ brain:
   # Empty uses the provider default, https://api.openai.com/v1. Useful with an
   # internal model gateway or a test model server.
   openaiBaseUrl: ""
+  # Optional Anthropic-compatible API base URL (Messages API, `{base}/messages`).
+  # Empty uses the provider default, https://api.anthropic.com/v1.
+  anthropicBaseUrl: ""
+  # Optional PEM root CA certificate mounted into SSL_CERT_DIR alongside the
+  # image's public roots (for in-cluster HTTPS model gateways such as ai-gateway).
+  extraCaCert: ""
+  # Whether the brain NetworkPolicy allows direct TCP :443 egress to the public
+  # internet. Set to false when routing all model traffic through an in-cluster
+  # model gateway via networkPolicy.brainEgress.
+  allowDirectHttps: true
   # Trust the release's internal CA in addition to the image's public roots. The
   # brain projects only the certificate ($firewall.existingCaSecretName at
   # $firewall.existingCaSecretKey, never the private key) and loads it through
@@ -1479,6 +1489,10 @@ networkPolicy:
   #         app.kubernetes.io/name: my-app
   #     ports:
   #       - port: 8080
+  # In-cluster destinations the brain pod may reach (for example an in-cluster
+  # HTTPS model gateway listening on a non-443 container port). Same shape as
+  # ironProxyEgress.
+  brainEgress: []
   ingressControllerNamespaces:
     - kube-system
   # Port the kubernetes.default ClusterIP forwards to for the API server. The

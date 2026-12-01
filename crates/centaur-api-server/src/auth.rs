@@ -132,7 +132,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 22] = [
+        const ALL: [Capability; 23] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,

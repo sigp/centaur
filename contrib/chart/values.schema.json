@@ -545,6 +545,9 @@
         "defaultModel": { "type": "string" },
         "defaultThinking": { "type": "string" },
         "openaiBaseUrl": { "type": "string" },
+        "anthropicBaseUrl": { "type": "string" },
+        "extraCaCert": { "type": "string" },
+        "allowDirectHttps": { "type": "boolean" },
         "trustReleaseCa": { "type": "boolean" },
         "databaseUrl": {
           "type": "object",
@@ -878,6 +881,38 @@
           }
         },
         "ironProxyEgress": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "namespace": { "type": "string" },
+              "namespaceSelector": { "type": "object" },
+              "podSelector": { "type": "object" },
+              "ports": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "port": {
+                      "oneOf": [
+                        { "type": "integer" },
+                        { "type": "string" }
+                      ]
+                    },
+                    "protocol": {
+                      "type": "string",
+                      "enum": ["TCP", "UDP", "SCTP"]
+                    }
+                  },
+                  "required": ["port"]
+                }
+              }
+            },
+            "required": ["ports"]
+          }
+        },
+        "brainEgress": {
           "type": "array",
           "items": {
             "type": "object",

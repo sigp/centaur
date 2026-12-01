@@ -2,6 +2,19 @@
 {{- $name := include "centaur.componentName" (dict "root" . "component" "brain") }}
 {{- $brain := .Values.brain }}
 {{- $databaseUrl := $brain.databaseUrl }}
+{{- $hasExtraCa := not (empty $brain.extraCaCert) }}
+{{- $hasCa := or $brain.trustReleaseCa $hasExtraCa }}
+{{- if $hasExtraCa }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-extra-ca
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "brain") | nindent 4 }}
+data:
+  extra-ca.pem: {{ $brain.extraCaCert | quote }}
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -35,6 +48,9 @@ spec:
     metadata:
       annotations:
         checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" . }}
+{{- if $hasExtraCa }}
+        checksum/extra-ca: {{ $brain.extraCaCert | sha256sum }}
+{{- end }}
       labels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 8 }}
     spec:
@@ -93,6 +109,10 @@ spec:
             - name: OPENAI_BASE_URL
               value: {{ $brain.openaiBaseUrl | quote }}
 {{- end }}
+{{- if and $brain.anthropicBaseUrl (not (hasKey $brain.extraEnv "ANTHROPIC_BASE_URL")) }}
+            - name: ANTHROPIC_BASE_URL
+              value: {{ $brain.anthropicBaseUrl | quote }}
+{{- end }}
             # Placeholders: a proxy substitutes real credentials on the wire, and
             # extraEnv overrides these where a direct key is configured.
 {{- if not (hasKey $brain.extraEnv "OPENAI_API_KEY") }}
@@ -103,10 +123,10 @@ spec:
             - name: ANTHROPIC_API_KEY
               value: ANTHROPIC_API_KEY
 {{- end }}
-{{- if $brain.trustReleaseCa }}
+{{- if $hasCa }}
             # nanocode replaces its default roots with the paths in SSL_CERT_FILE
             # and SSL_CERT_DIR, so keep the image's public bundle and add the
-            # release CA directory. See services/brain/README.md.
+            # extra CA directory. See services/brain/README.md.
 {{- if not (hasKey $brain.extraEnv "SSL_CERT_FILE") }}
             - name: SSL_CERT_FILE
               value: /etc/ssl/certs/ca-certificates.crt
@@ -141,11 +161,10 @@ spec:
           ports:
             - name: http
               containerPort: {{ $brain.port }}
-{{- if $brain.trustReleaseCa }}
+{{- if $hasCa }}
           volumeMounts:
-            # Only the certificate is projected; the CA private key never leaves
-            # $firewall.existingCaKeySecretName.
-            - name: release-ca
+            # Only public CA certificates are projected; private keys never mount here.
+            - name: centaur-ca
               mountPath: /etc/centaur-ca
               readOnly: true
 {{- end }}
@@ -161,13 +180,24 @@ spec:
 {{ toYaml $brain.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
-{{- if $brain.trustReleaseCa }}
+{{- if $hasCa }}
       volumes:
-        - name: release-ca
-          secret:
-            secretName: {{ include "centaur.trustedCaSecretName" . }}
-            items:
-              - key: {{ .Values.firewall.existingCaSecretKey | default "ca-cert.pem" | quote }}
-                path: ca-cert.pem
+        - name: centaur-ca
+          projected:
+            sources:
+{{- if $brain.trustReleaseCa }}
+              - secret:
+                  name: {{ include "centaur.trustedCaSecretName" . }}
+                  items:
+                    - key: {{ .Values.firewall.existingCaSecretKey | default "ca-cert.pem" | quote }}
+                      path: ca-cert.pem
+{{- end }}
+{{- if $hasExtraCa }}
+              - configMap:
+                  name: {{ $name }}-extra-ca
+                  items:
+                    - key: extra-ca.pem
+                      path: extra-ca.pem
+{{- end }}
 {{- end }}
 {{- end }}

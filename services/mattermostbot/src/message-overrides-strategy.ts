@@ -23,7 +23,7 @@ const INSTRUCTIONS = [
 ].join("\n");
 
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocodex|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i;
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i;
 
 type Choice = { description?: string; value: string };
 
@@ -31,7 +31,7 @@ const HARNESS_CHOICES: Choice[] = [
   "codex",
   "claudecode",
   "amp",
-  "nanocodex",
+  "nanocode",
   "pi",
   "omp",
 ].map((value) => ({ value }));

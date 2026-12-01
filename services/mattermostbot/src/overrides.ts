@@ -1,13 +1,13 @@
 /**
  * Inline message directives (same vocabulary and semantics as slackbotv2):
- *   --claude | --claude-code | --amp | --codex | --nanocodex | --pi | --omp
+ *   --claude | --claude-code | --amp | --codex | --nanocode | --pi | --omp
  *                                                  pick the harness for the thread
  *   --bedrock                                    codex via the AWS Bedrock provider
  *   --meta                                       codex via Meta AI direct
  *   --provider <name>                            codex via a configured provider
  *   --persona <id> (or --persona=<id>)           pick the persona independently
  *   --model <name> (or --model=<name>)           pick the model within that harness
- *   -rsn <effort> (or -rsn=<effort>)             per-turn reasoning effort (codex/nanocodex/claude-code/pi/omp)
+ *   -rsn <effort> (or -rsn=<effort>)             per-turn reasoning effort (codex/nanocode/claude-code/pi/omp)
  *   --fable | --opus | --sonnet | --haiku        model shortcuts (imply claude-code)
  *
  * Flags are stripped from the text before it reaches the agent. The harness
@@ -55,7 +55,7 @@ const HARNESS_FLAGS: Record<string, string> = {
   claudecode: "claudecode",
   codex: "codex",
   hermes: "hermes",
-  nanocodex: "nanocodex",
+  nanocode: "nanocode",
   pi: "pi",
   omp: "omp",
 };
@@ -96,7 +96,7 @@ const STRATEGY_HARNESSES = new Set([
   "claudecode",
   "codex",
   "hermes",
-  "nanocodex",
+  "nanocode",
   "pi",
   "omp",
 ]);
@@ -304,7 +304,7 @@ export function validateStrategyOverrides(
     reasoning =
       harnessType === undefined ||
       harnessType === "codex" ||
-      harnessType === "nanocodex" ||
+      harnessType === "nanocode" ||
       harnessType === "pi" ||
       harnessType === "omp"
         ? normalized

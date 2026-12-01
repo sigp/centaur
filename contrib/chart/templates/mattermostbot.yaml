@@ -83,7 +83,7 @@ spec:
             - name: CENTAUR_API_URL
               value: {{ printf "http://%s:%v" $apiRsName .Values.apiRs.port | quote }}
             # New threads without an explicit --claude/--amp/--codex/
-            # --nanocodex flag run the deployment's default harness.
+            # --nanocode flag run the deployment's default harness.
             - name: MATTERMOSTBOT_DEFAULT_HARNESS
               value: {{ .Values.sandbox.harnessEngine | quote }}
             - name: MATTERMOST_BASE_URL
@@ -171,6 +171,16 @@ spec:
 {{- if .Values.codex.customProviders }}
             - name: CODEX_CUSTOM_PROVIDERS
               value: {{ .Values.codex.customProviders | toJson | quote }}
+{{- end }}
+{{- if .Values.brain.enabled }}
+{{- if and .Values.brain.defaultModel (not (hasKey .Values.mattermostbot.extraEnv "BRAIN_DEFAULT_MODEL")) }}
+            - name: BRAIN_DEFAULT_MODEL
+              value: {{ .Values.brain.defaultModel | quote }}
+{{- end }}
+{{- if and .Values.brain.defaultThinking (not (hasKey .Values.mattermostbot.extraEnv "BRAIN_DEFAULT_THINKING")) }}
+            - name: BRAIN_DEFAULT_THINKING
+              value: {{ .Values.brain.defaultThinking | quote }}
+{{- end }}
 {{- end }}
 {{- range $name := tuple "CLAUDE_MODEL" "CODEX_MODEL" "CODEX_MODEL_REASONING_EFFORT" "CENTAUR_PI_MODEL" "CENTAUR_OMP_MODEL" }}
 {{- if and (hasKey $.Values.sandbox.extraEnv $name) (not (hasKey $.Values.mattermostbot.extraEnv $name)) }}

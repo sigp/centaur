@@ -60,9 +60,12 @@ const options: MattermostbotOptions = {
       ? { claudecode: optionalEnv("CLAUDE_MODEL")! }
       : {}),
     ...(optionalEnv("CODEX_MODEL")
+      ? { codex: optionalEnv("CODEX_MODEL")! }
+      : {}),
+    ...(optionalEnv("BRAIN_DEFAULT_MODEL") ?? optionalEnv("CODEX_MODEL")
       ? {
-          codex: optionalEnv("CODEX_MODEL")!,
-          nanocodex: optionalEnv("CODEX_MODEL")!,
+          nanocode: (optionalEnv("BRAIN_DEFAULT_MODEL") ??
+            optionalEnv("CODEX_MODEL"))!,
         }
       : {}),
     ...(optionalEnv("CENTAUR_PI_MODEL")
@@ -72,12 +75,18 @@ const options: MattermostbotOptions = {
       ? { omp: optionalEnv("CENTAUR_OMP_MODEL")! }
       : {}),
   },
-  harnessDefaultReasoning: optionalEnv("CODEX_MODEL_REASONING_EFFORT")
-    ? {
-        codex: optionalEnv("CODEX_MODEL_REASONING_EFFORT")!,
-        nanocodex: optionalEnv("CODEX_MODEL_REASONING_EFFORT")!,
-      }
-    : {},
+  harnessDefaultReasoning: {
+    ...(optionalEnv("CODEX_MODEL_REASONING_EFFORT")
+      ? { codex: optionalEnv("CODEX_MODEL_REASONING_EFFORT")! }
+      : {}),
+    ...(optionalEnv("BRAIN_DEFAULT_THINKING") ??
+    optionalEnv("CODEX_MODEL_REASONING_EFFORT")
+      ? {
+          nanocode: (optionalEnv("BRAIN_DEFAULT_THINKING") ??
+            optionalEnv("CODEX_MODEL_REASONING_EFFORT"))!,
+        }
+      : {}),
+  },
   proactivity: createProactivityOptions(),
   responseMetadataMode,
   responseServiceTierEnabled: booleanEnv(

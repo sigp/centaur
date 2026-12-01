@@ -5,7 +5,7 @@ const HARNESS_DISPLAY_NAMES: Record<string, string> = {
   amp: "Amp",
   claudecode: "Claude Code",
   codex: "Codex",
-  nanocodex: "Nanocodex",
+  nanocode: "Nanocode",
   pi: "Pi",
   omp: "OMP",
 };
@@ -105,7 +105,7 @@ const HARNESS_DEFAULT_MODELS: Record<string, string | undefined> = {
   claudecode:
     typeof claudeSettings.model === "string" ? claudeSettings.model : undefined,
   codex: typeof CODEX_CONFIG.model === "string" ? CODEX_CONFIG.model : undefined,
-  nanocodex:
+  nanocode:
     typeof CODEX_CONFIG.model === "string" ? CODEX_CONFIG.model : undefined,
 };
 const HARNESS_DEFAULT_REASONING: Record<string, string | undefined> = {
@@ -113,7 +113,7 @@ const HARNESS_DEFAULT_REASONING: Record<string, string | undefined> = {
     typeof CODEX_CONFIG.model_reasoning_effort === "string"
       ? CODEX_CONFIG.model_reasoning_effort
       : undefined,
-  nanocodex:
+  nanocode:
     typeof CODEX_CONFIG.model_reasoning_effort === "string"
       ? CODEX_CONFIG.model_reasoning_effort
       : undefined,
@@ -168,10 +168,10 @@ export function effectiveReasoningForHarness(
   if (key === "claudecode" || key === "pi" || key === "omp") {
     return requested?.trim().toLowerCase() || undefined;
   }
-  if (key !== "codex" && key !== "nanocodex") return undefined;
-  const reasoning =
-    requested?.trim().toLowerCase() || defaultReasoningForHarness(key, configured);
-  return key === "nanocodex" && reasoning === "minimal" ? "low" : reasoning;
+  if (key !== "codex" && key !== "nanocode") return undefined;
+  return (
+    requested?.trim().toLowerCase() || defaultReasoningForHarness(key, configured)
+  );
 }
 
 export function reasoningForModel(
@@ -182,7 +182,7 @@ export function reasoningForModel(
   const harness = harnessType?.trim().toLowerCase();
   const selectedModel = model?.trim().toLowerCase();
   const effort = reasoning?.trim().toLowerCase();
-  if (harness === "claudecode") {
+  if (harness === "claudecode" || (harness === "nanocode" && selectedModel?.startsWith("claude-"))) {
     const supported =
       Object.entries(CLAUDE_REASONING_EFFORTS_BY_MODEL).find(
         ([modelId]) =>
@@ -194,17 +194,15 @@ export function reasoningForModel(
     return effort && PI_REASONING_EFFORTS.has(effort) ? effort : undefined;
   }
   if (!selectedModel || !effort) return undefined;
-  if (harness !== "codex" && harness !== "nanocodex") return undefined;
-  const effectiveEffort =
-    harness === "nanocodex" && effort === "minimal" ? "low" : effort;
+  if (harness !== "codex" && harness !== "nanocode") return undefined;
   if (selectedModel === "gpt-5.6") {
-    return GPT_5_6_REASONING_EFFORTS.has(effectiveEffort) ? effort : undefined;
+    return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined;
   }
   const supported = Object.entries(CODEX_REASONING_EFFORTS_BY_MODEL).find(
     ([modelId]) =>
       selectedModel === modelId || selectedModel.startsWith(`${modelId}-20`),
   )?.[1];
-  return supported?.has(effectiveEffort) ? effort : undefined;
+  return supported?.has(effort) ? effort : undefined;
 }
 
 const CLAUDE_MODEL_ID =

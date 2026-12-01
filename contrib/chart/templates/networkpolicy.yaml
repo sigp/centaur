@@ -541,11 +541,25 @@ spec:
         - protocol: TCP
           port: {{ .Values.apiRs.port }}
 {{- end }}
+{{- range $index, $destination := .Values.networkPolicy.brainEgress }}
+{{- if not $destination.ports }}
+{{- fail (printf "networkPolicy.brainEgress[%d].ports must contain at least one port" $index) }}
+{{- end }}
+    - to:
+        {{- include "centaur.namespacedPeer" (dict "peer" $destination "path" (printf "networkPolicy.brainEgress[%d]" $index)) | nindent 8 }}
+      ports:
+{{- range $portIndex, $port := $destination.ports }}
+        - protocol: {{ default "TCP" $port.protocol }}
+          port: {{ required (printf "networkPolicy.brainEgress[%d].ports[%d].port is required" $index $portIndex) $port.port }}
+{{- end }}
+{{- end }}
+{{- if .Values.brain.allowDirectHttps }}
     # Direct HTTPS to model providers until model egress moves behind a dedicated
     # iron-proxy with a model-only principal (follow-up).
     - ports:
         - protocol: TCP
           port: 443
+{{- end }}
 ---
 {{- end }}
 {{- if .Values.slackbotv2.enabled }}
