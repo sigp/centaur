@@ -117,6 +117,7 @@ pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "slack_channel",
     "slack_dm",
     "discord_channel",
+    "mattermost_channel",
     "linear_issue",
     "github_user",
     "teams_user",

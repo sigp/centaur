@@ -104,6 +104,7 @@ mod tests {
         };
         assert!(check(None));
         assert!(check(Some(Some("slack_channel"))));
+        assert!(check(Some(Some("mattermost_channel"))));
         assert!(!check(Some(None)));
         assert!(!check(Some(Some(""))));
         assert!(!check(Some(Some("not-a-kind"))));
