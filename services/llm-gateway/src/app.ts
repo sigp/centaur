@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import { authenticateCaller, type CallerIdentity, type TeamTokenPolicy } from "./auth";
 import { createBedrockAnthropicSseTransform } from "./bedrock-stream";
-import { newCallId, type EffectiveTeamPolicy, type LlmStore } from "./db";
+import { newCallId, type EffectiveTeamPolicy, type GatewaySettingsRecord, type LlmStore } from "./db";
 import { MetricsRegistry } from "./metrics";
 import type { ModelFormat, ModelsFile } from "./models-file";
 import { PolicyCache } from "./policy-cache";
@@ -46,6 +46,7 @@ async function checkBudgets(
   store: LlmStore,
   caller: CallerIdentity,
   effective: EffectiveTeamPolicy,
+  settings: GatewaySettingsRecord,
   providerId: string,
 ): Promise<void> {
   const providerLimit = effective.providerLimits.get(providerId) ?? null;
@@ -58,6 +59,20 @@ async function checkBudgets(
   }
 
   const spend = await store.getSpend(caller.team, caller.principal, providerId);
+  if (settings.globalDailyBudgetUsd !== null && spend.globalDailyUsd >= settings.globalDailyBudgetUsd) {
+    throw new PolicyError(
+      `organization daily budget exceeded ($${spend.globalDailyUsd.toFixed(2)} / $${settings.globalDailyBudgetUsd.toFixed(2)})`,
+      402,
+      "global_daily",
+    );
+  }
+  if (settings.globalMonthlyBudgetUsd !== null && spend.globalMonthlyUsd >= settings.globalMonthlyBudgetUsd) {
+    throw new PolicyError(
+      `organization monthly budget exceeded ($${spend.globalMonthlyUsd.toFixed(2)} / $${settings.globalMonthlyBudgetUsd.toFixed(2)})`,
+      402,
+      "global_monthly",
+    );
+  }
   if (spend.teamDailyUsd >= effective.dailyBudgetUsd) {
     throw new PolicyError(
       `team '${caller.team}' daily budget exceeded ($${spend.teamDailyUsd.toFixed(2)} / $${effective.dailyBudgetUsd.toFixed(2)})`,
@@ -311,7 +326,8 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     }
 
     try {
-      await checkBudgets(deps.store, caller, effective, resolved.provider.id);
+      const settings = await policyCache.getSettings();
+      await checkBudgets(deps.store, caller, effective, settings, resolved.provider.id);
     } catch (err) {
       if (err instanceof PolicyError) {
         return recordDenied(err, resolved.model.alias, resolved.provider.id, resolved.provider.zdr);

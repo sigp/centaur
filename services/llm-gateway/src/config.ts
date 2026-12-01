@@ -16,6 +16,9 @@ export interface GatewayConfig {
   cfAccessGithubOrg: string;
   adminEmails: Set<string>;
   adminGithubTeams: Set<string>;
+  allowOrgViewers: boolean;
+  globalDailyBudgetUsd: number | null;
+  globalMonthlyBudgetUsd: number | null;
 }
 
 function intEnv(name: string, fallback: number): number {
@@ -45,6 +48,16 @@ function boolEnv(name: string, fallback: boolean): boolean {
   if (raw === "true" || raw === "1" || raw === "yes") return true;
   if (raw === "false" || raw === "0" || raw === "no") return false;
   throw new Error(`${name} must be true or false, got '${raw}'`);
+}
+
+function optionalNonNegFloatEnv(name: string): number | null {
+  const raw = process.env[name]?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative number, got '${raw}'`);
+  }
+  return parsed;
 }
 
 function csvSet(name: string, fallback: string[] = []): Set<string> {
@@ -77,5 +90,8 @@ export function loadConfig(): GatewayConfig {
     cfAccessGithubOrg: process.env.CF_ACCESS_GITHUB_ORG?.trim() || "sigp",
     adminEmails: csvSet("ADMIN_EMAILS"),
     adminGithubTeams: csvSet("ADMIN_GITHUB_TEAMS", ["devops", "devops-leads", "sigp-devops", "executive-directors"]),
+    allowOrgViewers: boolEnv("ALLOW_ORG_VIEWERS", true),
+    globalDailyBudgetUsd: optionalNonNegFloatEnv("GLOBAL_DAILY_BUDGET_USD"),
+    globalMonthlyBudgetUsd: optionalNonNegFloatEnv("GLOBAL_MONTHLY_BUDGET_USD"),
   };
 }

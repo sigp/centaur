@@ -55,6 +55,7 @@ const TEST_MODELS = parseModelsFile({
 });
 
 const TEAM_TOKEN = "slgw_admin_test_token_1234567890";
+const TEAM2_TOKEN = "slgw_admin_test_token_second_team";
 
 function buildStack() {
   const store = new MemoryLlmStore();
@@ -67,9 +68,23 @@ function buildStack() {
         daily_budget_usd: 100,
         monthly_budget_usd: 1000,
       },
+      {
+        team: "research",
+        token_sha256: sha256Hex(TEAM2_TOKEN),
+        require_zdr: true,
+        daily_budget_usd: 100,
+        monthly_budget_usd: 1000,
+      },
     ],
   });
-  const policyCache = new PolicyCache(store, teamPolicies, 60_000);
+  const settingsDefaults = {
+    globalDailyBudgetUsd: null,
+    globalMonthlyBudgetUsd: 5000,
+    adminEmails: ["sean@sigmaprime.io"],
+    adminGithubTeams: ["devops"],
+    allowOrgViewers: true,
+  };
+  const policyCache = new PolicyCache(store, teamPolicies, 60_000, settingsDefaults);
   const metrics = new MetricsRegistry();
   const gateway = createGatewayApp({
     modelsFile: TEST_MODELS,
@@ -100,13 +115,23 @@ function buildStack() {
     teamPolicies,
     store,
     policyCache,
+    settingsDefaults,
     environment: "staging",
     authenticate: createCfAccessAuthenticator({
       teamDomain: null,
       audience: null,
       githubOrg: "sigp",
-      adminEmails: new Set(["sean@sigmaprime.io"]),
-      adminGithubTeams: new Set(["devops"]),
+      adminEmails: new Set(settingsDefaults.adminEmails),
+      adminGithubTeams: new Set(settingsDefaults.adminGithubTeams),
+      allowOrgViewers: settingsDefaults.allowOrgViewers,
+      getPolicy: async () => {
+        const s = await policyCache.getSettings();
+        return {
+          adminEmails: new Set(s.adminEmails),
+          adminGithubTeams: new Set(s.adminGithubTeams),
+          allowOrgViewers: s.allowOrgViewers,
+        };
+      },
     }),
   });
 
@@ -122,6 +147,14 @@ describe("llm-gateway admin UI & per-provider limits", () => {
     const html = await uiRes.text();
     expect(html).toContain("LLM Gateway");
     expect(html).toContain('data-product="sigma-prime"');
+    expect(html).toContain('type="range"');
+    expect(html).toContain('data-tab="access"');
+    // Verify embedded browser scripts parse cleanly with zero syntax errors.
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+    expect(scripts.length).toBeGreaterThanOrEqual(2);
+    for (const src of scripts) {
+      expect(() => new Function(src)).not.toThrow();
+    }
 
     const fontRes = await admin.request("/assets/fonts/GeneralSans-Regular.woff2");
     expect(fontRes.status).toBe(200);
@@ -250,6 +283,84 @@ describe("llm-gateway admin UI & per-provider limits", () => {
       body: JSON.stringify({ enabled: false }),
     });
     expect((await callModel("deepseek-v4p1-flash-1017")).status).toBe(403);
+  });
+
+  test("enforces global pooled budget across multiple teams after live UI edit", async () => {
+    const { gateway, admin } = buildStack();
+    const callAs = (token: string, model: string) =>
+      gateway.request("/v1/openai/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
+      });
+
+    // Set shared global monthly pool cap to $2.50 (each gpt-6.2-sol call = $2, deepseek = $1)
+    const setGlobal = await admin.request("/api/admin/settings", {
+      method: "PUT",
+      headers: { "x-admin-user": "sean@sigmaprime.io", "content-type": "application/json" },
+      body: JSON.stringify({ globalMonthlyBudgetUsd: 2.5, globalDailyBudgetUsd: null }),
+    });
+    expect(setGlobal.status).toBe(200);
+
+    // builder spends $2.00 -> allowed ($0 < $2.50)
+    expect((await callAs(TEAM_TOKEN, "gpt-6.2-sol")).status).toBe(200);
+    // research spends $1.00 -> allowed ($2.00 < $2.50), total now $3.00
+    expect((await callAs(TEAM2_TOKEN, "deepseek-v4p1-flash-1017")).status).toBe(200);
+    // research next call -> blocked by global monthly pool cap even though research only spent $1 of its $1000 cap!
+    const denied = await callAs(TEAM2_TOKEN, "deepseek-v4p1-flash-1017");
+    expect(denied.status).toBe(402);
+    expect(await denied.text()).toContain("organization monthly budget");
+
+    // Raising global monthly cap to $5000 restores access immediately
+    const raiseGlobal = await admin.request("/api/admin/settings", {
+      method: "PUT",
+      headers: { "x-admin-user": "sean@sigmaprime.io", "content-type": "application/json" },
+      body: JSON.stringify({ globalMonthlyBudgetUsd: 5000 }),
+    });
+    expect(raiseGlobal.status).toBe(200);
+    expect((await callAs(TEAM2_TOKEN, "deepseek-v4p1-flash-1017")).status).toBe(200);
+  });
+
+  test("supports live UI access settings editing and prevents admin self-lockout", async () => {
+    const { admin } = buildStack();
+
+    // Viewer can initially open the console
+    expect((await admin.request("/", { headers: { "x-admin-user": "alice@sigmaprime.io" } })).status).toBe(200);
+
+    // Admin disables org-wide viewers and adds bob@sigmaprime.io as an admin
+    const updateRes = await admin.request("/api/admin/settings", {
+      method: "PUT",
+      headers: { "x-admin-user": "sean@sigmaprime.io", "content-type": "application/json" },
+      body: JSON.stringify({
+        allowOrgViewers: false,
+        adminEmails: ["sean@sigmaprime.io", "bob@sigmaprime.io"],
+        adminGithubTeams: ["devops"],
+      }),
+    });
+    expect(updateRes.status).toBe(200);
+
+    // Non-admin viewer is immediately blocked with 403 HTML on / and 403 JSON on API
+    const blockedUi = await admin.request("/", { headers: { "x-admin-user": "alice@sigmaprime.io" } });
+    expect(blockedUi.status).toBe(403);
+    expect(await blockedUi.text()).toContain("Access Restricted");
+    const blockedApi = await admin.request("/api/admin/overview", {
+      headers: { "x-admin-user": "alice@sigmaprime.io" },
+    });
+    expect(blockedApi.status).toBe(403);
+
+    // Newly added admin bob@sigmaprime.io immediately has admin access
+    const bobMe = await admin.request("/api/admin/me", { headers: { "x-admin-user": "bob@sigmaprime.io" } });
+    expect(bobMe.status).toBe(200);
+    expect(((await bobMe.json()) as { role: string }).role).toBe("admin");
+
+    // Admin attempting to remove themselves is rejected with 400
+    const lockoutAttempt = await admin.request("/api/admin/settings", {
+      method: "PUT",
+      headers: { "x-admin-user": "sean@sigmaprime.io", "content-type": "application/json" },
+      body: JSON.stringify({ adminEmails: ["bob@sigmaprime.io"], adminGithubTeams: ["other-team"] }),
+    });
+    expect(lockoutAttempt.status).toBe(400);
+    expect(await lockoutAttempt.text()).toContain("cannot remove your own admin access");
   });
 
   test("extracts sigp GitHub teams and resolves admin vs viewer role", () => {

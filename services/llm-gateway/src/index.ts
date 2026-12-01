@@ -4,7 +4,7 @@ import { createGatewayApp, createOpsApp } from "./app";
 import { loadTeamsConfig } from "./auth";
 import { createCfAccessAuthenticator } from "./cf-access";
 import { loadConfig } from "./config";
-import { PostgresLlmStore } from "./db";
+import { PostgresLlmStore, type GatewaySettingsDefaults } from "./db";
 import { MetricsRegistry } from "./metrics";
 import { loadModelsFile } from "./models-file";
 import { PolicyCache } from "./policy-cache";
@@ -18,10 +18,19 @@ async function main(): Promise<void> {
   const modelsFile = loadModelsFile(cfg.modelsFile);
   const teamPolicies = loadTeamsConfig(cfg.teamsConfigFile);
   const store = new PostgresLlmStore(cfg.databaseUrl);
+  const settingsDefaults: GatewaySettingsDefaults = {
+    globalDailyBudgetUsd: cfg.globalDailyBudgetUsd,
+    globalMonthlyBudgetUsd: cfg.globalMonthlyBudgetUsd,
+    adminEmails: [...cfg.adminEmails].sort(),
+    adminGithubTeams: [...cfg.adminGithubTeams].sort(),
+    allowOrgViewers: cfg.allowOrgViewers,
+  };
+
   await store.migrate();
   await store.seedTeamPolicies(teamPolicies);
+  await store.seedGatewaySettings(settingsDefaults);
 
-  const policyCache = new PolicyCache(store, teamPolicies);
+  const policyCache = new PolicyCache(store, teamPolicies, 5_000, settingsDefaults);
   const metrics = new MetricsRegistry();
   const apiApp = createGatewayApp({
     modelsFile,
@@ -67,6 +76,7 @@ async function main(): Promise<void> {
           teamPolicies,
           store,
           policyCache,
+          settingsDefaults,
           environment: cfg.environment,
           authenticate: createCfAccessAuthenticator({
             teamDomain: cfg.cfAccessTeamDomain,
@@ -74,6 +84,15 @@ async function main(): Promise<void> {
             githubOrg: cfg.cfAccessGithubOrg,
             adminEmails: cfg.adminEmails,
             adminGithubTeams: cfg.adminGithubTeams,
+            allowOrgViewers: cfg.allowOrgViewers,
+            getPolicy: async () => {
+              const s = await policyCache.getSettings();
+              return {
+                adminEmails: new Set(s.adminEmails.map((e) => e.toLowerCase())),
+                adminGithubTeams: new Set(s.adminGithubTeams.map((t) => t.toLowerCase())),
+                allowOrgViewers: s.allowOrgViewers,
+              };
+            },
           }),
         }).fetch,
       })

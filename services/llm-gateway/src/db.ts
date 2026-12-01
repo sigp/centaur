@@ -10,6 +10,34 @@ export interface SpendSummary {
   providerDailyUsd: number;
   providerMonthlyUsd: number;
   providerRpmCount: number;
+  globalDailyUsd: number;
+  globalMonthlyUsd: number;
+}
+
+export interface GatewaySettingsRecord {
+  globalDailyBudgetUsd: number | null;
+  globalMonthlyBudgetUsd: number | null;
+  adminEmails: string[];
+  adminGithubTeams: string[];
+  allowOrgViewers: boolean;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface GatewaySettingsDefaults {
+  globalDailyBudgetUsd: number | null;
+  globalMonthlyBudgetUsd: number | null;
+  adminEmails: string[];
+  adminGithubTeams: string[];
+  allowOrgViewers: boolean;
+}
+
+export interface GatewaySettingsPatch {
+  globalDailyBudgetUsd?: number | null;
+  globalMonthlyBudgetUsd?: number | null;
+  adminEmails?: string[];
+  adminGithubTeams?: string[];
+  allowOrgViewers?: boolean;
 }
 
 export interface LlmCallRecord {
@@ -220,6 +248,13 @@ export interface LlmStore {
   migrate(): Promise<void>;
   ping(): Promise<boolean>;
   seedTeamPolicies(defaults: TeamTokenPolicy[]): Promise<void>;
+  seedGatewaySettings(defaults: GatewaySettingsDefaults): Promise<void>;
+  getGatewaySettings(defaults: GatewaySettingsDefaults): Promise<GatewaySettingsRecord>;
+  upsertGatewaySettings(
+    defaults: GatewaySettingsDefaults,
+    patch: GatewaySettingsPatch,
+    actorEmail: string,
+  ): Promise<GatewaySettingsRecord>;
   getEffectiveTeamPolicies(defaults: TeamTokenPolicy[]): Promise<Map<string, EffectiveTeamPolicy>>;
   getSpend(team: string, principal: string, provider?: string | null): Promise<SpendSummary>;
   recordCall(call: LlmCallRecord): Promise<void>;
@@ -374,6 +409,19 @@ export class PostgresLlmStore implements LlmStore {
       )
     `;
     await this.sql`CREATE INDEX IF NOT EXISTS idx_policy_audit_created ON policy_audit_log (created_at DESC)`;
+
+    await this.sql`
+      CREATE TABLE IF NOT EXISTS gateway_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        global_daily_budget_usd DOUBLE PRECISION,
+        global_monthly_budget_usd DOUBLE PRECISION,
+        admin_emails JSONB NOT NULL DEFAULT '[]'::jsonb,
+        admin_github_teams JSONB NOT NULL DEFAULT '[]'::jsonb,
+        allow_org_viewers BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_by TEXT NOT NULL DEFAULT 'config',
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
   }
 
   async ping(): Promise<boolean> {
@@ -403,6 +451,132 @@ export class PostgresLlmStore implements LlmStore {
         ON CONFLICT (team) DO NOTHING
       `;
     }
+  }
+
+  async seedGatewaySettings(defaults: GatewaySettingsDefaults): Promise<void> {
+    await this.sql`
+      INSERT INTO gateway_settings (
+        id, global_daily_budget_usd, global_monthly_budget_usd,
+        admin_emails, admin_github_teams, allow_org_viewers, updated_by
+      ) VALUES (
+        1,
+        ${defaults.globalDailyBudgetUsd},
+        ${defaults.globalMonthlyBudgetUsd},
+        ${this.sql.json(defaults.adminEmails as never)},
+        ${this.sql.json(defaults.adminGithubTeams as never)},
+        ${defaults.allowOrgViewers},
+        'config'
+      )
+      ON CONFLICT (id) DO NOTHING
+    `;
+  }
+
+  async getGatewaySettings(defaults: GatewaySettingsDefaults): Promise<GatewaySettingsRecord> {
+    const [row] = await this.sql<
+      Array<{
+        global_daily_budget_usd: number | null;
+        global_monthly_budget_usd: number | null;
+        admin_emails: string[];
+        admin_github_teams: string[];
+        allow_org_viewers: boolean;
+        updated_by: string;
+        updated_at: Date;
+      }>
+    >`SELECT * FROM gateway_settings WHERE id = 1`;
+    if (!row) {
+      return {
+        ...defaults,
+        updatedBy: "config",
+        updatedAt: new Date(0).toISOString(),
+      };
+    }
+    return {
+      globalDailyBudgetUsd: row.global_daily_budget_usd === null ? null : Number(row.global_daily_budget_usd),
+      globalMonthlyBudgetUsd: row.global_monthly_budget_usd === null ? null : Number(row.global_monthly_budget_usd),
+      adminEmails: Array.isArray(row.admin_emails) ? row.admin_emails.map((s) => String(s).toLowerCase()) : defaults.adminEmails,
+      adminGithubTeams: Array.isArray(row.admin_github_teams)
+        ? row.admin_github_teams.map((s) => String(s).toLowerCase())
+        : defaults.adminGithubTeams,
+      allowOrgViewers: Boolean(row.allow_org_viewers),
+      updatedBy: row.updated_by,
+      updatedAt: toIso(row.updated_at),
+    };
+  }
+
+  async upsertGatewaySettings(
+    defaults: GatewaySettingsDefaults,
+    patch: GatewaySettingsPatch,
+    actorEmail: string,
+  ): Promise<GatewaySettingsRecord> {
+    return this.sql.begin(async (tx) => {
+      const q = tx as unknown as Sql;
+      const [existing] = await q<
+        Array<{
+          global_daily_budget_usd: number | null;
+          global_monthly_budget_usd: number | null;
+          admin_emails: string[];
+          admin_github_teams: string[];
+          allow_org_viewers: boolean;
+          updated_by: string;
+          updated_at: Date;
+        }>
+      >`SELECT * FROM gateway_settings WHERE id = 1 FOR UPDATE`;
+
+      const before: GatewaySettingsRecord = existing
+        ? {
+            globalDailyBudgetUsd:
+              existing.global_daily_budget_usd === null ? null : Number(existing.global_daily_budget_usd),
+            globalMonthlyBudgetUsd:
+              existing.global_monthly_budget_usd === null ? null : Number(existing.global_monthly_budget_usd),
+            adminEmails: Array.isArray(existing.admin_emails) ? existing.admin_emails.map(String) : defaults.adminEmails,
+            adminGithubTeams: Array.isArray(existing.admin_github_teams)
+              ? existing.admin_github_teams.map(String)
+              : defaults.adminGithubTeams,
+            allowOrgViewers: Boolean(existing.allow_org_viewers),
+            updatedBy: existing.updated_by,
+            updatedAt: toIso(existing.updated_at),
+          }
+        : { ...defaults, updatedBy: "config", updatedAt: new Date(0).toISOString() };
+
+      const next: GatewaySettingsRecord = {
+        globalDailyBudgetUsd:
+          patch.globalDailyBudgetUsd !== undefined ? patch.globalDailyBudgetUsd : before.globalDailyBudgetUsd,
+        globalMonthlyBudgetUsd:
+          patch.globalMonthlyBudgetUsd !== undefined ? patch.globalMonthlyBudgetUsd : before.globalMonthlyBudgetUsd,
+        adminEmails: patch.adminEmails !== undefined ? patch.adminEmails : before.adminEmails,
+        adminGithubTeams: patch.adminGithubTeams !== undefined ? patch.adminGithubTeams : before.adminGithubTeams,
+        allowOrgViewers: patch.allowOrgViewers !== undefined ? patch.allowOrgViewers : before.allowOrgViewers,
+        updatedBy: actorEmail,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const [saved] = await q<Array<{ updated_at: Date }>>`
+        INSERT INTO gateway_settings (
+          id, global_daily_budget_usd, global_monthly_budget_usd,
+          admin_emails, admin_github_teams, allow_org_viewers, updated_by, updated_at
+        ) VALUES (
+          1, ${next.globalDailyBudgetUsd}, ${next.globalMonthlyBudgetUsd},
+          ${q.json(next.adminEmails as never)}, ${q.json(next.adminGithubTeams as never)},
+          ${next.allowOrgViewers}, ${actorEmail}, NOW()
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          global_daily_budget_usd = EXCLUDED.global_daily_budget_usd,
+          global_monthly_budget_usd = EXCLUDED.global_monthly_budget_usd,
+          admin_emails = EXCLUDED.admin_emails,
+          admin_github_teams = EXCLUDED.admin_github_teams,
+          allow_org_viewers = EXCLUDED.allow_org_viewers,
+          updated_by = EXCLUDED.updated_by,
+          updated_at = NOW()
+        RETURNING updated_at
+      `;
+      next.updatedAt = toIso(saved?.updated_at ?? next.updatedAt);
+
+      await q`
+        INSERT INTO policy_audit_log (id, actor_email, team, provider, action, before_json, after_json)
+        VALUES (${newAuditId()}, ${actorEmail}, '_global', NULL, 'update_gateway_settings', ${q.json(before as never)}, ${q.json(next as never)})
+      `;
+      return next;
+    });
   }
 
   async getEffectiveTeamPolicies(defaults: TeamTokenPolicy[]): Promise<Map<string, EffectiveTeamPolicy>> {
@@ -481,19 +655,22 @@ export class PostgresLlmStore implements LlmStore {
         provider_daily: string | number;
         provider_monthly: string | number;
         provider_rpm: string | number;
+        global_daily: string | number;
+        global_monthly: string | number;
       }>
     >`
       SELECT
-        COALESCE(SUM(CASE WHEN created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS team_daily,
-        COALESCE(SUM(cost_usd), 0) AS team_monthly,
-        COALESCE(SUM(CASE WHEN principal = ${principal} AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS user_daily,
-        COALESCE(SUM(CASE WHEN principal = ${principal} THEN cost_usd ELSE 0 END), 0) AS user_monthly,
-        COALESCE(SUM(CASE WHEN ${provider}::text IS NOT NULL AND provider = ${provider} AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS provider_daily,
-        COALESCE(SUM(CASE WHEN ${provider}::text IS NOT NULL AND provider = ${provider} THEN cost_usd ELSE 0 END), 0) AS provider_monthly,
-        COALESCE(COUNT(*) FILTER (WHERE ${provider}::text IS NOT NULL AND provider = ${provider} AND denied_reason IS NULL AND created_at >= NOW() - INTERVAL '60 seconds'), 0) AS provider_rpm
+        COALESCE(SUM(CASE WHEN team = ${team} AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS team_daily,
+        COALESCE(SUM(CASE WHEN team = ${team} THEN cost_usd ELSE 0 END), 0) AS team_monthly,
+        COALESCE(SUM(CASE WHEN team = ${team} AND principal = ${principal} AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS user_daily,
+        COALESCE(SUM(CASE WHEN team = ${team} AND principal = ${principal} THEN cost_usd ELSE 0 END), 0) AS user_monthly,
+        COALESCE(SUM(CASE WHEN team = ${team} AND ${provider}::text IS NOT NULL AND provider = ${provider} AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS provider_daily,
+        COALESCE(SUM(CASE WHEN team = ${team} AND ${provider}::text IS NOT NULL AND provider = ${provider} THEN cost_usd ELSE 0 END), 0) AS provider_monthly,
+        COALESCE(COUNT(*) FILTER (WHERE team = ${team} AND ${provider}::text IS NOT NULL AND provider = ${provider} AND denied_reason IS NULL AND created_at >= NOW() - INTERVAL '60 seconds'), 0) AS provider_rpm,
+        COALESCE(SUM(CASE WHEN created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' THEN cost_usd ELSE 0 END), 0) AS global_daily,
+        COALESCE(SUM(cost_usd), 0) AS global_monthly
       FROM llm_calls
-      WHERE team = ${team}
-        AND created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+      WHERE created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
     `;
     return {
       teamDailyUsd: Number(row?.team_daily ?? 0),
@@ -503,6 +680,8 @@ export class PostgresLlmStore implements LlmStore {
       providerDailyUsd: Number(row?.provider_daily ?? 0),
       providerMonthlyUsd: Number(row?.provider_monthly ?? 0),
       providerRpmCount: Number(row?.provider_rpm ?? 0),
+      globalDailyUsd: Number(row?.global_daily ?? 0),
+      globalMonthlyUsd: Number(row?.global_monthly ?? 0),
     };
   }
 
@@ -1181,6 +1360,7 @@ export class MemoryLlmStore implements LlmStore {
   public readonly policies = new Map<string, TeamPolicyRecord>();
   public readonly providerLimits = new Map<string, Map<string, TeamProviderLimitRecord>>();
   public readonly auditLog: PolicyAuditEntry[] = [];
+  public settings: GatewaySettingsRecord | null = null;
 
   async migrate(): Promise<void> {}
   async ping(): Promise<boolean> {
@@ -1204,6 +1384,60 @@ export class MemoryLlmStore implements LlmStore {
     }
   }
 
+  async seedGatewaySettings(defaults: GatewaySettingsDefaults): Promise<void> {
+    if (this.settings) return;
+    this.settings = {
+      ...defaults,
+      adminEmails: [...defaults.adminEmails],
+      adminGithubTeams: [...defaults.adminGithubTeams],
+      updatedBy: "config",
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  async getGatewaySettings(defaults: GatewaySettingsDefaults): Promise<GatewaySettingsRecord> {
+    if (this.settings) return this.settings;
+    return {
+      ...defaults,
+      adminEmails: [...defaults.adminEmails],
+      adminGithubTeams: [...defaults.adminGithubTeams],
+      updatedBy: "config",
+      updatedAt: new Date(0).toISOString(),
+    };
+  }
+
+  async upsertGatewaySettings(
+    defaults: GatewaySettingsDefaults,
+    patch: GatewaySettingsPatch,
+    actorEmail: string,
+  ): Promise<GatewaySettingsRecord> {
+    const before = await this.getGatewaySettings(defaults);
+    const next: GatewaySettingsRecord = {
+      globalDailyBudgetUsd:
+        patch.globalDailyBudgetUsd !== undefined ? patch.globalDailyBudgetUsd : before.globalDailyBudgetUsd,
+      globalMonthlyBudgetUsd:
+        patch.globalMonthlyBudgetUsd !== undefined ? patch.globalMonthlyBudgetUsd : before.globalMonthlyBudgetUsd,
+      adminEmails: patch.adminEmails !== undefined ? [...patch.adminEmails] : [...before.adminEmails],
+      adminGithubTeams:
+        patch.adminGithubTeams !== undefined ? [...patch.adminGithubTeams] : [...before.adminGithubTeams],
+      allowOrgViewers: patch.allowOrgViewers !== undefined ? patch.allowOrgViewers : before.allowOrgViewers,
+      updatedBy: actorEmail,
+      updatedAt: new Date().toISOString(),
+    };
+    this.settings = next;
+    this.auditLog.unshift({
+      id: newAuditId(),
+      createdAt: next.updatedAt,
+      actorEmail,
+      team: "_global",
+      provider: null,
+      action: "update_gateway_settings",
+      beforeJson: before,
+      afterJson: next,
+    });
+    return next;
+  }
+
   async getEffectiveTeamPolicies(defaults: TeamTokenPolicy[]): Promise<Map<string, EffectiveTeamPolicy>> {
     return mergeEffectivePolicies(defaults, this.policies, this.providerLimits);
   }
@@ -1220,9 +1454,13 @@ export class MemoryLlmStore implements LlmStore {
     let providerDailyUsd = 0;
     let providerMonthlyUsd = 0;
     let providerRpmCount = 0;
+    let globalDailyUsd = 0;
+    let globalMonthlyUsd = 0;
     for (const c of this.calls) {
-      if (c.team !== team) continue;
       const ts = c.createdAt.getTime();
+      if (ts >= monthStart) globalMonthlyUsd += c.costUsd;
+      if (ts >= dayStart) globalDailyUsd += c.costUsd;
+      if (c.team !== team) continue;
       if (ts >= monthStart) {
         teamMonthlyUsd += c.costUsd;
         if (c.principal === principal) userMonthlyUsd += c.costUsd;
@@ -1245,6 +1483,8 @@ export class MemoryLlmStore implements LlmStore {
       providerDailyUsd,
       providerMonthlyUsd,
       providerRpmCount,
+      globalDailyUsd,
+      globalMonthlyUsd,
     };
   }
 

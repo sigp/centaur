@@ -11,12 +11,20 @@ export interface AdminIdentity {
   isServiceToken: boolean;
 }
 
+export interface DynamicAccessPolicy {
+  adminEmails: Set<string>;
+  adminGithubTeams: Set<string>;
+  allowOrgViewers: boolean;
+}
+
 export interface CfAccessConfig {
   teamDomain: string | null;
   audience: string | null;
   githubOrg: string;
   adminEmails: Set<string>;
   adminGithubTeams: Set<string>;
+  allowOrgViewers?: boolean;
+  getPolicy?: () => Promise<DynamicAccessPolicy>;
 }
 
 interface AccessClaims {
@@ -257,7 +265,17 @@ export function resolveAdminRole(
 export type AdminAuthenticator = (c: Context) => Promise<AdminIdentity | null>;
 
 export function createCfAccessAuthenticator(cfg: CfAccessConfig): AdminAuthenticator {
+  const resolvePolicy = async (): Promise<DynamicAccessPolicy> => {
+    if (cfg.getPolicy) return cfg.getPolicy();
+    return {
+      adminEmails: cfg.adminEmails,
+      adminGithubTeams: cfg.adminGithubTeams,
+      allowOrgViewers: cfg.allowOrgViewers ?? true,
+    };
+  };
+
   return async (c: Context): Promise<AdminIdentity | null> => {
+    const policy = await resolvePolicy();
     if (!cfg.teamDomain || !cfg.audience) {
       // Local/dev mode (never used when CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD are set).
       const email = (c.req.header("x-admin-user") || "local@sigmaprime.io").trim().toLowerCase();
@@ -274,7 +292,10 @@ export function createCfAccessAuthenticator(cfg: CfAccessConfig): AdminAuthentic
             ? "service"
             : roleHeader === "admin"
               ? "admin"
-              : resolveAdminRole(email, githubTeams, cfg);
+              : resolveAdminRole(email, githubTeams, policy);
+      if (role === "viewer" && !policy.allowOrgViewers) {
+        throw new AccessAuthError("access is restricted to gateway admins", 403);
+      }
       return { email, githubLogin: null, githubTeams, role, isServiceToken: role === "service" };
     }
 
@@ -303,7 +324,10 @@ export function createCfAccessAuthenticator(cfg: CfAccessConfig): AdminAuthentic
       // Fail safely to email-only check if get-identity is transiently unavailable.
     }
 
-    const role = resolveAdminRole(email, githubTeams, cfg);
+    const role = resolveAdminRole(email, githubTeams, policy);
+    if (role === "viewer" && !policy.allowOrgViewers) {
+      throw new AccessAuthError("access is restricted to gateway admins", 403);
+    }
     return { email, githubLogin, githubTeams, role, isServiceToken: false };
   };
 }

@@ -450,6 +450,211 @@ export function renderAdminUiHtml(): string {
   .pill-toggle { display: inline-flex; border: 1px solid var(--sp-border); border-radius: var(--sp-radius-md); overflow: hidden; background: var(--sp-surface-input); }
   .pill-toggle button { border: none; background: transparent; padding: 4px 10px; cursor: pointer; color: var(--sp-text-muted); font-size: var(--sp-text-xs); font-weight: var(--sp-weight-medium); }
   .pill-toggle button.active { background: var(--sp-accent); color: var(--sp-on-accent); }
+
+  /* Slider controls (@sigp/ui monochrome geometry) */
+  .pool-card {
+    background: var(--sp-surface);
+    border: 1px solid var(--sp-border);
+    border-left: 3px solid var(--sp-accent);
+    border-radius: var(--sp-radius-md);
+    padding: var(--sp-space-4) var(--sp-space-5);
+    margin-bottom: var(--sp-space-5);
+  }
+  .slider-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin: 12px 0;
+  }
+  .slider-grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 1120px) { .slider-grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 720px) { .slider-grid, .slider-grid.cols-4 { grid-template-columns: 1fr; } }
+
+  .slider-box {
+    background: var(--sp-surface-raised);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-md);
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .slider-box.is-null .sp-range { opacity: 0.35; }
+  .slider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .slider-head label {
+    font-size: 11px;
+    color: var(--sp-text-muted);
+    text-transform: uppercase;
+    letter-spacing: var(--sp-tracking-caps);
+    font-weight: var(--sp-weight-medium);
+  }
+  .num-wrap {
+    display: inline-flex;
+    align-items: center;
+    background: var(--sp-surface-input);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-sm);
+    padding: 0 6px;
+    height: 28px;
+  }
+  .num-wrap:focus-within { border-color: var(--sp-border-interactive); }
+  .num-prefix { color: var(--sp-text-muted); font-family: var(--sp-font-mono); font-size: 12px; margin-right: 2px; }
+  .num-wrap input[type="number"] {
+    border: none;
+    background: transparent;
+    height: 26px;
+    width: 76px;
+    padding: 0 2px;
+    font-size: 12.5px;
+    text-align: right;
+    outline: none;
+  }
+  .num-wrap input[type="number"]:focus-visible { outline: none; }
+
+  input[type="range"].sp-range {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: var(--sp-radius-xs);
+    background: linear-gradient(to right, var(--sp-accent) 0%, var(--sp-accent) var(--pct, 0%), var(--sp-border) var(--pct, 0%), var(--sp-border) 100%);
+    outline: none;
+    cursor: pointer;
+    margin: 4px 0;
+  }
+  input[type="range"].sp-range:disabled { opacity: 0.4; cursor: not-allowed; }
+  input[type="range"].sp-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: var(--sp-radius-sm);
+    background: var(--sp-accent);
+    border: 2px solid var(--sp-surface);
+    box-shadow: 0 0 0 1px var(--sp-border-strong);
+    cursor: pointer;
+    transition: transform var(--sp-duration-fast) var(--sp-ease);
+  }
+  input[type="range"].sp-range::-webkit-slider-thumb:hover { transform: scale(1.12); }
+  input[type="range"].sp-range::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: var(--sp-radius-sm);
+    background: var(--sp-accent);
+    border: 2px solid var(--sp-surface);
+    box-shadow: 0 0 0 1px var(--sp-border-strong);
+    cursor: pointer;
+  }
+
+  .preset-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .preset-chip {
+    background: var(--sp-surface-input);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-sm);
+    padding: 2px 7px;
+    font-size: 11px;
+    font-family: var(--sp-font-mono);
+    color: var(--sp-text-muted);
+    cursor: pointer;
+    transition: background var(--sp-duration-fast) var(--sp-ease), color var(--sp-duration-fast) var(--sp-ease), border-color var(--sp-duration-fast) var(--sp-ease);
+  }
+  .preset-chip:hover:not(:disabled) { border-color: var(--sp-border-interactive); color: var(--sp-text); }
+  .preset-chip.active { background: var(--sp-accent); color: var(--sp-on-accent); border-color: var(--sp-accent); }
+  .preset-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .mini-slider { display: flex; flex-direction: column; gap: 5px; min-width: 148px; }
+  .mini-slider.is-null .sp-range { opacity: 0.35; }
+  .mini-top { display: flex; align-items: center; gap: 5px; }
+  .mini-top .num-wrap { height: 26px; }
+  .mini-top .num-wrap input[type="number"] { width: 64px; height: 24px; font-size: 12px; }
+  .mini-clear {
+    height: 26px;
+    padding: 0 6px;
+    background: transparent;
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-sm);
+    color: var(--sp-text-muted);
+    font-size: 11px;
+    font-family: var(--sp-font-mono);
+    cursor: pointer;
+  }
+  .mini-clear:hover:not(:disabled) { color: var(--sp-text); border-color: var(--sp-border-interactive); }
+  .mini-clear:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  /* Access tab tag editors & toggle switch */
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 16px;
+    background: var(--sp-surface-raised);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-md);
+  }
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 42px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch-track {
+    position: absolute;
+    inset: 0;
+    background: var(--sp-surface-input);
+    border: 1px solid var(--sp-border-strong);
+    border-radius: var(--sp-radius-sm);
+    cursor: pointer;
+    transition: background var(--sp-duration-fast) var(--sp-ease), border-color var(--sp-duration-fast) var(--sp-ease);
+  }
+  .switch-track::before {
+    content: "";
+    position: absolute;
+    width: 16px;
+    height: 16px;
+    left: 3px;
+    top: 3px;
+    background: var(--sp-text-muted);
+    border-radius: var(--sp-radius-xs);
+    transition: transform var(--sp-duration-fast) var(--sp-ease), background var(--sp-duration-fast) var(--sp-ease);
+  }
+  .switch input:checked + .switch-track { background: var(--sp-accent); border-color: var(--sp-accent); }
+  .switch input:checked + .switch-track::before { transform: translateX(18px); background: var(--sp-on-accent); }
+  .switch input:disabled + .switch-track { opacity: 0.45; cursor: not-allowed; }
+
+  .tag-list { display: flex; flex-wrap: wrap; gap: 6px; min-height: 32px; margin: 10px 0 12px; }
+  .tag-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--sp-surface-raised);
+    border: 1px solid var(--sp-border);
+    border-radius: var(--sp-radius-sm);
+    font-family: var(--sp-font-mono);
+    font-size: 12px;
+  }
+  .tag-pill button {
+    background: none;
+    border: none;
+    color: var(--sp-text-muted);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 14px;
+    line-height: 1;
+  }
+  .tag-pill button:hover { color: var(--sp-danger); }
+  .tag-add-row { display: flex; gap: 8px; }
+  .tag-add-row input { flex: 1; }
+  .pool-row { background: var(--sp-surface-raised); }
+  .pool-row td { border-bottom: 2px solid var(--sp-border-strong); }
 </style>
 </head>
 <body>
@@ -468,6 +673,7 @@ export function renderAdminUiHtml(): string {
       <button data-tab="overview" class="active">Overview</button>
       <button data-tab="teams">Teams &amp; Limits</button>
       <button data-tab="calls">Calls &amp; Denials</button>
+      <button data-tab="access">Access</button>
       <button data-tab="audit">Audit Log</button>
     </nav>
     <div class="controls">
@@ -486,6 +692,7 @@ export function renderAdminUiHtml(): string {
     <div id="tab-overview"></div>
     <div id="tab-teams" style="display:none"></div>
     <div id="tab-calls" style="display:none"></div>
+    <div id="tab-access" style="display:none"></div>
     <div id="tab-audit" style="display:none"></div>
   </main>
 
@@ -514,7 +721,117 @@ export function renderAdminUiHtml(): string {
     callsData: null,
     callsFilter: { team: '', provider: '', model: '', principal: '', status: 'all', offset: 0 },
     auditData: null,
+    accessDraft: null,
   };
+
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('active', b.getAttribute('data-tab') === tab));
+    ['overview', 'teams', 'calls', 'access', 'audit'].forEach((t) => {
+      document.getElementById('tab-' + t).style.display = t === tab ? 'block' : 'none';
+    });
+    if (tab === 'calls' && !state.callsData) loadCalls();
+  }
+
+  function sliderBoxHtml(opts) {
+    const isNull = opts.value === null || opts.value === undefined || opts.value === '';
+    const numVal = isNull ? 0 : Number(opts.value);
+    const maxVal = Math.max(opts.max, isNull ? opts.max : Math.ceil(numVal / opts.step) * opts.step);
+    const fillPct = isNull || maxVal <= 0 ? 0 : Math.min(100, (numVal / maxVal) * 100);
+    const dis = opts.disabled ? 'disabled' : '';
+    const prefix = opts.prefix !== undefined ? opts.prefix : '$';
+    const placeholder = opts.placeholder || (opts.nullable ? 'uncapped' : '0');
+    const presetsHtml = (opts.presets || []).map((p) => {
+      const pVal = p.value === null ? '' : String(p.value);
+      const active = (p.value === null && isNull) || (p.value !== null && !isNull && Math.abs(numVal - p.value) < 0.001);
+      return '<button type="button" class="preset-chip' + (active ? ' active' : '') + '" data-val="' + esc(pVal) + '" ' + dis + '>' + esc(p.label) + '</button>';
+    }).join('');
+    return '<div class="slider-box' + (isNull ? ' is-null' : '') + '" data-default-max="' + esc(opts.max) + '" data-step="' + esc(opts.step) + '" data-nullable="' + (opts.nullable ? '1' : '0') + '">'
+      + '  <div class="slider-head">'
+      + '    <label>' + esc(opts.label) + '</label>'
+      + '    <div class="num-wrap">'
+      + (prefix ? '<span class="num-prefix">' + esc(prefix) + '</span>' : '')
+      + '      <input type="number" step="' + esc(opts.numStep || '0.01') + '" min="' + esc(opts.min || 0) + '" placeholder="' + esc(placeholder) + '" class="s-num ' + esc(opts.cls) + '" value="' + (isNull ? '' : esc(opts.value)) + '" ' + dis + '/>'
+      + '    </div>'
+      + '  </div>'
+      + '  <input type="range" class="sp-range s-range" min="' + esc(opts.min || 0) + '" max="' + esc(maxVal) + '" step="' + esc(opts.step) + '" value="' + esc(numVal) + '" style="--pct:' + fillPct.toFixed(1) + '%" ' + dis + '/>'
+      + (presetsHtml ? '  <div class="preset-row">' + presetsHtml + '</div>' : '')
+      + '</div>';
+  }
+
+  function miniSliderHtml(opts) {
+    const isNull = opts.value === null || opts.value === undefined || opts.value === '';
+    const numVal = isNull ? (opts.min || 0) : Number(opts.value);
+    const maxVal = Math.max(opts.max, isNull ? opts.max : Math.ceil(numVal / opts.step) * opts.step);
+    const fillPct = isNull || maxVal <= 0 ? 0 : Math.min(100, (numVal / maxVal) * 100);
+    const dis = opts.disabled ? 'disabled' : '';
+    const prefix = opts.prefix !== undefined ? opts.prefix : '$';
+    return '<div class="mini-slider' + (isNull ? ' is-null' : '') + '" data-default-max="' + esc(opts.max) + '" data-step="' + esc(opts.step) + '" data-nullable="1">'
+      + '  <div class="mini-top">'
+      + '    <div class="num-wrap">'
+      + (prefix ? '<span class="num-prefix">' + esc(prefix) + '</span>' : '')
+      + '      <input type="number" step="' + esc(opts.numStep || '0.01') + '" min="' + esc(opts.min || 0) + '" placeholder="' + esc(opts.placeholder || 'inherit') + '" class="s-num ' + esc(opts.cls) + '" value="' + (isNull ? '' : esc(opts.value)) + '" ' + dis + '/>'
+      + '    </div>'
+      + '    <button type="button" class="mini-clear" title="Clear cap (' + esc(opts.placeholder || 'uncapped') + ')" ' + dis + '>∞</button>'
+      + '  </div>'
+      + '  <input type="range" class="sp-range s-range" min="' + esc(opts.min || 0) + '" max="' + esc(maxVal) + '" step="' + esc(opts.step) + '" value="' + esc(numVal) + '" style="--pct:' + fillPct.toFixed(1) + '%" ' + dis + '/>'
+      + '</div>';
+  }
+
+  function bindSliders(root) {
+    root.querySelectorAll('.slider-box, .mini-slider').forEach((box) => {
+      const numEl = box.querySelector('.s-num');
+      const rangeEl = box.querySelector('.s-range');
+      if (!numEl || !rangeEl) return;
+      const defaultMax = Number(box.getAttribute('data-default-max') || rangeEl.max || 100);
+      const step = Number(box.getAttribute('data-step') || 1);
+      const nullable = box.getAttribute('data-nullable') === '1';
+
+      const syncVisual = () => {
+        const raw = numEl.value.trim();
+        const isNull = raw === '' && nullable;
+        box.classList.toggle('is-null', isNull);
+        if (isNull) {
+          rangeEl.max = String(defaultMax);
+          rangeEl.value = rangeEl.min || '0';
+          rangeEl.style.setProperty('--pct', '0%');
+        } else {
+          const v = Math.max(Number(rangeEl.min || 0), Number(raw) || 0);
+          const neededMax = v > defaultMax ? Math.ceil((v * 1.25) / step) * step : defaultMax;
+          rangeEl.max = String(neededMax);
+          rangeEl.value = String(v);
+          const minN = Number(rangeEl.min || 0);
+          const pctVal = neededMax > minN ? Math.min(100, ((v - minN) / (neededMax - minN)) * 100) : 0;
+          rangeEl.style.setProperty('--pct', pctVal.toFixed(1) + '%');
+        }
+        box.querySelectorAll('.preset-chip').forEach((chip) => {
+          const cv = chip.getAttribute('data-val');
+          const match = (cv === '' && isNull) || (cv !== '' && !isNull && Math.abs(Number(raw) - Number(cv)) < 0.001);
+          chip.classList.toggle('active', match);
+        });
+      };
+
+      rangeEl.oninput = () => {
+        numEl.value = rangeEl.value;
+        syncVisual();
+      };
+      numEl.oninput = () => syncVisual();
+      box.querySelectorAll('.preset-chip').forEach((chip) => {
+        chip.onclick = () => {
+          numEl.value = chip.getAttribute('data-val');
+          syncVisual();
+        };
+      });
+      const clearBtn = box.querySelector('.mini-clear');
+      if (clearBtn) {
+        clearBtn.onclick = () => {
+          numEl.value = '';
+          syncVisual();
+        };
+      }
+      syncVisual();
+    });
+  }
 
   function cssVar(name) {
     return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
@@ -616,11 +933,16 @@ export function renderAdminUiHtml(): string {
     if (!d) { el.innerHTML = '<div class="empty">Loading...</div>'; return; }
     const cacheRate = d.rangeInputTokens > 0 ? ((d.rangeCacheReadTokens / d.rangeInputTokens) * 100).toFixed(1) : '0.0';
     const chartRows = state.chartGroup === 'team' ? d.dailyByTeam : d.dailyByProvider;
+    const gs = d.settings || {};
+    const gDailyCap = gs.globalDailyBudgetUsd;
+    const gMonthCap = gs.globalMonthlyBudgetUsd;
+    const gDailyPct = gDailyCap !== null && gDailyCap !== undefined ? pct(d.todayUsd, gDailyCap) : 0;
+    const gMonthPct = gMonthCap !== null && gMonthCap !== undefined ? pct(d.monthUsd, gMonthCap) : 0;
 
     el.innerHTML = ''
       + '<div class="grid-4">'
-      + '  <div class="card"><div class="kpi-label">Spend Today (UTC)</div><div class="kpi-val">' + usd(d.todayUsd) + '</div><div class="kpi-sub">Across all Centaur teams</div></div>'
-      + '  <div class="card"><div class="kpi-label">Month-to-Date Spend</div><div class="kpi-val">' + usd(d.monthUsd) + '</div><div class="kpi-sub">Last ' + d.days + 'd: ' + usd(d.rangeUsd) + '</div></div>'
+      + '  <div class="card"><div class="kpi-label">Spend Today (UTC)</div><div class="kpi-val">' + usd(d.todayUsd) + '</div><div class="kpi-sub">' + (gDailyCap !== null && gDailyCap !== undefined ? ('of ' + usd(gDailyCap) + ' global daily cap') : 'Across all gateway teams') + '</div></div>'
+      + '  <div class="card"><div class="kpi-label">Month-to-Date Spend</div><div class="kpi-val">' + usd(d.monthUsd) + '</div><div class="kpi-sub">' + (gMonthCap !== null && gMonthCap !== undefined ? ('of ' + usd(gMonthCap) + ' global monthly cap · ' + gMonthPct.toFixed(1) + '%') : ('Last ' + d.days + 'd: ' + usd(d.rangeUsd))) + '</div></div>'
       + '  <div class="card"><div class="kpi-label">Calls (' + d.days + 'd)</div><div class="kpi-val">' + num(d.rangeCalls) + '</div><div class="kpi-sub">' + num(d.rangeDenied) + ' denied · ' + num(d.rangeErrors) + ' errors</div></div>'
       + '  <div class="card"><div class="kpi-label">Prompt Cache Hit</div><div class="kpi-val">' + cacheRate + '%</div><div class="kpi-sub">' + num(d.rangeCacheReadTokens) + ' cached / ' + num(d.rangeInputTokens) + ' in</div></div>'
       + '</div>'
@@ -637,8 +959,16 @@ export function renderAdminUiHtml(): string {
       + '</div>'
 
       + '<div class="card">'
-      + '  <div class="card-head"><span class="card-title">Team Budget Burn</span><span class="muted" style="font-size:12px">Use "Teams &amp; Limits" to adjust caps</span></div>'
-      + '  <table><thead><tr><th>Team</th><th>Status</th><th>Daily Burn</th><th class="num">Today / Cap</th><th>Monthly Burn</th><th class="num">MTD / Cap</th></tr></thead><tbody>'
+      + '  <div class="card-head"><span class="card-title">Budget Burn</span><button id="go-limits-btn" class="btn sm">Adjust Sliders &amp; Caps →</button></div>'
+      + '  <table><thead><tr><th>Scope / Team</th><th>Status</th><th>Daily Burn</th><th class="num">Today / Cap</th><th>Monthly Burn</th><th class="num">MTD / Cap</th></tr></thead><tbody>'
+      + '    <tr class="pool-row">'
+      + '      <td style="font-weight:600">All Teams (Global Pool)</td>'
+      + '      <td><span class="badge admin">Shared Cap</span></td>'
+      + '      <td style="width:18%">' + (gDailyCap !== null && gDailyCap !== undefined ? '<div class="bar-track"><div class="bar-fill ' + burnClass(gDailyPct) + '" style="width:' + gDailyPct.toFixed(1) + '%"></div></div>' : '<span class="muted" style="font-size:12px">Uncapped</span>') + '</td>'
+      + '      <td class="num">' + usd(d.todayUsd) + ' <span class="muted">/ ' + (gDailyCap !== null && gDailyCap !== undefined ? usd(gDailyCap) : '∞') + '</span></td>'
+      + '      <td style="width:18%">' + (gMonthCap !== null && gMonthCap !== undefined ? '<div class="bar-track"><div class="bar-fill ' + burnClass(gMonthPct) + '" style="width:' + gMonthPct.toFixed(1) + '%"></div></div>' : '<span class="muted" style="font-size:12px">Uncapped</span>') + '</td>'
+      + '      <td class="num">' + usd(d.monthUsd) + ' <span class="muted">/ ' + (gMonthCap !== null && gMonthCap !== undefined ? usd(gMonthCap) : '∞') + '</span></td>'
+      + '    </tr>'
       + d.teamBurn.map((t) => {
           const dp = pct(t.todayUsd, t.dailyBudgetUsd);
           const mp = pct(t.monthUsd, t.monthlyBudgetUsd);
@@ -678,6 +1008,7 @@ export function renderAdminUiHtml(): string {
 
     document.getElementById('grp-team').onclick = () => { state.chartGroup = 'team'; renderOverview(); };
     document.getElementById('grp-prov').onclick = () => { state.chartGroup = 'provider'; renderOverview(); };
+    document.getElementById('go-limits-btn').onclick = () => switchTab('teams');
   }
 
   function renderTeams() {
@@ -686,8 +1017,72 @@ export function renderAdminUiHtml(): string {
     if (!data) { el.innerHTML = '<div class="empty">Loading...</div>'; return; }
     const isAdmin = state.me?.role === 'admin';
     const dis = isAdmin ? '' : 'disabled';
+    const gs = data.settings || {};
+    const gSpend = data.globalSpend || { todayUsd: 0, monthUsd: 0 };
+    const sumTeamMonthly = data.teams.filter((t) => t.enabled).reduce((s, t) => s + Number(t.monthlyBudgetUsd || 0), 0);
+    const gMonthPct = gs.globalMonthlyBudgetUsd ? pct(gSpend.monthUsd, gs.globalMonthlyBudgetUsd) : 0;
 
-    el.innerHTML = (!isAdmin ? '<div class="card"><span class="muted">You have read-only viewer access. Contact an admin to modify budgets or provider limits.</span></div>' : '')
+    const poolCardHtml = ''
+      + '<div class="pool-card" id="global-pool-card">'
+      + '  <div class="card-head">'
+      + '    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
+      + '      <span style="font-size:16px;font-weight:500">Global Pooled Budget</span>'
+      + '      <span class="badge admin">All Teams Combined</span>'
+      + '      <span class="muted mono" style="font-size:12px">Today ' + usd(gSpend.todayUsd) + ' · MTD ' + usd(gSpend.monthUsd) + (gs.globalMonthlyBudgetUsd !== null && gs.globalMonthlyBudgetUsd !== undefined ? ' / ' + usd(gs.globalMonthlyBudgetUsd) : ' (uncapped)') + '</span>'
+      + '    </div>'
+      + '    <div style="display:flex;align-items:center;gap:10px">'
+      + '      <span class="muted" style="font-size:12px">Enforced live in Postgres (≤5s) · Updated by ' + esc(gs.updatedBy || 'config') + '</span>'
+      + (isAdmin ? '      <button id="save-global-btn" class="btn primary sm">Save Global Caps</button>' : '')
+      + '    </div>'
+      + '  </div>'
+      + (gs.globalMonthlyBudgetUsd !== null && gs.globalMonthlyBudgetUsd !== undefined
+          ? '<div style="margin-bottom:10px"><div class="bar-track" style="height:8px"><div class="bar-fill ' + burnClass(gMonthPct) + '" style="width:' + gMonthPct.toFixed(1) + '%"></div></div></div>'
+          : '')
+      + '  <div class="slider-grid">'
+      + sliderBoxHtml({
+          cls: 'g-monthly',
+          label: 'Global Monthly Pool Cap (USD)',
+          value: gs.globalMonthlyBudgetUsd,
+          min: 0,
+          max: 15000,
+          step: 100,
+          nullable: true,
+          disabled: !isAdmin,
+          presets: [
+            { label: '$1k', value: 1000 },
+            { label: '$2.5k', value: 2500 },
+            { label: '$5k', value: 5000 },
+            { label: '$7.5k', value: 7500 },
+            { label: '$10k', value: 10000 },
+            { label: 'Uncapped', value: null },
+          ],
+        })
+      + sliderBoxHtml({
+          cls: 'g-daily',
+          label: 'Global Daily Pool Cap (USD)',
+          value: gs.globalDailyBudgetUsd,
+          min: 0,
+          max: 1000,
+          step: 25,
+          nullable: true,
+          disabled: !isAdmin,
+          presets: [
+            { label: '$100', value: 100 },
+            { label: '$250', value: 250 },
+            { label: '$500', value: 500 },
+            { label: '$1k', value: 1000 },
+            { label: 'Uncapped', value: null },
+          ],
+        })
+      + '  </div>'
+      + '  <div class="muted" style="font-size:12px">'
+      + '    Hard stop fires when <strong>either</strong> this global pool cap <strong>or</strong> an individual team/provider cap is reached first. '
+      + '    Active team monthly caps currently sum to <span class="mono" style="color:var(--sp-text)">' + usd(sumTeamMonthly) + '</span>.'
+      + '  </div>'
+      + '</div>';
+
+    el.innerHTML = (!isAdmin ? '<div class="card"><span class="muted">You have read-only viewer access. Contact a gateway admin to modify budgets or provider limits.</span></div>' : '')
+      + poolCardHtml
       + data.teams.map((t) => {
           const allModelsChecked = t.allowedModels === null;
           const allowedSet = new Set(t.allowedModels || []);
@@ -699,16 +1094,78 @@ export function renderAdminUiHtml(): string {
             + (t.requireZdr ? '<span class="badge">ZDR Locked</span>' : '')
             + '    <span class="muted mono" style="font-size:12px">Today ' + usd(t.spend.todayUsd) + ' · MTD ' + usd(t.spend.monthUsd) + ' (' + num(t.spend.monthCalls) + ' calls)</span>'
             + '  </div>'
-            + '  <span class="muted" style="font-size:12px">Updated by ' + esc(t.updatedBy) + '</span>'
+            + '  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">'
+            + '    <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px"><input type="checkbox" class="t-enabled" ' + (t.enabled ? 'checked' : '') + ' ' + dis + '/> Enabled</label>'
+            + '    <span class="muted" style="font-size:12px">Updated by ' + esc(t.updatedBy) + '</span>'
+            + (isAdmin ? '    <button class="btn primary sm save-team-btn">Save Team Policy</button>' : '')
+            + '  </div>'
             + '</div>'
 
-            + '<div class="team-fields">'
-            + '  <div class="field"><label>Team Active</label><label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--sp-text);text-transform:none"><input type="checkbox" class="t-enabled" ' + (t.enabled ? 'checked' : '') + ' ' + dis + '/> Enabled</label></div>'
-            + '  <div class="field"><label>Daily Cap ($)</label><input type="number" step="0.01" min="0" class="t-daily" value="' + esc(t.dailyBudgetUsd) + '" ' + dis + '/></div>'
-            + '  <div class="field"><label>Monthly Cap ($)</label><input type="number" step="0.01" min="0" class="t-monthly" value="' + esc(t.monthlyBudgetUsd) + '" ' + dis + '/></div>'
-            + '  <div class="field"><label>Per-User Daily ($)</label><input type="number" step="0.01" min="0" placeholder="none" class="t-udaily" value="' + (t.userDailyBudgetUsd ?? '') + '" ' + dis + '/></div>'
-            + '  <div class="field"><label>Per-User Monthly ($)</label><input type="number" step="0.01" min="0" placeholder="none" class="t-umonthly" value="' + (t.userMonthlyBudgetUsd ?? '') + '" ' + dis + '/></div>'
-            + (isAdmin ? '  <button class="btn primary sm save-team-btn">Save Team Policy</button>' : '')
+            + '<div class="slider-grid cols-4">'
+            + sliderBoxHtml({
+                cls: 't-daily',
+                label: 'Team Daily Cap',
+                value: t.dailyBudgetUsd,
+                min: 0,
+                max: 500,
+                step: 5,
+                nullable: false,
+                disabled: !isAdmin,
+                presets: [
+                  { label: '$25', value: 25 },
+                  { label: '$50', value: 50 },
+                  { label: '$100', value: 100 },
+                  { label: '$250', value: 250 },
+                ],
+              })
+            + sliderBoxHtml({
+                cls: 't-monthly',
+                label: 'Team Monthly Cap',
+                value: t.monthlyBudgetUsd,
+                min: 0,
+                max: 5000,
+                step: 25,
+                nullable: false,
+                disabled: !isAdmin,
+                presets: [
+                  { label: '$250', value: 250 },
+                  { label: '$500', value: 500 },
+                  { label: '$1k', value: 1000 },
+                  { label: '$2.5k', value: 2500 },
+                ],
+              })
+            + sliderBoxHtml({
+                cls: 't-udaily',
+                label: 'Per-User Daily Cap',
+                value: t.userDailyBudgetUsd,
+                min: 0,
+                max: 200,
+                step: 5,
+                nullable: true,
+                disabled: !isAdmin,
+                presets: [
+                  { label: '$20', value: 20 },
+                  { label: '$50', value: 50 },
+                  { label: '$100', value: 100 },
+                  { label: 'Uncapped', value: null },
+                ],
+              })
+            + sliderBoxHtml({
+                cls: 't-umonthly',
+                label: 'Per-User Monthly Cap',
+                value: t.userMonthlyBudgetUsd,
+                min: 0,
+                max: 1500,
+                step: 25,
+                nullable: true,
+                disabled: !isAdmin,
+                presets: [
+                  { label: '$100', value: 100 },
+                  { label: '$250', value: 250 },
+                  { label: '$500', value: 500 },
+                  { label: 'Uncapped', value: null },
+                ],
+              })
             + '</div>'
 
             + '<div style="margin:10px 0 14px">'
@@ -726,14 +1183,43 @@ export function renderAdminUiHtml(): string {
                 + '<td><div style="font-weight:500">' + esc(pl.providerName) + '</div><div class="mono muted" style="font-size:11px">' + esc(pl.provider) + '</div></td>'
                 + '<td class="num">' + usd(pl.todayUsd) + ' <span class="muted">/ ' + usd(pl.monthUsd) + '</span></td>'
                 + '<td><input type="checkbox" class="p-enabled" ' + (pl.enabled ? 'checked' : '') + ' ' + dis + '/></td>'
-                + '<td><input type="number" step="0.01" min="0" placeholder="inherit" class="p-daily" value="' + (pl.dailyBudgetUsd ?? '') + '" ' + dis + '/></td>'
-                + '<td><input type="number" step="0.01" min="0" placeholder="inherit" class="p-monthly" value="' + (pl.monthlyBudgetUsd ?? '') + '" ' + dis + '/></td>'
-                + '<td><input type="number" step="1" min="1" placeholder="none" class="p-rpm" value="' + (pl.rpmLimit ?? '') + '" ' + dis + '/></td>'
+                + '<td>' + miniSliderHtml({ cls: 'p-daily', value: pl.dailyBudgetUsd, min: 0, max: 500, step: 5, placeholder: 'inherit', disabled: !isAdmin }) + '</td>'
+                + '<td>' + miniSliderHtml({ cls: 'p-monthly', value: pl.monthlyBudgetUsd, min: 0, max: 3000, step: 25, placeholder: 'inherit', disabled: !isAdmin }) + '</td>'
+                + '<td>' + miniSliderHtml({ cls: 'p-rpm', value: pl.rpmLimit, min: 1, max: 120, step: 5, numStep: '1', prefix: '', placeholder: 'none', disabled: !isAdmin }) + '</td>'
                 + (isAdmin ? '<td style="white-space:nowrap;text-align:right"><button class="btn primary sm save-prov-btn">Save</button> ' + (pl.configured ? '<button class="btn danger sm reset-prov-btn">Reset</button>' : '') + '</td>' : '')
                 + '</tr>').join('')
             + '</tbody></table>'
             + '</div>';
         }).join('');
+
+    bindSliders(el);
+
+    const saveGlobalBtn = document.getElementById('save-global-btn');
+    if (saveGlobalBtn) {
+      saveGlobalBtn.onclick = async () => {
+        const poolCard = document.getElementById('global-pool-card');
+        const optNum = (sel) => {
+          const v = poolCard.querySelector(sel).value.trim();
+          return v === '' ? null : Number(v);
+        };
+        try {
+          saveGlobalBtn.disabled = true;
+          await api('/api/admin/settings', {
+            method: 'PUT',
+            body: JSON.stringify({
+              globalMonthlyBudgetUsd: optNum('.g-monthly'),
+              globalDailyBudgetUsd: optNum('.g-daily'),
+            }),
+          });
+          toast('Saved global pooled budget — live across all pods within 5s');
+          await loadAll();
+        } catch (err) {
+          toast(err.message, 'err');
+        } finally {
+          saveGlobalBtn.disabled = false;
+        }
+      };
+    }
 
     el.querySelectorAll('.team-card').forEach((card) => {
       const team = card.getAttribute('data-team');
@@ -759,7 +1245,7 @@ export function renderAdminUiHtml(): string {
           try {
             saveTeamBtn.disabled = true;
             await api('/api/admin/teams/' + encodeURIComponent(team), { method: 'PUT', body: JSON.stringify(payload) });
-            toast('Saved policy for ' + team);
+            toast('Saved policy for ' + team + ' — live within 5s');
             await loadAll();
           } catch (err) {
             toast(err.message, 'err');
@@ -790,7 +1276,7 @@ export function renderAdminUiHtml(): string {
                 method: 'PUT',
                 body: JSON.stringify(payload),
               });
-              toast('Saved ' + provider + ' limit for ' + team);
+              toast('Saved ' + provider + ' limit for ' + team + ' — live within 5s');
               await loadAll();
             } catch (err) {
               toast(err.message, 'err');
@@ -816,6 +1302,137 @@ export function renderAdminUiHtml(): string {
         }
       });
     });
+  }
+
+  function renderAccess() {
+    const el = document.getElementById('tab-access');
+    const s = state.teamsData?.settings;
+    const me = state.me;
+    if (!s || !me) { el.innerHTML = '<div class="empty">Loading...</div>'; return; }
+    if (!state.accessDraft) {
+      state.accessDraft = {
+        allowOrgViewers: Boolean(s.allowOrgViewers),
+        adminEmails: [...(s.adminEmails || [])],
+        adminGithubTeams: [...(s.adminGithubTeams || [])],
+      };
+    }
+    const draft = state.accessDraft;
+    const isAdmin = me.role === 'admin';
+    const dis = isAdmin ? '' : 'disabled';
+
+    el.innerHTML = ''
+      + '<div class="card">'
+      + '  <div class="card-head">'
+      + '    <div>'
+      + '      <div class="card-title">Console Access &amp; Permissions</div>'
+      + '      <div class="muted" style="font-size:12.5px;margin-top:3px">Sign-in is handled by Cloudflare Access (GitHub <span class="mono">sigp</span> org). Role rules below are saved directly in Postgres and take effect within 5 seconds — no PR or redeploy needed.</div>'
+      + '    </div>'
+      + (isAdmin ? '    <button id="save-access-btn" class="btn primary sm">Save Access Settings</button>' : '')
+      + '  </div>'
+
+      + '  <div class="switch-row" style="margin-bottom:16px">'
+      + '    <div>'
+      + '      <div style="font-weight:500">Allow all <span class="mono">sigp</span> GitHub org members read-only Viewer access</div>'
+      + '      <div class="muted" style="font-size:12.5px;margin-top:2px">When enabled, anyone in the <span class="mono">sigp</span> GitHub org can view spend dashboards and call logs, while only Admins below can edit limits or access. When disabled, non-admins see a 403 Access Restricted page.</div>'
+      + '    </div>'
+      + '    <label class="switch"><input type="checkbox" id="acc-org-viewers" ' + (draft.allowOrgViewers ? 'checked' : '') + ' ' + dis + '/><span class="switch-track"></span></label>'
+      + '  </div>'
+
+      + '  <div class="grid-2" style="margin-bottom:0">'
+      + '    <div style="border:1px solid var(--sp-border);border-radius:var(--sp-radius-md);padding:14px">'
+      + '      <div style="font-weight:500">Admin GitHub Teams (<span class="mono">sigp</span> org)</div>'
+      + '      <div class="muted" style="font-size:12px;margin-top:2px">Members of any listed team automatically receive Admin access.</div>'
+      + '      <div class="tag-list" id="acc-teams-list">'
+      + (draft.adminGithubTeams.length
+          ? draft.adminGithubTeams.map((t, i) => '<span class="tag-pill">' + esc(t) + (isAdmin ? '<button type="button" data-rm-team="' + i + '" title="Remove">×</button>' : '') + '</span>').join('')
+          : '<span class="muted" style="font-size:12px">No admin GitHub teams configured</span>')
+      + '      </div>'
+      + (isAdmin ? '<div class="tag-add-row"><input id="acc-team-input" type="text" placeholder="e.g. devops, executive-directors"/><button type="button" id="acc-team-add" class="btn sm">Add Team</button></div>' : '')
+      + '    </div>'
+
+      + '    <div style="border:1px solid var(--sp-border);border-radius:var(--sp-radius-md);padding:14px">'
+      + '      <div style="font-weight:500">Admin Emails</div>'
+      + '      <div class="muted" style="font-size:12px;margin-top:2px">Specific email addresses granted Admin access regardless of GitHub team.</div>'
+      + '      <div class="tag-list" id="acc-emails-list">'
+      + (draft.adminEmails.length
+          ? draft.adminEmails.map((em, i) => '<span class="tag-pill">' + esc(em) + (isAdmin ? '<button type="button" data-rm-email="' + i + '" title="Remove">×</button>' : '') + '</span>').join('')
+          : '<span class="muted" style="font-size:12px">No individual admin emails configured</span>')
+      + '      </div>'
+      + (isAdmin ? '<div class="tag-add-row"><input id="acc-email-input" type="text" placeholder="e.g. person@sigmaprime.io"/><button type="button" id="acc-email-add" class="btn sm">Add Email</button></div>' : '')
+      + '    </div>'
+      + '  </div>'
+      + '</div>'
+
+      + '<div class="card">'
+      + '  <div class="card-head"><span class="card-title">Your Current Session</span><span class="badge ' + (isAdmin ? 'admin' : '') + '">' + esc(me.role) + '</span></div>'
+      + '  <table><tbody>'
+      + '    <tr><th style="width:180px">Email</th><td class="mono">' + esc(me.email) + '</td></tr>'
+      + '    <tr><th>GitHub Login</th><td class="mono">' + esc(me.githubLogin || '—') + '</td></tr>'
+      + '    <tr><th>Detected sigp Teams</th><td class="mono">' + (me.githubTeams && me.githubTeams.length ? me.githubTeams.map(esc).join(', ') : '<span class="muted">none detected</span>') + '</td></tr>'
+      + '    <tr><th>Last Settings Update</th><td class="mono muted">' + esc(s.updatedBy || 'config') + ' · ' + esc((s.updatedAt || '').replace('T', ' ').slice(0, 19)) + ' UTC</td></tr>'
+      + '  </tbody></table>'
+      + '</div>';
+
+    if (!isAdmin) return;
+
+    document.getElementById('acc-org-viewers').onchange = (e) => {
+      draft.allowOrgViewers = e.target.checked;
+    };
+    el.querySelectorAll('[data-rm-team]').forEach((btn) => {
+      btn.onclick = () => {
+        draft.adminGithubTeams.splice(Number(btn.getAttribute('data-rm-team')), 1);
+        renderAccess();
+      };
+    });
+    el.querySelectorAll('[data-rm-email]').forEach((btn) => {
+      btn.onclick = () => {
+        draft.adminEmails.splice(Number(btn.getAttribute('data-rm-email')), 1);
+        renderAccess();
+      };
+    });
+
+    const addTeam = () => {
+      const inp = document.getElementById('acc-team-input');
+      const v = inp.value.trim().toLowerCase();
+      if (!v) return;
+      if (!draft.adminGithubTeams.includes(v)) draft.adminGithubTeams.push(v);
+      inp.value = '';
+      renderAccess();
+    };
+    const addEmail = () => {
+      const inp = document.getElementById('acc-email-input');
+      const v = inp.value.trim().toLowerCase();
+      if (!v) return;
+      if (!draft.adminEmails.includes(v)) draft.adminEmails.push(v);
+      inp.value = '';
+      renderAccess();
+    };
+    document.getElementById('acc-team-add').onclick = addTeam;
+    document.getElementById('acc-team-input').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addTeam(); } };
+    document.getElementById('acc-email-add').onclick = addEmail;
+    document.getElementById('acc-email-input').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addEmail(); } };
+
+    const saveBtn = document.getElementById('save-access-btn');
+    saveBtn.onclick = async () => {
+      try {
+        saveBtn.disabled = true;
+        await api('/api/admin/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            allowOrgViewers: draft.allowOrgViewers,
+            adminEmails: draft.adminEmails,
+            adminGithubTeams: draft.adminGithubTeams,
+          }),
+        });
+        state.accessDraft = null;
+        toast('Saved access settings — live across all pods within 5s');
+        await loadAll();
+      } catch (err) {
+        toast(err.message, 'err');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
   }
 
   async function openCallModal(id, bodies = false) {
@@ -954,12 +1571,14 @@ export function renderAdminUiHtml(): string {
       state.overview = overview;
       state.teamsData = teamsData;
       state.auditData = auditData;
+      state.accessDraft = null;
       document.getElementById('env-badge').textContent = me.environment || 'production';
       const ub = document.getElementById('user-badge');
       ub.textContent = (me.githubLogin || me.email) + ' · ' + me.role;
       ub.className = 'badge ' + (me.role === 'admin' ? 'admin' : '');
       renderOverview();
       renderTeams();
+      renderAccess();
       renderAudit();
       if (state.tab === 'calls') await loadCalls();
     } catch (err) {
@@ -968,14 +1587,7 @@ export function renderAdminUiHtml(): string {
   }
 
   document.querySelectorAll('.nav button').forEach((btn) => {
-    btn.onclick = () => {
-      state.tab = btn.getAttribute('data-tab');
-      document.querySelectorAll('.nav button').forEach((b) => b.classList.toggle('active', b === btn));
-      ['overview', 'teams', 'calls', 'audit'].forEach((t) => {
-        document.getElementById('tab-' + t).style.display = t === state.tab ? 'block' : 'none';
-      });
-      if (state.tab === 'calls' && !state.callsData) loadCalls();
-    };
+    btn.onclick = () => switchTab(btn.getAttribute('data-tab'));
   });
   document.getElementById('days-select').onchange = (e) => { state.days = Number(e.target.value); loadAll(); };
   document.getElementById('refresh-btn').onclick = () => loadAll();

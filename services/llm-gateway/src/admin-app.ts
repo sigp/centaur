@@ -2,8 +2,14 @@ import { readFileSync } from "fs";
 import { Hono, type Context } from "hono";
 import { join } from "path";
 import type { TeamTokenPolicy } from "./auth";
-import { AccessAuthError, type AdminAuthenticator, type AdminIdentity } from "./cf-access";
-import type { LlmStore, TeamPolicyPatch, TeamProviderLimitPatch } from "./db";
+import { AccessAuthError, resolveAdminRole, type AdminAuthenticator, type AdminIdentity } from "./cf-access";
+import type {
+  GatewaySettingsDefaults,
+  GatewaySettingsPatch,
+  LlmStore,
+  TeamPolicyPatch,
+  TeamProviderLimitPatch,
+} from "./db";
 import type { ModelsFile } from "./models-file";
 import type { PolicyCache } from "./policy-cache";
 import { renderAdminUiHtml } from "./ui";
@@ -14,10 +20,37 @@ export interface AdminAppDeps {
   store: LlmStore;
   policyCache: PolicyCache;
   authenticate: AdminAuthenticator;
+  settingsDefaults?: GatewaySettingsDefaults;
   environment?: string;
 }
 
+const DEFAULT_SETTINGS: GatewaySettingsDefaults = {
+  globalDailyBudgetUsd: null,
+  globalMonthlyBudgetUsd: null,
+  adminEmails: [],
+  adminGithubTeams: ["devops", "devops-leads", "sigp-devops", "executive-directors"],
+  allowOrgViewers: true,
+};
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const GITHUB_TEAM_RE = /^[a-z0-9][a-z0-9 _-]{0,99}$/i;
+
+function parseStringList(value: unknown, field: string, pattern: RegExp, invalidMsg: string): string[] {
+  if (!Array.isArray(value) || !value.every((x) => typeof x === "string")) {
+    throw new Error(`${field} must be an array of strings`);
+  }
+  const out = new Set<string>();
+  for (const raw of value) {
+    const cleaned = raw.trim().toLowerCase();
+    if (!cleaned) continue;
+    if (cleaned.length > 254 || !pattern.test(cleaned)) {
+      throw new Error(`${field}: ${invalidMsg} ('${raw}')`);
+    }
+    out.add(cleaned);
+  }
+  return [...out].sort();
+}
 
 function parseNonNegNumber(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
@@ -41,6 +74,7 @@ function parseOptionalPositiveInt(value: unknown, field: string): number | null 
 
 export function createAdminApp(deps: AdminAppDeps): Hono {
   const app = new Hono();
+  const settingsDefaults = deps.settingsDefaults ?? DEFAULT_SETTINGS;
   const baseTeams = new Map<string, TeamTokenPolicy>();
   for (const p of deps.teamPolicies) {
     if (!baseTeams.has(p.team)) baseTeams.set(p.team, p);
@@ -109,10 +143,11 @@ export function createAdminApp(deps: AdminAppDeps): Hono {
     if (auth instanceof Response) return auth;
     const rawDays = Number(c.req.query("days") || "14");
     const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(90, Math.floor(rawDays))) : 14;
-    const [overview, policies, teamSpend] = await Promise.all([
+    const [overview, policies, teamSpend, settings] = await Promise.all([
       deps.store.getOverview(days),
       deps.policyCache.getAll(),
       deps.store.getTeamSpendBreakdown(),
+      deps.policyCache.getSettings(),
     ]);
 
     const teamBurn = [...policies.values()]
@@ -133,6 +168,7 @@ export function createAdminApp(deps: AdminAppDeps): Hono {
 
     return c.json({
       ...overview,
+      settings,
       teamBurn,
       providers: Object.values(deps.modelsFile.providers).map((p) => ({
         id: p.id,
@@ -144,13 +180,95 @@ export function createAdminApp(deps: AdminAppDeps): Hono {
     });
   });
 
+  app.get("/api/admin/settings", async (c) => {
+    const auth = await requireAuth(c);
+    if (auth instanceof Response) return auth;
+    const settings = await deps.policyCache.getSettings();
+    return c.json({ settings });
+  });
+
+  app.put("/api/admin/settings", async (c) => {
+    const auth = await requireAuth(c, { adminOnly: true });
+    if (auth instanceof Response) return auth;
+
+    let body: Record<string, unknown>;
+    try {
+      const parsed = await c.req.json();
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return c.json({ error: "body must be a JSON object" }, 400);
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return c.json({ error: "invalid JSON body" }, 400);
+    }
+
+    const patch: GatewaySettingsPatch = {};
+    try {
+      if (body.globalDailyBudgetUsd !== undefined) {
+        patch.globalDailyBudgetUsd = parseOptionalNonNegNumber(body.globalDailyBudgetUsd, "globalDailyBudgetUsd");
+      }
+      if (body.globalMonthlyBudgetUsd !== undefined) {
+        patch.globalMonthlyBudgetUsd = parseOptionalNonNegNumber(body.globalMonthlyBudgetUsd, "globalMonthlyBudgetUsd");
+      }
+      if (body.adminEmails !== undefined) {
+        patch.adminEmails = parseStringList(body.adminEmails, "adminEmails", EMAIL_RE, "invalid email address");
+      }
+      if (body.adminGithubTeams !== undefined) {
+        patch.adminGithubTeams = parseStringList(
+          body.adminGithubTeams,
+          "adminGithubTeams",
+          GITHUB_TEAM_RE,
+          "invalid GitHub team name",
+        );
+      }
+      if (body.allowOrgViewers !== undefined) {
+        if (typeof body.allowOrgViewers !== "boolean") throw new Error("allowOrgViewers must be boolean");
+        patch.allowOrgViewers = body.allowOrgViewers;
+      }
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+
+    // Prevent an admin from accidentally locking themselves out when editing access rules.
+    if (patch.adminEmails !== undefined || patch.adminGithubTeams !== undefined) {
+      const current = await deps.policyCache.getSettings();
+      const nextEmails = patch.adminEmails ?? current.adminEmails;
+      const nextTeams = patch.adminGithubTeams ?? current.adminGithubTeams;
+      const nextRole = resolveAdminRole(auth.email, auth.githubTeams, {
+        adminEmails: new Set(nextEmails),
+        adminGithubTeams: new Set(nextTeams),
+      });
+      if (nextRole !== "admin") {
+        return c.json(
+          {
+            error:
+              "cannot remove your own admin access — keep your email or one of your GitHub teams in the admin list",
+          },
+          400,
+        );
+      }
+    }
+
+    const saved = await deps.store.upsertGatewaySettings(settingsDefaults, patch, auth.email);
+    deps.policyCache.invalidate();
+    return c.json({ ok: true, settings: saved });
+  });
+
   app.get("/api/admin/teams", async (c) => {
     const auth = await requireAuth(c);
     if (auth instanceof Response) return auth;
-    const [policies, teamSpend] = await Promise.all([
+    const [policies, teamSpend, settings] = await Promise.all([
       deps.policyCache.getAll(),
       deps.store.getTeamSpendBreakdown(),
+      deps.policyCache.getSettings(),
     ]);
+
+    let globalTodayUsd = 0;
+    let globalMonthUsd = 0;
+    for (const s of teamSpend.values()) {
+      globalTodayUsd += s.todayUsd;
+      globalMonthUsd += s.monthUsd;
+    }
 
     const providers = Object.values(deps.modelsFile.providers)
       .filter((p) => activeProviders.has(p.id))
@@ -206,7 +324,13 @@ export function createAdminApp(deps: AdminAppDeps): Hono {
         };
       });
 
-    return c.json({ teams, providers, models });
+    return c.json({
+      teams,
+      providers,
+      models,
+      settings,
+      globalSpend: { todayUsd: globalTodayUsd, monthUsd: globalMonthUsd },
+    });
   });
 
   app.put("/api/admin/teams/:team", async (c) => {
@@ -389,7 +513,15 @@ export function createAdminApp(deps: AdminAppDeps): Hono {
 
   app.get("/", async (c) => {
     const auth = await requireAuth(c);
-    if (auth instanceof Response) return auth;
+    if (auth instanceof Response) {
+      if (auth.status === 403) {
+        return c.html(
+          `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Access Restricted · LLM Gateway</title><style>body{margin:0;background:#0c0c0c;color:#ededed;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}.box{max-width:460px;background:#161616;border:1px solid #333;border-radius:4px;padding:24px}h1{margin:0 0 10px;font-size:18px;font-weight:500}p{margin:0;color:#a3a3a3;font-size:14px;line-height:1.5}</style></head><body><div class="box"><h1>Access Restricted</h1><p>This LLM Gateway console is currently limited to gateway administrators. Ask a gateway admin to add your email or GitHub team in the Access tab (or re-enable org-wide read-only viewers).</p></div></body></html>`,
+          403,
+        );
+      }
+      return auth;
+    }
     return c.html(renderAdminUiHtml(), 200, {
       "content-security-policy":
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';",
