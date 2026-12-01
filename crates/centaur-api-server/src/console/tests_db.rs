@@ -917,7 +917,7 @@ fn sandbox_token(secret: &str, claims: &Value) -> String {
     encode(
         &Header::new(Algorithm::HS256),
         claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
     )
     .unwrap()
 }
@@ -1928,7 +1928,12 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             .unwrap()
             .unwrap(),
         );
-    state.mark_ready(session_runtime, Some(workflows), Some(fixture.pool.clone()));
+    state.mark_ready(
+        session_runtime,
+        Some(workflows),
+        Some(fixture.pool.clone()),
+        None,
+    );
     let app = build_router_with_app_state(state);
 
     let response = login(&app, &fixture.admin_email, PASSWORD).await;

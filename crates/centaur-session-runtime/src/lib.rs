@@ -17,8 +17,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use centaur_codemode_protocol::token::{ToolPolicy, TurnGrant};
 pub use centaur_codemode_protocol::token::{TurnClaims, TurnTokenSigner};
+use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
@@ -58,8 +58,8 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
-    BrainByteStream, BrainClient, BrainError, BrainEventStream, ThreadStatus, TurnInterrupt,
-    TurnSubmitted,
+    BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill, SystemPromptSource,
+    ThreadStatus, TurnInterrupt, TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
@@ -87,6 +87,9 @@ const EXECUTION_HANDOFF_DB_TIMEOUT: Duration = Duration::from_secs(5);
 /// it observes in that window.
 const PRE_SANDBOX_ORPHAN_GRACE: Duration = Duration::from_secs(120);
 const COMPONENT_SESSION_RUNTIME: &str = "session_runtime";
+/// The Code Mode connector that reads the Console skills a `nanocode` turn
+/// lists in its system prompt.
+const SKILLS_CONNECTOR: &str = "centaur_skills";
 const SANDBOX_REPOS_MOUNT_PATH: &str = "/home/agent/github";
 const PUBLIC_REPO_CACHE_SUBPATH: &str = "public";
 const CENTAUR_SKILL_DIRS_ENV: &str = "CENTAUR_SKILL_DIRS";
@@ -181,6 +184,12 @@ pub struct SessionRuntime {
     /// Signs the Code Mode turn token handed to the brain with each
     /// `nanocode` turn. Without it, `nanocode` turns get no Code Mode tools.
     codemode_token_signer: Option<Arc<TurnTokenSigner>>,
+    /// Whether `nanocode` turns also get a hands token, signed with the same
+    /// key for the `centaur-hands` audience. Set when hands are enabled.
+    hands_tokens: bool,
+    /// The deployment's custom system prompt for `nanocode` turns. Without
+    /// it, the brain applies only its built-in prompt.
+    system_prompts: Option<Arc<dyn SystemPromptSource>>,
     warm_pools: Option<WarmPools>,
     personas: Option<Arc<PersonaRegistry>>,
     session_title_generator: Option<SessionTitleGenerator>,
@@ -717,6 +726,8 @@ impl SessionRuntime {
             session_principal_admission: SessionPrincipalAdmission::default(),
             brain: None,
             codemode_token_signer: None,
+            hands_tokens: false,
+            system_prompts: None,
             warm_pools: None,
             personas: None,
             session_title_generator: None,
@@ -751,6 +762,23 @@ impl SessionRuntime {
     /// turns run without them.
     pub fn with_codemode_token_signer(mut self, signer: Option<Arc<TurnTokenSigner>>) -> Self {
         self.codemode_token_signer = signer;
+        self
+    }
+
+    /// Mint a hands token for every `nanocode` turn, so the brain can lease a
+    /// hand for the thread. Without it, turns cannot check out a hand.
+    pub fn with_hands_tokens(mut self, mint: bool) -> Self {
+        self.hands_tokens = mint;
+        self
+    }
+
+    /// Read the deployment's custom system prompt for every `nanocode` turn.
+    /// A thread's first turn pins it, so an edit applies to new threads.
+    pub fn with_system_prompt_source(
+        mut self,
+        source: Option<Arc<dyn SystemPromptSource>>,
+    ) -> Self {
+        self.system_prompts = source;
         self
     }
 
@@ -2268,16 +2296,22 @@ impl SessionRuntime {
             &lines[0],
         );
         let input_line = brain_input_line(&line)?;
-        let tool_token = self
+        let grant = self
             .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
+        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+        let system_prompt = self
+            .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
+            .await?;
         let submitted = brain
             .submit_turn(
                 thread_key,
                 &request_id,
                 input_line,
                 false,
-                tool_token.as_deref(),
+                grant.as_ref().map(|(token, _)| token.as_str()),
+                hands_token.as_deref(),
+                system_prompt.as_deref(),
             )
             .await?;
         info!(
@@ -2296,10 +2330,89 @@ impl SessionRuntime {
         ))
     }
 
-    /// The Code Mode turn token for one `nanocode` turn, or `None` when the
-    /// turn gets no Code Mode tools: no signer is configured, the session has
-    /// no principal, or resolving its policy failed (the turn then still runs,
-    /// only without tools).
+    /// The custom system prompt for one `nanocode` turn, or `None` when there
+    /// is no source and nothing is set. It is, separated by rules: the listed
+    /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
+    /// prompt, and for named bot sessions the bot's prompt. Failing to load a
+    /// bot's prompt fails the turn rather than running without its instructions.
+    async fn brain_system_prompt(
+        &self,
+        thread_key: &ThreadKey,
+        grant: Option<&TurnGrant>,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Ok(None);
+        };
+        let deployment_prompt = match source.system_prompt().await {
+            Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_system_prompt_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "reading the custom system prompt failed; the turn runs without it"
+                );
+                None
+            }
+        };
+        let bot_prompt = if let Some(slug) = thread_key.slack_bot_slug() {
+            source
+                .bot_system_prompt(slug)
+                .await
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load system prompt for bot {slug:?}: {error}"
+                    ))
+                })?
+                .filter(|p| !p.trim().is_empty())
+        } else {
+            None
+        };
+        let skills = match grant {
+            Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
+            None => None,
+        };
+        let parts: Vec<String> = [skills, deployment_prompt, bot_prompt]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok((!parts.is_empty()).then(|| parts.join("\n\n---\n\n")))
+    }
+
+    /// The section listing the Console skills a `nanocode` turn's principal
+    /// may read, when the turn may call the `centaur_skills` connector that
+    /// reads them; `None` when none are listed. Failing to load them runs the
+    /// turn without the list; the connector can still search.
+    async fn brain_prompt_skills(
+        &self,
+        thread_key: &ThreadKey,
+        source: &Arc<dyn SystemPromptSource>,
+        grant: &TurnGrant,
+    ) -> Option<String> {
+        if !grant.tools.allows(SKILLS_CONNECTOR) {
+            return None;
+        }
+        match source.prompt_skills(&grant.principal).await {
+            Ok(skills) => prompt_skills_section(&skills),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_prompt_skills_failed",
+                    thread_key = %thread_key,
+                    principal_id = %grant.principal,
+                    %error,
+                    "reading the prompt's Console skills failed; the turn runs without them"
+                );
+                None
+            }
+        }
+    }
+
+    /// The Code Mode turn token for one `nanocode` turn and the grant it
+    /// carries, or `None` when the turn gets no Code Mode tools: no signer is
+    /// configured, the session has no principal, or resolving its policy
+    /// failed (the turn then still runs, only without tools).
     ///
     /// The token names the session's principal, the requesting user's
     /// principal (whose always-available OAuth credentials iron-proxy layers
@@ -2312,7 +2425,7 @@ impl SessionRuntime {
         session: &Session,
         execution_id: &str,
         metadata: Option<&Value>,
-    ) -> Option<String> {
+    ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
             .iron_control_principal
@@ -2342,7 +2455,7 @@ impl SessionRuntime {
             tools: codemode_tool_policy(policy.tool_filter()),
         };
         match signer.sign(&grant, unix_now_secs()) {
-            Ok((token, _)) => Some(token),
+            Ok((token, _)) => Some((token, grant)),
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -2350,6 +2463,51 @@ impl SessionRuntime {
                     thread_key = %thread_key,
                     %error,
                     "signing the Code Mode turn token failed; the turn runs without tools"
+                );
+                None
+            }
+        }
+    }
+
+    /// The hands token for one `nanocode` turn, or `None` when hands are off,
+    /// no signer is configured, or the session has no principal.
+    ///
+    /// A hand belongs to its thread and the thread's principal for the hand's
+    /// whole life, so the token deliberately names no requester: a hand never
+    /// carries one user's credentials into another user's turn. It is signed
+    /// for the `centaur-hands` audience, so neither the Code Mode executor nor
+    /// the tenancy proxy accepts it, and the lease API accepts nothing else.
+    fn brain_hands_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+    ) -> Option<String> {
+        if !self.hands_tokens {
+            return None;
+        }
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: None,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::default(),
+        };
+        match signer.sign_for(&grant, unix_now_secs(), HANDS_AUDIENCE) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_hands_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the hands token failed; the turn cannot check out a hand"
                 );
                 None
             }
@@ -2438,9 +2596,19 @@ impl SessionRuntime {
                     };
                 }
             };
-            let steer_request_id = brain::new_request_id();
+            // A steer folds into the running turn and uses its tokens. It
+            // mints none: a steer that becomes a turn of its own runs without
+            // Code Mode, so a hand would be no use to it.
             match brain
-                .submit_turn(thread_key, &steer_request_id, input_line, true, None)
+                .submit_turn(
+                    thread_key,
+                    &brain::new_request_id(),
+                    input_line,
+                    true,
+                    None,
+                    None,
+                    None,
+                )
                 .await
             {
                 Ok(submitted) if submitted.steered => {}
@@ -6293,6 +6461,7 @@ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::IronControl(_) => "iron_control",
         SessionRuntimeError::Brain(_) => "brain",
         SessionRuntimeError::CapacityExceeded { .. } => "capacity",
+        SessionRuntimeError::SystemPrompt(_) => "system_prompt",
     }
 }
 
@@ -7332,6 +7501,24 @@ fn is_legacy_mcp_tool_host_execution(execution: &SessionExecution) -> bool {
         == Some(true)
 }
 
+/// The system prompt section listing Console skills, one line each; `None`
+/// when there are none.
+fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
+    if skills.is_empty() {
+        return None;
+    }
+    let mut section = format!(
+        "[Console skills]\n|When a task matches one of these skills, read it with \
+         `tools.{SKILLS_CONNECTOR}.read({{ identifier: \"<name>\" }})` and follow it before acting."
+    );
+    for skill in skills {
+        // One line per skill, whatever the description holds.
+        let description = skill.description.split_whitespace().collect::<Vec<_>>();
+        section.push_str(&format!("\n- {}: {}", skill.name, description.join(" ")));
+    }
+    Some(section)
+}
+
 /// The deployment tool filter as a Code Mode policy: comma-separated lists,
 /// where unset or empty means no restriction.
 fn codemode_tool_policy(filter: &ToolHostToolFilter) -> ToolPolicy {
@@ -7549,6 +7736,8 @@ fn brain_execution_status(status: &str) -> ExecutionStatus {
 pub enum SessionRuntimeError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    SystemPrompt(String),
     #[error("control plane is shutting down")]
     ShuttingDown,
     #[error(transparent)]
@@ -7654,7 +7843,7 @@ mod tests {
     #[tokio::test]
     async fn nanocode_execute_submits_one_turn_with_a_stable_request_id() {
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7730,7 +7919,7 @@ mod tests {
         use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
 
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
 
@@ -7781,6 +7970,248 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn nanocode_turns_carry_a_principal_only_hands_token_when_hands_are_on() {
+        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, public) = testing::pair();
+        let signed = || {
+            nanocode_test_runtime(&brain).with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )))
+        };
+
+        // Hands off: no hands token, even with a signer.
+        signed()
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with hands off");
+        assert!(
+            fake_brain.recorded_turns()[0]
+                .body
+                .get("hands_token")
+                .is_none()
+        );
+
+        let execution = signed()
+            .with_hands_tokens(true)
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with hands on");
+        let turns = fake_brain.recorded_turns();
+        let token = turns[1].body["hands_token"]
+            .as_str()
+            .expect("the turn carries a hands token");
+        let claims = TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+            .unwrap()
+            .verify(token)
+            .expect("the hands token verifies for the hands audience");
+        assert_eq!(claims.sub, "prn_test");
+        assert_eq!(claims.requester, None, "a hand never carries a requester");
+        assert_eq!(claims.thread_key, thread_key.as_str());
+        assert_eq!(claims.execution_id, execution.execution_id);
+        assert!(
+            TurnTokenVerifier::from_pem(public.as_bytes())
+                .unwrap()
+                .verify(token)
+                .is_err(),
+            "the Code Mode verifier rejects a hands token"
+        );
+
+        let mut unowned = session.clone();
+        unowned.iron_control_principal = None;
+        signed()
+            .with_hands_tokens(true)
+            .submit_brain_turn(&brain, &thread_key, &unowned, nanocode_turn_input(None))
+            .await
+            .expect("submit turn without a principal");
+        assert!(
+            fake_brain.recorded_turns()[2]
+                .body
+                .get("hands_token")
+                .is_none(),
+            "a session with no principal gets no hands token"
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_carry_the_custom_system_prompt() {
+        struct Fixed(Result<Option<String>, String>);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for Fixed {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                self.0.clone()
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let sources: [Option<Result<Option<String>, String>>; 4] = [
+            None,
+            Some(Ok(Some("Answer in French.".to_owned()))),
+            Some(Ok(None)),
+            Some(Err("the console database is down".to_owned())),
+        ];
+        for source in sources {
+            nanocode_test_runtime(&brain)
+                .with_system_prompt_source(
+                    source.map(|prompt| Arc::new(Fixed(prompt)) as Arc<dyn SystemPromptSource>),
+                )
+                .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+                .await
+                .expect("submit turn");
+        }
+        let prompts = fake_brain
+            .recorded_turns()
+            .into_iter()
+            .map(|turn| turn.body.get("system_prompt").cloned())
+            .collect::<Vec<_>>();
+        // Only a set prompt is sent: no source, an unset prompt, and one that
+        // cannot be read all send none.
+        assert_eq!(
+            prompts,
+            [None, Some(json!("Answer in French.")), None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_with_the_skills_connector_list_the_principals_skills() {
+        use centaur_codemode_protocol::token::testing;
+
+        struct Skills(Result<Vec<PromptSkill>, String>);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for Skills {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+                assert_eq!(principal_id, "prn_test");
+                self.0.clone()
+            }
+        }
+
+        let listed = Ok(vec![PromptSkill {
+            name: "incident-triage".to_owned(),
+            description: "Triage an\n  incident.".to_owned(),
+        }]);
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, _) = testing::pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        let spec = |env: Option<(&str, &str)>| match env {
+            Some((name, value)) => SandboxSpec::new("test").env(name, value),
+            None => SandboxSpec::new("test"),
+        };
+        let down = Err("the console database is down".to_owned());
+        let runs = [
+            (Some(Arc::clone(&signer)), spec(None), listed.clone()),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_ALLOWLIST", "slack,centaur_skills"))),
+                listed.clone(),
+            ),
+            // Without Code Mode, or with the connector blocked or not allowed,
+            // the turn cannot read them, so none are listed. Neither a failed
+            // read nor an empty list adds a section.
+            (None, spec(None), listed.clone()),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_BLOCKLIST", SKILLS_CONNECTOR))),
+                listed.clone(),
+            ),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_ALLOWLIST", "slack"))),
+                listed,
+            ),
+            (Some(Arc::clone(&signer)), spec(None), down),
+            (Some(signer), spec(None), Ok(Vec::new())),
+        ];
+        for (signer, spec, skills) in runs {
+            let pool =
+                sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
+                    .expect("create lazy pool");
+            SessionRuntime::new(
+                PgSessionStore::new(pool),
+                SandboxRuntime::backend(
+                    Arc::new(crate::adoption_tests::MockBackend::new(
+                        SandboxStatus::Running,
+                        Vec::new(),
+                    )),
+                    spec,
+                ),
+                crate::adoption_tests::AdmissionProbeRegistrar,
+            )
+            .with_brain(Some(Arc::new(brain.clone())))
+            .with_codemode_token_signer(signer)
+            .with_system_prompt_source(Some(Arc::new(Skills(skills))))
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn");
+        }
+        let prompts = fake_brain
+            .recorded_turns()
+            .into_iter()
+            .map(|turn| turn.body["system_prompt"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let (section, rest) = prompts[0].split_once("\n\n---\n\n").unwrap();
+        assert!(section.starts_with("[Console skills]\n"), "{section}");
+        assert!(section.contains("tools.centaur_skills.read"), "{section}");
+        assert!(
+            section.ends_with("\n- incident-triage: Triage an incident."),
+            "{section}"
+        );
+        assert_eq!(rest, "Org rules.");
+        assert_eq!(prompts[1], prompts[0]);
+        assert!(
+            prompts[2..].iter().all(|prompt| prompt == "Org rules."),
+            "{prompts:?}"
+        );
+        assert_eq!(prompts.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn nanocode_bot_turns_compose_deployment_and_bot_system_prompts() {
+        struct BotPrompts;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for BotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
+                Ok((bot_slug == "ea").then(|| "You are the EA bot.".to_owned()))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = ThreadKey::try_from("slack:bot:ea:C123:1700.1".to_owned()).unwrap();
+        let session = nanocode_test_session(&thread_key);
+        nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(BotPrompts)))
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit bot turn");
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(
+            turns[0].body.get("system_prompt"),
+            Some(&json!("Org rules.\n\n---\n\nYou are the EA bot."))
+        );
+    }
+
     #[test]
     fn code_mode_policies_split_the_deployment_filter() {
         let policy = codemode_tool_policy(&ToolHostToolFilter {
@@ -7801,7 +8232,7 @@ mod tests {
     #[tokio::test]
     async fn nanocode_execute_rejects_input_that_is_not_one_line() {
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7834,7 +8265,7 @@ mod tests {
     #[tokio::test]
     async fn nanocode_interrupt_maps_the_brain_response() {
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
 
@@ -7870,7 +8301,7 @@ mod tests {
             "running": "exe_running",
             "queued": ["exe_queued"],
         }));
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7920,7 +8351,7 @@ mod tests {
         ] {
             let fake_brain = crate::fake_brain::FakeBrain::start().await;
             fake_brain.set_thread_status(thread_status);
-            let brain = BrainClient::new(fake_brain.url()).unwrap();
+            let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
             let runtime = nanocode_test_runtime(&brain);
             let thread_key = nanocode_test_thread_key();
             let session = nanocode_test_session(&thread_key);
@@ -7954,7 +8385,7 @@ mod tests {
             "created": true,
             "steered": false,
         }));
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7971,9 +8402,17 @@ mod tests {
         assert_eq!(outcome.execution_id.as_deref(), Some("exe_new_turn"));
     }
 
+    fn nanocode_test_signer() -> Arc<centaur_codemode_protocol::token::TurnTokenSigner> {
+        let (private, _) = centaur_codemode_protocol::token::testing::pair();
+        Arc::new(
+            centaur_codemode_protocol::token::TurnTokenSigner::from_pem(private.as_bytes())
+                .unwrap(),
+        )
+    }
+
     #[tokio::test]
     async fn nanocode_steer_reports_not_delivered_when_thread_status_fails() {
-        let brain = BrainClient::new("http://127.0.0.1:1").unwrap();
+        let brain = BrainClient::new("http://127.0.0.1:1", nanocode_test_signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7999,7 +8438,7 @@ mod tests {
             SessionRuntimeError::BadRequest(ref message)
                 if message == "harness nanocode is not enabled"
         ));
-        let brain = BrainClient::new("http://127.0.0.1:1").unwrap();
+        let brain = BrainClient::new("http://127.0.0.1:1", nanocode_test_signer()).unwrap();
         harness_admission(&HarnessType::Nanocode, Some(&brain)).unwrap();
         // Every other harness is unaffected by brain configuration.
         for harness in [

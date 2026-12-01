@@ -1,20 +1,39 @@
-//! Turn tokens: what a turn may do with Code Mode, signed by api-rs.
+//! EdDSA (Ed25519) tokens signed by api-rs:
 //!
-//! A turn token is an EdDSA (Ed25519) JWT. api-rs holds the private key and
-//! mints one for every turn it submits to the brain, after resolving the
-//! session's principal and tool policy. Everything else holds only
-//! the public key, so they can verify a token but never mint one: a confused
-//! or compromised agent loop cannot act for a principal it was not handed.
+//! - **Turn tokens** (`aud = "centaur-codemode"`): what a turn may do with Code
+//!   Mode, minted after resolving the session's principal and tool policy.
+//! - **Brain request tokens** (`aud = "centaur-brain"`): short-lived,
+//!   thread-scoped bearer tokens authenticating api-rs calls to
+//!   `centaur-brain`'s `/v1/threads/*` routes.
+//!
+//! Only api-rs holds the private key. Everything else holds only the public
+//! key, so they can verify tokens but never mint them.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::{
+    encoding::AsDer,
+    signature::{Ed25519KeyPair, KeyPair},
+};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const ISSUER: &str = "centaur-api";
 pub const AUDIENCE: &str = "centaur-codemode";
+/// Audience for short-lived bearer tokens api-rs sends to `centaur-brain`'s
+/// thread routes. Distinct from [`AUDIENCE`] so neither kind of token can be
+/// accepted as the other.
+pub const BRAIN_AUDIENCE: &str = "centaur-brain";
+/// The audience of the hands token: a distinct credential so the Code Mode
+/// turn token cannot authorize hand leases, even though both are forwarded to
+/// the brain.
+pub const HANDS_AUDIENCE: &str = "centaur-hands";
 /// How long a turn token is valid: the longest a turn is expected to run.
 /// A steer re-mints it, so a turn that keeps being steered never runs out.
 pub const TTL_SECS: i64 = 60 * 60;
+/// How long a brain request token is valid. api-rs mints one per HTTP request.
+pub const BRAIN_TTL_SECS: i64 = 60;
 /// Clock skew tolerated between api-rs and the verifiers.
 const LEEWAY_SECS: u64 = 30;
 
@@ -27,6 +46,26 @@ pub struct ToolPolicy {
     pub allowlist: Option<Vec<String>>,
     #[serde(default)]
     pub blocklist: Option<Vec<String>>,
+}
+
+impl ToolPolicy {
+    /// An allowlist only, from the CLI's `--tools` or the request's `tools`.
+    pub fn from_allowlist(names: Vec<String>) -> Self {
+        Self {
+            allowlist: Some(names),
+            blocklist: None,
+        }
+    }
+
+    /// Not blocklisted, and allowlisted when there is an allowlist.
+    pub fn allows(&self, name: &str) -> bool {
+        let listed = |entries: &Option<Vec<String>>| {
+            entries
+                .as_deref()
+                .is_some_and(|entries| entries.iter().any(|entry| entry == name))
+        };
+        !listed(&self.blocklist) && (self.allowlist.is_none() || listed(&self.allowlist))
+    }
 }
 
 /// What api-rs grants one turn.
@@ -66,13 +105,24 @@ impl TurnClaims {
     }
 }
 
+/// The claims of a brain request token: proves api-rs is calling
+/// `centaur-brain` for one thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrainRequestClaims {
+    pub iss: String,
+    pub aud: String,
+    pub thread_key: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
 #[derive(Debug, Error)]
 pub enum TokenError {
-    #[error("invalid turn token key: {0}")]
+    #[error("invalid token key: {0}")]
     Key(String),
-    #[error("turn token signing failed: {0}")]
+    #[error("token signing failed: {0}")]
     Sign(String),
-    #[error("invalid turn token: {0}")]
+    #[error("invalid token: {0}")]
     Invalid(String),
 }
 
@@ -80,6 +130,9 @@ pub enum TokenError {
 #[derive(Clone)]
 pub struct TurnTokenSigner {
     key: EncodingKey,
+    /// The public half, so api-rs can verify the tokens it mints without a
+    /// second copy of the key pair.
+    public: DecodingKey,
 }
 
 impl std::fmt::Debug for TurnTokenSigner {
@@ -91,16 +144,46 @@ impl std::fmt::Debug for TurnTokenSigner {
 impl TurnTokenSigner {
     /// From a PKCS#8 PEM Ed25519 private key.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
-        EncodingKey::from_ed_pem(pem)
-            .map(|key| Self { key })
-            .map_err(|error| TokenError::Key(error.to_string()))
+        let key =
+            EncodingKey::from_ed_pem(pem).map_err(|error| TokenError::Key(error.to_string()))?;
+        let pair = Ed25519KeyPair::from_pkcs8(key.as_bytes())
+            .map_err(|error| TokenError::Key(error.to_string()))?;
+        let public_der = pair
+            .public_key()
+            .as_der()
+            .map_err(|error| TokenError::Key(error.to_string()))?;
+        Ok(Self {
+            key,
+            public: DecodingKey::from_ed_der(public_der.as_ref()),
+        })
     }
 
-    /// Mint a token for `grant`, valid from `now` (unix seconds) for [`TTL_SECS`].
+    /// A verifier that accepts only tokens this signer minted for `audience`.
+    #[must_use]
+    pub fn verifier_for(&self, audience: &str) -> TurnTokenVerifier {
+        TurnTokenVerifier {
+            key: self.public.clone(),
+            audience: audience.to_owned(),
+        }
+    }
+
+    /// Mint a Code Mode turn token for `grant`, valid from `now` (unix
+    /// seconds) for [`TTL_SECS`].
     pub fn sign(&self, grant: &TurnGrant, now: i64) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_for(grant, now, AUDIENCE)
+    }
+
+    /// Mint a token for `grant` with an explicit audience. The claims and TTL
+    /// are the same as a turn token; only the audience differs.
+    pub fn sign_for(
+        &self,
+        grant: &TurnGrant,
+        now: i64,
+        audience: &str,
+    ) -> Result<(String, TurnClaims), TokenError> {
         let claims = TurnClaims {
             iss: ISSUER.to_owned(),
-            aud: AUDIENCE.to_owned(),
+            aud: audience.to_owned(),
             sub: grant.principal.clone(),
             requester: grant.requester.clone(),
             thread_key: grant.thread_key.clone(),
@@ -113,12 +196,33 @@ impl TurnTokenSigner {
             .map_err(|error| TokenError::Sign(error.to_string()))?;
         Ok((token, claims))
     }
+
+    /// Mint a short-lived bearer token authenticating one api-rs request to
+    /// `centaur-brain` for `thread_key`, valid from `now` (unix seconds) for
+    /// [`BRAIN_TTL_SECS`].
+    pub fn sign_brain_request(
+        &self,
+        thread_key: &str,
+        now: i64,
+    ) -> Result<(String, BrainRequestClaims), TokenError> {
+        let claims = BrainRequestClaims {
+            iss: ISSUER.to_owned(),
+            aud: BRAIN_AUDIENCE.to_owned(),
+            thread_key: thread_key.to_owned(),
+            iat: now,
+            exp: now + BRAIN_TTL_SECS,
+        };
+        let token = jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
+            .map_err(|error| TokenError::Sign(error.to_string()))?;
+        Ok((token, claims))
+    }
 }
 
 /// Verifies turn tokens: the brain, the executor and proxy-sync.
 #[derive(Clone)]
 pub struct TurnTokenVerifier {
     key: DecodingKey,
+    audience: String,
 }
 
 impl std::fmt::Debug for TurnTokenVerifier {
@@ -128,10 +232,19 @@ impl std::fmt::Debug for TurnTokenVerifier {
 }
 
 impl TurnTokenVerifier {
-    /// From an SPKI PEM Ed25519 public key.
+    /// From an SPKI PEM Ed25519 public key, accepting Code Mode turn tokens.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
+        Self::from_pem_for(pem, AUDIENCE)
+    }
+
+    /// From an SPKI PEM Ed25519 public key, accepting only tokens minted for
+    /// `audience`.
+    pub fn from_pem_for(pem: &[u8], audience: &str) -> Result<Self, TokenError> {
         DecodingKey::from_ed_pem(pem)
-            .map(|key| Self { key })
+            .map(|key| Self {
+                key,
+                audience: audience.to_owned(),
+            })
             .map_err(|error| TokenError::Key(error.to_string()))
     }
 
@@ -139,7 +252,7 @@ impl TurnTokenVerifier {
     pub fn verify(&self, token: &str) -> Result<TurnClaims, TokenError> {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[ISSUER]);
-        validation.set_audience(&[AUDIENCE]);
+        validation.set_audience(&[self.audience.as_str()]);
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
         validation.leeway = LEEWAY_SECS;
         let data = jsonwebtoken::decode::<TurnClaims>(token, &self.key, &validation)
@@ -147,6 +260,37 @@ impl TurnTokenVerifier {
         if data.claims.sub.trim().is_empty() {
             return Err(TokenError::Invalid(
                 "the token names no principal".to_owned(),
+            ));
+        }
+        Ok(data.claims)
+    }
+
+    /// Verify a brain request token's signature, issuer, audience, issued-at
+    /// bound, and expiry, and check that it was minted for `thread_key`.
+    pub fn verify_brain_request(
+        &self,
+        token: &str,
+        thread_key: &str,
+    ) -> Result<BrainRequestClaims, TokenError> {
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[BRAIN_AUDIENCE]);
+        validation.set_required_spec_claims(&["iss", "aud", "exp"]);
+        validation.leeway = LEEWAY_SECS;
+        let data = jsonwebtoken::decode::<BrainRequestClaims>(token, &self.key, &validation)
+            .map_err(|error| TokenError::Invalid(error.to_string()))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| TokenError::Invalid(format!("system clock before epoch: {error}")))?
+            .as_secs() as i64;
+        if data.claims.iat > now + LEEWAY_SECS as i64 {
+            return Err(TokenError::Invalid(
+                "the token was issued in the future".to_owned(),
+            ));
+        }
+        if data.claims.thread_key != thread_key {
+            return Err(TokenError::Invalid(
+                "the token was minted for another thread".to_owned(),
             ));
         }
         Ok(data.claims)
@@ -269,10 +413,80 @@ mod tests {
         );
     }
 
+    /// Code Mode and hands tokens share a key but not an audience: each
+    /// verifier, derived or loaded from the public key, accepts only its own.
+    #[test]
+    fn hands_and_code_mode_tokens_need_their_own_verifier() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let (codemode, codemode_claims) = signer.sign(&grant(), now()).expect("sign");
+        let (hands, hands_claims) = signer
+            .sign_for(&grant(), now(), HANDS_AUDIENCE)
+            .expect("sign hands token");
+        assert_eq!(hands_claims.aud, HANDS_AUDIENCE);
+        assert_eq!(hands_claims.exp - hands_claims.iat, TTL_SECS);
+        let codemode_verifiers = [
+            signer.verifier_for(AUDIENCE),
+            TurnTokenVerifier::from_pem(public.as_bytes()).expect("verifier"),
+        ];
+        let hands_verifiers = [
+            signer.verifier_for(HANDS_AUDIENCE),
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE).expect("verifier"),
+        ];
+        for verifier in &codemode_verifiers {
+            assert_eq!(verifier.verify(&codemode).expect("verify"), codemode_claims);
+            assert!(verifier.verify(&hands).is_err());
+        }
+        for verifier in &hands_verifiers {
+            assert_eq!(verifier.verify(&hands).expect("verify"), hands_claims);
+            assert!(verifier.verify(&codemode).is_err());
+        }
+    }
+
     #[test]
     fn parses_bearer_headers() {
         assert_eq!(bearer("Bearer abc"), Some("abc"));
         assert_eq!(bearer("Bearer "), None);
         assert_eq!(bearer("Basic abc"), None);
+    }
+
+    #[test]
+    fn brain_request_tokens_round_trip_and_do_not_cross_audiences() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).expect("verifier");
+
+        let thread = "slack:T1:C1:1.2";
+        let (brain_token, claims) = signer.sign_brain_request(thread, now()).expect("sign");
+        assert_eq!(
+            verifier
+                .verify_brain_request(&brain_token, thread)
+                .expect("verify"),
+            claims
+        );
+        assert_eq!(claims.exp - claims.iat, BRAIN_TTL_SECS);
+
+        // Wrong thread is rejected.
+        assert!(
+            verifier
+                .verify_brain_request(&brain_token, "slack:T1:C1:other")
+                .is_err()
+        );
+        // Expired token is rejected.
+        let (expired, _) = signer
+            .sign_brain_request(thread, now() - BRAIN_TTL_SECS - 120)
+            .expect("sign");
+        assert!(verifier.verify_brain_request(&expired, thread).is_err());
+        // Future-dated iat beyond leeway is rejected.
+        let (future, _) = signer
+            .sign_brain_request(thread, now() + LEEWAY_SECS as i64 + 60)
+            .expect("sign");
+        assert!(verifier.verify_brain_request(&future, thread).is_err());
+
+        // Cross-audience isolation: a brain request token is never a Code Mode
+        // turn token, and a Code Mode turn token is never a brain request token.
+        assert!(verifier.verify(&brain_token).is_err());
+        let (turn_token, _) = signer.sign(&grant(), now()).expect("sign");
+        assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
     }
 }

@@ -1,24 +1,21 @@
 {{- /*
-Code Mode executor and the shared tenancy iron-proxy. When
-codemode.executor.enabled=true (requires brain.enabled), both the executor and
-tenancy iron-proxy deploy. When ironProxy.tenancy.enabled=true on its own, only
-the shared tenancy iron-proxy deploys (for external governed devboxes).
+Code Mode executor and the shared tenancy iron-proxy. When brain.enabled=true,
+both the executor and tenancy iron-proxy deploy. When ironProxy.tenancy.enabled=true
+on its own, only the shared tenancy iron-proxy deploys (for external governed devboxes).
 */ -}}
 {{- $tenancyEnabled := include "centaur.tenancyIronProxyEnabled" . -}}
 {{- if $tenancyEnabled }}
 {{- $executor := .Values.codemode.executor -}}
+{{- $executorEnabled := .Values.brain.enabled -}}
 {{- $tenancy := .Values.ironProxy.tenancy | default dict -}}
 {{- $tenancyIngressSources := $tenancy.ingressSources | default list -}}
-{{- $proxyCfg := ternary $executor.ironProxy $tenancy $executor.enabled -}}
+{{- $proxyCfg := ternary $executor.ironProxy $tenancy $executorEnabled -}}
 {{- $executorName := include "centaur.codemodeExecutorName" . -}}
 {{- $proxyName := include "centaur.codemodeIronProxyName" . -}}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $connectorRoots := include "centaur.codemodeConnectorRoots" . -}}
 {{- $caKey := .Values.firewall.existingCaSecretKey | default "ca-cert.pem" -}}
-{{- if $executor.enabled }}
-{{- if not .Values.brain.enabled }}
-{{- fail "codemode.executor.enabled requires brain.enabled: the brain is the executor's only client" }}
-{{- end }}
+{{- if $executorEnabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -271,11 +268,11 @@ spec:
                   items:
                     - key: {{ .Values.firewall.existingCaKeySecretKey | default "ca-key.pem" | quote }}
                       path: ca-key.pem
-{{- if .Values.networkPolicy.enabled }}
-{{- if $executor.enabled }}
+{{- if $executorEnabled }}
 ---
 # The executor runs untrusted cells: reachable only from the brain, and it may
-# reach only the tenancy iron-proxy (DNS is allowed namespace-wide).
+# reach only the tenancy iron-proxy (and leased hand pods on :7070 when hands
+# are enabled; DNS is allowed namespace-wide).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -303,6 +300,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+{{- if .Values.hands.enabled }}
+    # Cells with an attached hand invoke tools directly on the hand pod.
+    - to:
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
+      ports:
+        - protocol: TCP
+          port: 7070
+{{- end }}
 {{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the
@@ -322,9 +329,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 6 }}
   policyTypes: [Ingress, Egress]
   ingress:
-{{- if or $executor.enabled (gt (len $tenancyIngressSources) 0) }}
+{{- if or $executorEnabled (gt (len $tenancyIngressSources) 0) }}
     - from:
-{{- if $executor.enabled }}
+{{- if $executorEnabled }}
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
@@ -392,5 +399,4 @@ spec:
       ports:
         - protocol: TCP
           port: 443
-{{- end }}
 {{- end }}

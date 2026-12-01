@@ -2,8 +2,11 @@
 
 mod blocks;
 mod codemode;
+mod hands;
+mod http;
 mod migrate;
 mod projector;
+mod prompt;
 mod server;
 mod sessions;
 mod translate;
@@ -74,22 +77,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let sessions = sessions::SessionIds::new(args.database_url.as_deref())?;
     let setup = codemode::Setup::from_env()?;
-    let code_mode = match setup.endpoints {
-        Some(endpoints) => {
-            tracing::info!(
-                executor = %endpoints.executor_url,
-                "Code Mode tools are on"
-            );
-            Some(std::sync::Arc::new(codemode::CodeMode::new(
-                endpoints,
-                tokio::runtime::Handle::current(),
-            )?))
-        }
-        None => {
-            tracing::info!("Code Mode tools are off");
-            None
-        }
-    };
+    tracing::info!(executor = %setup.endpoints.executor_url, "Code Mode executor");
+    let code_mode = std::sync::Arc::new(codemode::CodeMode::new(
+        setup.endpoints,
+        tokio::runtime::Handle::current(),
+    )?);
+    let hands = hands::from_env()?;
+    match &hands {
+        Some(_) => tracing::info!("hand tools are on"),
+        None => tracing::info!("hand tools are off"),
+    }
     let (commands, receiver) = mpsc::unbounded_channel();
     let _worker = worker::spawn(
         worker::Config {
@@ -99,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             openai_base_url: args.openai_base_url,
             anthropic_base_url: args.anthropic_base_url,
             code_mode,
+            hands,
         },
         receiver,
     )?;
@@ -110,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             commands,
             sessions,
             verifier: setup.verifier,
+            hands_verifier: setup.hands_verifier,
         }),
     )
     .with_graceful_shutdown(async {

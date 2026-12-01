@@ -332,10 +332,9 @@ codemode:
   # connector functions for the brain, and a shared tenancy iron-proxy
   # (ironProxy.image with IRON_TENANCY_ENABLED) injects each turn principal's
   # credentials into its connector requests. The turn token api-rs mints is the
-  # only credential on the path. Requires brain.enabled. The per-principal
-  # Code Mode sandboxes above keep serving /mcp.
+  # only credential on the path. Rendered when brain.enabled is true. The
+  # per-principal Code Mode sandboxes above keep serving /mcp.
   executor:
-    enabled: false
     # Existing Secret with three keys: token-signing-key (Ed25519, PKCS#8 PEM;
     # api-rs only), token-public-key (its SPKI PEM; brain, executor, tenancy
     # iron-proxy, proxy-sync), and sync-token (the tenancy iron-proxy's
@@ -353,6 +352,42 @@ codemode:
       affinity: {}
       tolerations: []
       resources: {}
+
+# Hands: Linux boxes nanocode conversations check out and drive from Code Mode
+# cells. Off by default. See services/hand/README.md.
+hands:
+  enabled: false
+  image:
+    repository: centaur-hand
+    tag: latest
+  # Ready hands kept warm. A cold checkout creates one and waits for it.
+  poolSize: 2
+  # Kubernetes ResourceRequirements for the hand container and for its
+  # iron-proxy sidecar.
+  resources:
+    hand:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    proxy:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
+  # Environment for the hand container; the daemon's and proxy's own variables
+  # are refused. Placeholders only, never secrets: for GitHub, set
+  #   GITHUB_TOKEN: "GITHUB_TOKEN"
+  # and the sidecar swaps it for the principal's credential on the wire.
+  extraEnv: {}
+  # How long a thread's hand lives without use.
+  leaseSeconds: 259200
+  # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
+  maxHands: 20
 
 sandbox:
   image:
@@ -591,6 +626,8 @@ tokenBroker:
 # Model traffic is direct HTTPS. Production model egress should go through a
 # dedicated iron-proxy with a model-only principal (follow-up).
 brain:
+  # Also runs the Code Mode executor (codemode.executor), which gives nanocode
+  # turns their tools; set codemode.executor.existingSecretName.
   enabled: false
   replicaCount: 1
   nodeSelector: {}
@@ -1366,14 +1403,15 @@ externalDatabase:
   # per-sandbox iron-proxies may reach only these ranges on port. NetworkPolicy
   # cannot match hostnames: use the RDS DB subnet group's CIDRs (the endpoint IP
   # moves on failover) or the Cloud SQL private IP as a /32. Required when
-  # networkPolicy.enabled=true; must be empty while postgres.enabled=true.
+  # postgres.enabled=false (unless podSelector is set); must be empty while
+  # postgres.enabled=true.
   cidrs: []
   #   - 10.0.32.0/20
   # Labels of the database's pods, for a database running in the cluster such
   # as a CloudNativePG cluster. Control-plane pods and per-sandbox iron-proxies
   # may reach these pods on port. Use this instead of cidrs for an in-cluster
   # database: NetworkPolicy ipBlock rules may not match pod traffic. One of
-  # cidrs or podSelector is required when networkPolicy.enabled=true; both
+  # cidrs or podSelector is required when postgres.enabled=false; both
   # must be empty while postgres.enabled=true.
   podSelector: {}
   #   cnpg.io/cluster: core-db
@@ -1418,7 +1456,6 @@ workflowDiscovery:
       memory: 1Gi
 
 networkPolicy:
-  enabled: true
   ingressSourceNamespaces: []
   apiIngressSourceNamespaces: []
   # Pods in other namespaces that call api-rs or the Console directly, such as

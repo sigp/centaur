@@ -50,6 +50,7 @@ use crate::{
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
+    hands::{create_hand_lease, touch_hand_lease},
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
@@ -78,6 +79,10 @@ pub struct AppState {
     console_write_db: Option<PgPool>,
     /// Rust-issued Console sessions, when the console API layer is enabled.
     console_session: Option<ConsoleSessionConfig>,
+    /// Whether the hands lease routes should exist. The hand pool arrives
+    /// with the rest of the runtime, so routes can be mounted before it is
+    /// ready.
+    hands_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -85,6 +90,7 @@ struct AppRuntimeState {
     runtime: SessionRuntime,
     workflows: Option<WorkflowRuntime>,
     pool: Option<PgPool>,
+    hands: Option<crate::hands::HandsRuntime>,
 }
 
 impl AppState {
@@ -96,7 +102,23 @@ impl AppState {
             console_db: None,
             console_write_db: None,
             console_session: None,
+            hands_enabled: false,
         }
+    }
+
+    /// Mount the hand lease routes. They answer once the runtime, with its
+    /// hand pool, is marked ready.
+    pub fn with_hands_enabled(mut self, enabled: bool) -> Self {
+        self.hands_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn hands_enabled(&self) -> bool {
+        self.hands_enabled
+    }
+
+    pub(crate) fn hands(&self) -> Option<crate::hands::HandsRuntime> {
+        self.initialized()?.hands
     }
 
     /// Enables the browser-facing Console layer. Mounted only when configured.
@@ -163,7 +185,7 @@ impl AppState {
         auth: ApiAuthConfig,
     ) -> Self {
         let state = Self::unready(auth);
-        state.mark_ready(runtime, workflows, pool);
+        state.mark_ready(runtime, workflows, pool, None);
         state
     }
 
@@ -172,6 +194,7 @@ impl AppState {
         runtime: SessionRuntime,
         workflows: Option<WorkflowRuntime>,
         pool: Option<PgPool>,
+        hands: Option<crate::hands::HandsRuntime>,
     ) {
         let mut initialized = self
             .initialized
@@ -181,6 +204,7 @@ impl AppState {
             runtime,
             workflows,
             pool,
+            hands,
         });
     }
 
@@ -335,6 +359,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
                 (Method::PUT, Capability::SlackExternalTeamsWrite),
             ],
         )
+        .methods(
+            "/api/slack/bots",
+            get(get_active_slack_bots),
+            [(Method::GET, Capability::SlackBotsRead)],
+        )
         .merge_guarded(slack_proxy_router(), Capability::SlackProxy)
         .methods(
             "/api/workflows/schedules",
@@ -377,6 +406,13 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/api/webhooks/{slug}", any(invoke_workflow_webhook))
         .merge(protected);
+    if state.hands_enabled() {
+        // Hands authenticate with the turn token itself, not the Console or
+        // ingress API keys, so these routes deliberately bypass GuardedRoutes.
+        app = app
+            .route("/api/hands/leases", post(create_hand_lease))
+            .route("/api/hands/leases/{lease_id}/touch", post(touch_hand_lease));
+    }
     if state.console_session().is_some() {
         app = app
             .merge(crate::console::router(state.clone()))
@@ -565,6 +601,7 @@ fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
 
 async fn create_or_get_session(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<CreateSessionRequest>,
@@ -576,8 +613,14 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
+    let target = SessionTarget::from_thread_key(&thread_key);
     let outcome = match api_client {
         Some(Extension(client)) => {
+            if matches!(target, SessionTarget::SlackBot { .. }) {
+                return Err(ApiError::Forbidden(
+                    "named Slack bot sessions may only be created by Slack ingress".to_owned(),
+                ));
+            }
             let bound = match runtime.session(&thread_key).await {
                 Ok(session) => session.iron_control_principal,
                 Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
@@ -602,17 +645,39 @@ async fn create_or_get_session(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None => {
-            runtime
-                .create_or_get_admitted_session(
-                    &thread_key,
-                    &harness_type,
-                    request.persona_id.as_deref(),
-                    request.metadata,
-                    on_harness_conflict,
-                )
-                .await?
-        }
+        None => match target
+            .admit(&state, &caller, &thread_key, request.metadata.as_ref())
+            .await?
+        {
+            Some(admitted) => {
+                if harness_type != centaur_session_core::HarnessType::Nanocode {
+                    return Err(ApiError::BadRequest(
+                        "named Slack bots only support the nanocode harness".to_owned(),
+                    ));
+                }
+                runtime
+                    .create_or_get_session_with_principal(
+                        &thread_key,
+                        &harness_type,
+                        None,
+                        request.metadata,
+                        on_harness_conflict,
+                        Some(admitted.principal_foreign_id()),
+                    )
+                    .await?
+            }
+            None => {
+                runtime
+                    .create_or_get_admitted_session(
+                        &thread_key,
+                        &harness_type,
+                        request.persona_id.as_deref(),
+                        request.metadata,
+                        on_harness_conflict,
+                    )
+                    .await?
+            }
+        },
     };
     let persona_model = runtime.persona_model(&outcome.session).map(str::to_owned);
     Ok(Json(CreateSessionResponse {
@@ -631,6 +696,7 @@ async fn get_session_context(
     let runtime = state.runtime()?;
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let destination = thread_key.chat_destination();
     let platform = destination
         .as_ref()
@@ -740,10 +806,12 @@ async fn get_session_context(
 
 async fn append_messages(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     let outcome = state
         .runtime()?
         .append_messages_with_steering(&thread_key, &request.messages)
@@ -771,6 +839,9 @@ async fn execute_session(
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
+    SessionTarget::from_thread_key(&thread_key)
+        .admit(&state, &caller, &thread_key, metadata.as_ref())
+        .await?;
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -808,6 +879,136 @@ async fn admit_api_client_execution(
     let attached = client.principals(&state.console_db()?).await?;
     select_principal(&attached, None, Some(bound))?;
     Ok(())
+}
+
+async fn get_active_slack_bots(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let pool = match state.console_db() {
+        Ok(pool) => pool,
+        Err(_) => return Ok(Json(serde_json::json!({ "bots": [] }))),
+    };
+    let bots = centaur_console_db::areas::bots::list_active_slack_bots(&pool)
+        .await
+        .map_err(|error| {
+            ApiError::Internal(format!("failed to load active Slack bots: {error}"))
+        })?;
+    Ok(Json(serde_json::json!({ "bots": bots })))
+}
+
+enum SessionTarget<'a> {
+    Default,
+    SlackBot { slug: &'a str },
+}
+
+struct AdmittedBotCaller {
+    bot: centaur_console_db::areas::bots::BotSessionRuntime,
+}
+
+impl AdmittedBotCaller {
+    fn principal_foreign_id(&self) -> &str {
+        &self.bot.principal_foreign_id
+    }
+}
+
+impl<'a> SessionTarget<'a> {
+    fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+        match thread_key.slack_bot_slug() {
+            Some(slug) => Self::SlackBot { slug },
+            None => Self::Default,
+        }
+    }
+
+    fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+        let Self::SlackBot { .. } = *self else {
+            return Ok(());
+        };
+        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+            return Err(ApiError::Forbidden(
+                "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn admit(
+        &self,
+        state: &AppState,
+        caller: &AuthenticatedCaller,
+        thread_key: &ThreadKey,
+        metadata: Option<&Value>,
+    ) -> Result<Option<AdmittedBotCaller>, ApiError> {
+        let Self::SlackBot { slug } = *self else {
+            return Ok(None);
+        };
+        self.admit_ingress_only(caller)?;
+        let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
+        Ok(Some(AdmittedBotCaller { bot }))
+    }
+
+    fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+        let Self::SlackBot { .. } = *self else {
+            return Ok(());
+        };
+        if matches!(caller.class(), CallerClass::ApiClient) {
+            return Err(ApiError::Forbidden(
+                "named Slack bot sessions are not accessible to API clients".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn admit_slack_bot(
+    state: &AppState,
+    bot_slug: &str,
+    thread_key: &ThreadKey,
+    metadata: Option<&Value>,
+) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
+    if bot_slug.is_empty() {
+        return Err(ApiError::BadRequest(
+            "bot slug must not be empty".to_owned(),
+        ));
+    }
+    let pool = state.console_db()?;
+    let bot = centaur_console_db::areas::bots::find_bot_runtime_by_slug(&pool, bot_slug)
+        .await
+        .map_err(|error| ApiError::Internal(format!("failed to load bot {bot_slug:?}: {error}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("bot {bot_slug:?} not found")))?;
+    if !bot.enabled {
+        return Err(ApiError::BotAccessDenied(format!(
+            "bot {bot_slug:?} is disabled"
+        )));
+    }
+    let slack_team_id = metadata_str(metadata, "slack_team_id");
+    let slack_user_id = metadata_str(metadata, "slack_user_id");
+    let slack_channel_id = match thread_key.chat_destination() {
+        Some(ChatDestination::Slack { channel_id, .. }) => Some(channel_id),
+        _ => None,
+    };
+    let caller_roles = centaur_console_db::areas::bots::resolve_slack_caller_roles(
+        &pool,
+        slack_team_id,
+        slack_user_id,
+        slack_channel_id.as_deref(),
+    )
+    .await
+    .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))?;
+    if !caller_roles.is_allowed(&bot.access_mode, &bot.allowed_role_ids) {
+        return Err(ApiError::BotAccessDenied(format!(
+            "caller does not have a role permitted to invoke bot {bot_slug:?}"
+        )));
+    }
+    Ok(bot)
+}
+
+fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    metadata?
+        .as_object()?
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
 }
 
 /// `requester_principal_foreign_id` is an identity assertion made by the
@@ -965,6 +1166,7 @@ async fn stream_events(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let after_event_id = query.after_event_id.unwrap_or(0);
     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
     // byte: the framing is already the api-rs framing.

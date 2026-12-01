@@ -343,7 +343,6 @@
           "allOf": [{ "$ref": "#/definitions/podScheduling" }],
           "type": "object",
           "properties": {
-            "enabled": { "type": "boolean" },
             "existingSecretName": { "type": "string" },
             "replicaCount": { "type": "integer", "minimum": 0 },
             "resources": { "type": "object" },
@@ -507,6 +506,33 @@
             "pullPolicy": { "type": "string" }
           }
         }
+      }
+    },
+    "hands": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" }
+          }
+        },
+        "poolSize": { "type": "integer", "minimum": 0 },
+        "resources": {
+          "type": "object",
+          "properties": {
+            "hand": { "type": "object" },
+            "proxy": { "type": "object" }
+          }
+        },
+        "extraEnv": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "leaseSeconds": { "type": "integer", "minimum": 1 },
+        "maxHands": { "type": "integer", "minimum": 0 }
       }
     },
     "brain": {
@@ -821,7 +847,6 @@
     "networkPolicy": {
       "type": "object",
       "properties": {
-        "enabled": { "type": "boolean" },
         "ingressSourceNamespaces": {
           "type": "array",
           "items": { "type": "string" }

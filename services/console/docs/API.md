@@ -1582,7 +1582,7 @@ Responses include the task's optional cron expression, fixed timezone, human-rea
 
 Skills are mutable `SKILL.md` documents authored by signed-in users in Console. There is no revision or draft resource: updating a public skill changes the document returned to agents immediately. Skill IDs use the `skl_` prefix.
 
-Console stores and validates `name`, `description`, and Markdown `instructions` as separate fields, then generates `SKILL.md`. Active skill names are globally unique, use lowercase letters, numbers, and hyphens, and are limited to 64 characters. The name `search` is reserved for the catalog search route. Because names cannot contain underscores, they cannot conflict with `skl_` OIDs. Archived names may be reused. Generated documents are limited to 64 KiB.
+Console stores and validates `name`, `description`, and Markdown `instructions` as separate fields, then generates `SKILL.md`. `listed_in_prompt` (default `false`) controls whether agents see the skill's name and description in their system prompt; unlisted skills stay readable and searchable. Owners and editors set it with any create or update. Descriptions are limited to 1024 characters. Active skill names are globally unique, use lowercase letters, numbers, and hyphens, and are limited to 64 characters. The name `search` is reserved for the catalog search route. Because names cannot contain underscores, they cannot conflict with `skl_` OIDs. Archived names may be reused. Generated documents are limited to 64 KiB.
 
 ### Sandbox Operations
 
@@ -1593,8 +1593,8 @@ These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy
 | `GET` | `/api/v1/sandbox/skills` | List visible skills. Optional `scope=private|shared` and `limit` up to 20. |
 | `GET` | `/api/v1/sandbox/skills/search?q=...` | Full-text search visible skills. |
 | `GET` | `/api/v1/sandbox/skills/:id` | Read a visible skill by its exact name or `skl_...` OID. |
-| `POST` | `/api/v1/sandbox/skills` | Create a skill from `data.name`, `data.description`, and `data.instructions`. Optional `data.visibility` (`private` or `shared`) defaults to `shared`. |
-| `PUT`/`PATCH` | `/api/v1/sandbox/skills/:id` | Update an owned or editable skill using name, description, and instructions (not visibility); optional `data.lock_version` detects concurrent edits. |
+| `POST` | `/api/v1/sandbox/skills` | Create a skill from `data.name`, `data.description`, and `data.instructions`. Optional `data.visibility` (`private` or `shared`) defaults to `shared`; optional `data.listed_in_prompt` defaults to `false`. |
+| `PUT`/`PATCH` | `/api/v1/sandbox/skills/:id` | Update an owned or editable skill using name, description, instructions, and `listed_in_prompt` (not visibility); optional `data.lock_version` detects concurrent edits. |
 | `DELETE` | `/api/v1/sandbox/skills/:id` | Archive an owned skill. |
 | `POST` | `/api/v1/sandbox/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/sandbox/skills/:id/unshare` | Make an owned skill private. |
@@ -2273,7 +2273,8 @@ A `link_id` that belongs to another client returns `404`.
 
 ### System settings
 
-Deployment-wide defaults for new control-plane records. Admin-only.
+Deployment-wide defaults for new control-plane records and the custom system
+prompt for agent turns. Admin-only.
 
 `GET /api/v1/console/system_settings`:
 
@@ -2286,6 +2287,7 @@ Deployment-wide defaults for new control-plane records. Admin-only.
     "default_sandbox_workflows_read_enabled": false,
     "default_sandbox_workflows_write_enabled": false,
     "default_role_ids": ["role_…"],
+    "system_prompt": null,
     "roles": [{ "id": "role_…", "foreign_id": "infra", "name": "Infra", "assign_by_default": true }],
     "updated_at": "…"
   }
@@ -2295,11 +2297,17 @@ Deployment-wide defaults for new control-plane records. Admin-only.
 `roles` lists every role (by name, then foreign ID). New principals with no
 preassigned roles receive the roles in `default_role_ids`.
 
+`system_prompt` is the deployment's custom system prompt, or `null` when unset.
+Only `nanocode` threads apply it so far: the brain adds it after its built-in
+prompt. A thread keeps the prompt its first turn brought, so an edit applies to
+new threads.
+
 `PUT`/`PATCH /api/v1/console/system_settings` takes `{"data": {...}}` with any of the
 `default_sandbox_*` fields (`default_sandbox_repo_cache` is `none`, `public`,
 or `all`) and `default_role_ids`, a list of role oids that replaces the default
-set (`[]` clears it; omitted keeps it). Invalid values and unknown role oids
-return `422` and change nothing. The response matches `GET`.
+set (`[]` clears it; omitted keeps it), and `system_prompt`, stored trimmed
+(`null` or a blank string clears it; at most 32 KiB). Invalid values and
+unknown role oids return `422` and change nothing. The response matches `GET`.
 
 #### Slack Connect workspaces
 
@@ -2391,14 +2399,14 @@ editors, share, or archive; an admin can also make any public skill private
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/console/skills` | List. `tab=directory` (default, active public skills) or `tab=mine` (skills the caller owns or edits). Optional `q` does a full-text search within the tab. Ordered by `updated_at` desc. No pagination. |
 | `GET` | `/api/v1/console/skills/:id` | Read a visible skill by `skl_...` OID. |
-| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, and optional `data.editor_ids` (user OIDs). New skills are public. Returns `201`. |
-| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill. Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. `data.editor_ids` replaces the editor list for owners (ignored for editors; omitted keeps it). |
+| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, optional `data.listed_in_prompt` (default `false`), and optional `data.editor_ids` (user OIDs). New skills are public. Returns `201`. |
+| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill, including `data.listed_in_prompt` (omitted keeps it). Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. `data.editor_ids` replaces the editor list for owners (ignored for editors; omitted keeps it). |
 | `DELETE` | `/api/v1/console/skills/:id` | Archive an owned skill. Returns `204`. The name becomes reusable. |
 | `POST` | `/api/v1/console/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/console/skills/:id/unshare` | Make an owned skill private. An admin can do this to any public skill. |
 | `GET` | `/api/v1/console/skills/editor_candidates` | Active users other than the caller, ordered by email: `{id, name, email}`. Optional `q` filters by name or email. |
 
-List rows contain `id`, `name`, `description`, `visibility` (`private` or `shared`), `author`, `owner` (`{id, name, email}`), `updated_at`, and `viewer.owner`. A single skill adds:
+List rows contain `id`, `name`, `description`, `visibility` (`private` or `shared`), `listed_in_prompt`, `author`, `owner` (`{id, name, email}`), `updated_at`, and `viewer.owner`. A single skill adds:
 
 - `instructions`: the raw Markdown.
 - `content_html`: the instructions rendered as a sanitized GitHub-flavoured subset. Every source character is HTML-escaped, only `http(s)` links are kept, and only the tags `a blockquote br code del div em h1-h4 li ol p pre strong table tbody td th thead tr ul` and the attributes `class href rel target` survive.

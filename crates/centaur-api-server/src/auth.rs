@@ -54,6 +54,9 @@ pub(crate) enum Capability {
     SlackExternalTeamsWrite,
     /// Minting short-lived tenancy iron-proxy tokens for governed devboxes.
     DevboxProxyToken,
+    /// Reading decrypted Slack bot configs for `slackbotv2`. Granted only to
+    /// the Slack ingress credential, never to the static admin key.
+    SlackBotsRead,
     // Console session API.
     ConsoleRead,
     ConsolePending,
@@ -112,6 +115,7 @@ impl Capability {
             Self::SlackExternalTeamsRead => "slack_external_teams.read",
             Self::SlackExternalTeamsWrite => "slack_external_teams.write",
             Self::DevboxProxyToken => "devbox.proxy_token",
+            Self::SlackBotsRead => "slack_bots.read",
             Self::ConsoleRead => "console.read",
             Self::ConsolePending => "console.pending",
             Self::ConsoleUser => "console.user",
@@ -141,6 +145,7 @@ impl Capability {
             Capability::SlackExternalTeamsRead,
             Capability::SlackExternalTeamsWrite,
             Capability::DevboxProxyToken,
+            Capability::SlackBotsRead,
             Capability::ConsoleRead,
             Capability::ConsolePending,
             Capability::ConsoleUser,
@@ -205,7 +210,8 @@ impl Capability {
             | Self::SlackProxy
             | Self::SlackExternalTeamsRead
             | Self::SlackExternalTeamsWrite
-            | Self::DevboxProxyToken => Surface::ApiRs,
+            | Self::DevboxProxyToken
+            | Self::SlackBotsRead => Surface::ApiRs,
         }
     }
 }
@@ -416,6 +422,7 @@ impl ApiAuthConfig {
             }
             if spec.identity == "slackbot" {
                 capabilities.push(Capability::SlackExternalTeamsRead);
+                capabilities.push(Capability::SlackBotsRead);
             }
             callers.push(static_caller(
                 spec.identity,
@@ -473,6 +480,7 @@ impl ApiAuthConfig {
                 Capability::WorkflowsEvents,
                 Capability::WorkflowsActions,
                 Capability::SlackExternalTeamsRead,
+                Capability::SlackBotsRead,
             ],
             Some(&["slack:"]),
         )];
@@ -589,12 +597,17 @@ impl ApiAuthConfig {
             "secret_fingerprint": secret_fingerprint,
             "scope": scopes.join(" "),
         });
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(self.jwt_secret.as_bytes()),
-        )
-        .map_err(|error| ApiError::Internal(format!("failed to sign API client token: {error}")))
+        jsonwebtoken::EncodingKey::from_secret(self.jwt_secret.as_bytes())
+            .and_then(|key| {
+                jsonwebtoken::encode(
+                    &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                    &claims,
+                    &key,
+                )
+            })
+            .map_err(|error| {
+                ApiError::Internal(format!("failed to sign API client token: {error}"))
+            })
     }
 
     /// Verifies an API client access token. The caller's capabilities are its
@@ -882,7 +895,7 @@ mod tests {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(b"jwt-secret"),
+                &EncodingKey::from_secret(b"jwt-secret").unwrap(),
             )
             .unwrap()
         };
@@ -1030,7 +1043,7 @@ mod tests {
                 "iat": 1_600_000_000i64,
                 "exp": 1_600_000_100i64,
             }),
-            &EncodingKey::from_secret(b"jwt-secret"),
+            &EncodingKey::from_secret(b"jwt-secret").unwrap(),
         )
         .unwrap();
         let mut headers = HeaderMap::new();

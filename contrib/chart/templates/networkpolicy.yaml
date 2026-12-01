@@ -1,4 +1,3 @@
-{{- if .Values.networkPolicy.enabled }}
 {{- $ingressSourceNamespaces := default .Values.networkPolicy.ingressControllerNamespaces .Values.networkPolicy.ingressSourceNamespaces }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
@@ -223,6 +222,12 @@ spec:
 {{- range $index, $source := .Values.networkPolicy.consoleIngressSources }}
         {{- include "centaur.namespacedPeer" (dict "peer" $source "path" (printf "networkPolicy.consoleIngressSources[%d]" $index)) | nindent 8 }}
 {{- end }}
+{{- if .Values.hands.enabled }}
+        # Brain turns check out the thread's hand and extend its lease.
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 14 }}
+{{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.apiRs.port }}
@@ -402,6 +407,17 @@ spec:
         - protocol: TCP
           port: {{ .Values.brain.port }}
 {{- end }}
+{{- if .Values.hands.enabled }}
+    # Hand pods' iron-proxy management API: api-rs waits for the lease
+    # principal to be acknowledged before it returns a hand.
+    - to:
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
+      ports:
+        - protocol: TCP
+          port: 9092
+{{- end }}
     # Code Mode sandboxes (centaur.ai/workload=codemode, created by api-rs) serve
     # the connector HTTP API on a fixed port. api-rs calls them directly: their
     # outbound traffic goes through their own paired iron-proxy, not this one.
@@ -480,9 +496,10 @@ spec:
           port: 8790
 ---{{- end }}
 {{- if .Values.brain.enabled }}
-# The brain is reachable only from api-rs: it exposes the unauthenticated
-# logical-sandbox API that drives nanocode turns. DNS is allowed namespace-wide;
-# egress covers Postgres and direct model HTTPS.
+# The brain is reachable only from api-rs (which also authenticates every
+# `/v1/threads/*` request with a short-lived Ed25519 bearer token). DNS is
+# allowed namespace-wide; egress covers Postgres, Code Mode, and direct model
+# HTTPS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -504,7 +521,7 @@ spec:
           port: {{ .Values.brain.port }}
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
-{{- if .Values.codemode.executor.enabled }}
+{{- if .Values.brain.enabled }}
     # Code Mode: exec, search, and load go to the executor.
     - to:
         - podSelector:
@@ -513,6 +530,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8790
+{{- end }}
+{{- if .Values.hands.enabled }}
+    # Hands: check out the thread's hand and extend its lease.
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.apiRs.port }}
 {{- end }}
     # Direct HTTPS to model providers until model egress moves behind a dedicated
     # iron-proxy with a model-only principal (follow-up).
@@ -806,6 +833,95 @@ spec:
           port: 443
 ---
 {{- end }}
+{{- if .Values.hands.enabled }}
+{{- /* Private, carrier-grade NAT, and link-local (metadata) ranges: hands
+     reach the public internet only, never the cluster, the node, or the
+     surrounding private network. */}}
+{{- $handEgressExcept := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" }}
+{{- range .Values.ironProxy.upstreamDenyCidrs }}
+{{- if and (contains "/" .) (not (contains ":" .)) }}
+{{- $handEgressExcept = append $handEgressExcept . }}
+{{- end }}
+{{- end }}
+# Hand pods are single-use Linux boxes driven from Code Mode cells. Ingress is
+# the tool HTTP server on :7070 from the Code Mode executor (tools.hand.*
+# calls), the iron-proxy management API from
+# api-rs (the lease principal barrier), and the readiness probe ports. Egress
+# is the public internet only (private, CGNAT, and link-local ranges denied,
+# plus the IPv4 entries of ironProxy.upstreamDenyCidrs), and DNS and proxy-sync.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "centaur.componentName" (dict "root" . "component" "hands") }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "hands") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      centaur.ai/workload: hand
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 7070
+    # api-rs waits for the proxy to acknowledge the lease principal before it
+    # returns the hand.
+    - from:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 9092
+    # Kubelet probes originate from the node, not a pod, so the probe ports
+    # are open: the hand's /healthz and the iron-proxy sidecar's health port.
+    - ports:
+        - protocol: TCP
+          port: 7071
+        - protocol: TCP
+          port: 9090
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The iron-proxy sidecar pulls its principal configuration from proxy-sync.
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.proxySync.port }}
+{{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
+    # The iron-proxy sidecar resolves 1password_connect secret sources.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: {{ include "centaur.onepasswordConnectAppName" . | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ include "centaur.onepasswordConnectPort" . }}
+{{- end }}
+    # Everything else is direct public egress without credentials.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+{{ toYaml ($handEgressExcept | uniq | sortAlpha) | nindent 14 }}
+---
+{{- end }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
 # Targets the 1Password Connect subchart's pods, which carry
 # `app: <applicationName>` (default `onepassword-connect`).
@@ -832,6 +948,12 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
+{{- end }}
+{{- if .Values.hands.enabled }}
+        # A hand's iron-proxy sidecar resolves 1password_connect sources too.
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
 {{- end }}
       ports:
         - protocol: TCP
@@ -863,5 +985,4 @@ spec:
           port: {{ . }}
 {{- end }}
 ---
-{{- end }}
 {{- end }}

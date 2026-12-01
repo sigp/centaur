@@ -56,7 +56,7 @@ the database endpoint can resolve to.
 {{- else -}}
 {{- $external := $root.Values.externalDatabase -}}
 {{- if and (not $external.cidrs) (not $external.podSelector) -}}
-{{- fail "externalDatabase.cidrs or externalDatabase.podSelector must select the external database when postgres.enabled=false and networkPolicy.enabled=true" -}}
+{{- fail "externalDatabase.cidrs or externalDatabase.podSelector must select the external database when postgres.enabled=false" -}}
 {{- end -}}
 - to:
 {{- range $external.cidrs }}
@@ -428,7 +428,7 @@ config, services/iron-proxy/iron-proxy-tenancy.yaml).
 {{- end -}}
 
 {{- define "centaur.tenancyIronProxyEnabled" -}}
-{{- if or .Values.codemode.executor.enabled (and .Values.ironProxy.tenancy .Values.ironProxy.tenancy.enabled) -}}
+{{- if or .Values.brain.enabled .Values.codemode.executor.enabled (and .Values.ironProxy.tenancy .Values.ironProxy.tenancy.enabled) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -436,7 +436,7 @@ true
 {{- define "centaur.tenancySecretName" -}}
 {{- $tenancy := .Values.ironProxy.tenancy | default dict -}}
 {{- $name := .Values.codemode.executor.existingSecretName | default ($tenancy.existingSecretName | default "") -}}
-{{- required "codemode.executor.existingSecretName or ironProxy.tenancy.existingSecretName is required when tenancy iron-proxy is enabled" $name -}}
+{{- required "codemode.executor.existingSecretName or ironProxy.tenancy.existingSecretName is required when brain or tenancy iron-proxy is enabled" $name -}}
 {{- end -}}
 
 {{- /*
