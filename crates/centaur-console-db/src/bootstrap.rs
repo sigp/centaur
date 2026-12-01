@@ -3,9 +3,12 @@
 //! the default `infra` role. It does nothing once any operator exists, so it is
 //! safe to run on every start.
 //!
-//! It creates no API key: the operator signs in and creates one on the Console's
-//! API Keys page.
+//! When an `initial_api_key` is configured and the database has no API keys at
+//! all (active or revoked), it also seeds a single `bootstrap` key for that
+//! operator so automation (such as Slipway) can authenticate without manual UI
+//! setup. Once any key row exists, bootstrap never adds or resurrects keys.
 
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::SetupError as Error;
@@ -25,6 +28,7 @@ const MIN_PASSWORD_LENGTH: usize = 12;
 pub struct InitialAdmin {
     pub email: String,
     pub password: String,
+    pub initial_api_key: Option<String>,
 }
 
 impl std::fmt::Debug for InitialAdmin {
@@ -58,18 +62,28 @@ pub async fn bootstrap_initial_admin(pool: &PgPool, admin: &InitialAdmin) -> Res
         .bind(ADVISORY_LOCK_KEY)
         .execute(&mut *tx)
         .await?;
+    let email = admin.email.trim().to_lowercase();
     // The system user api-rs writes as is not an operator.
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE email <> $1)")
         .bind(crate::SYSTEM_USER_EMAIL)
         .fetch_one(&mut *tx)
         .await?;
     if exists {
+        let existing_admin_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE email = $1 AND admin = true AND status = 'active' LIMIT 1",
+        )
+        .bind(&email)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(user_id) = existing_admin_id {
+            ensure_initial_api_key(&mut tx, user_id, admin.initial_api_key.as_deref()).await?;
+        }
+        tx.commit().await?;
         return Ok(Bootstrap::Existing);
     }
 
     // Validated only when creating: an existing deployment whose configured
     // values no longer pass keeps starting.
-    let email = admin.email.trim().to_lowercase();
     if email == crate::SYSTEM_USER_EMAIL {
         return Err(Error::Bootstrap(format!(
             "{} is reserved for the system user; choose another initial Console user email",
@@ -102,8 +116,39 @@ pub async fn bootstrap_initial_admin(pool: &PgPool, admin: &InitialAdmin) -> Res
     .fetch_one(&mut *tx)
     .await?;
     ensure_default_infra_role(&mut tx, user_id).await?;
+    ensure_initial_api_key(&mut tx, user_id, admin.initial_api_key.as_deref()).await?;
     tx.commit().await?;
     Ok(Bootstrap::Created { user_id })
+}
+
+/// Seed the configured bootstrap API key once when no API keys exist yet.
+async fn ensure_initial_api_key(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: i64,
+    initial_api_key: Option<&str>,
+) -> Result<()> {
+    let Some(token) = initial_api_key
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let any_key_exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM api_keys)")
+        .fetch_one(&mut **tx)
+        .await?;
+    if any_key_exists {
+        return Ok(());
+    }
+    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+    sqlx::query(
+        "INSERT INTO api_keys (name, token_hash, user_id, created_at, updated_at) \
+         VALUES ('bootstrap', $1, $2, now(), now())",
+    )
+    .bind(&token_hash)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// The `infra` role, assigned by default.

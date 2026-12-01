@@ -256,6 +256,8 @@ impl Args {
                 .initial_user_password
                 .clone()
                 .unwrap_or_default(),
+            initial_api_key: non_empty(self.console_bootstrap.initial_api_key.as_deref())
+                .map(str::to_owned),
         })
     }
 
@@ -297,6 +299,12 @@ struct ConsoleBootstrapArgs {
         hide_env_values = true
     )]
     initial_user_password: Option<String>,
+    #[arg(
+        long = "console-initial-api-key",
+        env = "CENTAUR_CONSOLE_INITIAL_API_KEY",
+        hide_env_values = true
+    )]
+    initial_api_key: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]

@@ -177,6 +177,7 @@ fn admin() -> InitialAdmin {
     InitialAdmin {
         email: " Admin@Example.com ".to_owned(),
         password: "correct horse battery".to_owned(),
+        initial_api_key: None,
     }
 }
 
@@ -219,6 +220,48 @@ async fn bootstraps_the_initial_admin_once() {
         bootstrap_initial_admin(&db.pool, &admin()).await.unwrap(),
         Bootstrap::Existing
     );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn bootstraps_initial_api_key_once_and_never_resurrects_revoked() {
+    let Some(db) = Scratch::new().await else {
+        return;
+    };
+    migrate(&db.pool).await.unwrap();
+    // First start without an initial_api_key creates the admin with zero keys.
+    let Bootstrap::Created { user_id } = bootstrap_initial_admin(&db.pool, &admin()).await.unwrap()
+    else {
+        panic!("expected a new admin");
+    };
+    let mut with_key = admin();
+    with_key.initial_api_key = Some("iak_bootstrap_test_token".to_owned());
+    // Subsequent start with initial_api_key seeds the bootstrap key when api_keys is empty.
+    assert_eq!(
+        bootstrap_initial_admin(&db.pool, &with_key).await.unwrap(),
+        Bootstrap::Existing
+    );
+    let (name, owner_id): (String, i64) =
+        sqlx::query_as("SELECT name, user_id FROM api_keys WHERE deleted_at IS NULL")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "bootstrap");
+    assert_eq!(owner_id, user_id);
+    // Soft-deleting (revoking) the bootstrap key must not be undone on restart.
+    sqlx::query("UPDATE api_keys SET deleted_at = now()")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        bootstrap_initial_admin(&db.pool, &with_key).await.unwrap(),
+        Bootstrap::Existing
+    );
+    let active: i64 = sqlx::query_scalar("SELECT count(*) FROM api_keys WHERE deleted_at IS NULL")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(active, 0);
     db.drop().await;
 }
 
