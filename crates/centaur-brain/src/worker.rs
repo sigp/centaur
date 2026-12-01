@@ -14,17 +14,18 @@ use std::{
 };
 
 use nanocode::{
-    ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, ModelSelection, Nanocode, OpenAi,
-    Thinking, Tools,
-    backend::Prompt,
-    claude::ClaudeEnvironment,
-    durability::SessionRecord,
+    Agent, BackendId, ClaudeClient, CodexHarness, DurableAgentExt as _, HarnessFamily, HostFuture,
+    ModelSelection, Nanocode, NanocodeError, OpenAi, RuntimeBackend, Thinking, Tools,
+    backend::{BackendFuture, Prompt},
+    claude::{Claude, ClaudeEnvironment, ClaudeTools, durability::ClaudeCheckpointFormat},
+    durability::{CheckpointFormat, SessionRecord},
     session_host::{
         Driven, InboxHost, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox, TurnState,
     },
     tools::ToolExposure,
     turnlog::{LogHost, MemoryLog, OneLog, Policy, SqlLog},
 };
+use nanocode_agent_config::configuration::{AgentResult, RuntimeRequest};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -430,7 +431,7 @@ impl Brain {
                 self.openai_base_url.as_deref(),
                 Arc::clone(&instructions),
             )?)
-            .claude(claude(self.anthropic_base_url.as_deref(), instructions))
+            .harness(claude(self.anthropic_base_url.as_deref(), instructions))
             .tools(tools)
             .without_cua()
             .runner_management(false)
@@ -731,20 +732,108 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
+/// Direct-tool Claude harness for `centaur-brain`.
+///
+/// Upstream `nanocode::ClaudeHarness` forces `code_only(true)` whenever
+/// `direct_tools_for` is unset — which strips every non-`exec`/`wait` tool from
+/// `request.tools` — while enabling `direct_tools_for` also injects
+/// `upstream_web()` (`WebSearch`/`WebFetch`) and `upstream_context()`.
+/// Implementing `RuntimeBackend` directly keeps `code_only(false)` so Claude
+/// receives the exact `ToolExposure::DirectOnly` Centaur Code Mode / Hand tools
+/// with no extra web tools and no `upstream_context` mutations.
+struct DirectClaudeHarness {
+    client: ClaudeClient,
+    instructions: Arc<str>,
+}
+
+impl RuntimeBackend for DirectClaudeHarness {
+    fn is_harness(&self) -> bool {
+        true
+    }
+
+    fn id(&self) -> BackendId {
+        BackendId::new("claude")
+    }
+
+    fn default_model(&self) -> ModelSelection {
+        HarnessFamily::Claude.default_model()
+    }
+
+    fn validate_model(&self, model: &str) -> nanocode::agent::Result<()> {
+        ModelSelection::new(self.id(), model).validate()
+    }
+
+    fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>> {
+        Some(Arc::new(ClaudeCheckpointFormat))
+    }
+
+    fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
+        let RuntimeRequest {
+            request: spec,
+            settings,
+            defaults,
+            workspace,
+            services,
+            ..
+        } = request;
+        let client = self.client.clone();
+        let instructions = Arc::clone(&self.instructions);
+        let settings = settings.or(&defaults);
+        Box::pin(async move {
+            if spec.model.family() != HarnessFamily::Claude {
+                return Err(NanocodeError::InvalidRequest(
+                    "the Claude harness requires a Claude model".into(),
+                ));
+            }
+            let mut builder = Agent::builder(Claude::new(client, spec.model.as_str()))
+                .thinking(spec.thinking)?
+                .spawn_factory(spec.spawn_factory)
+                .host_context(spec.host_context)
+                .environment(
+                    ClaudeEnvironment::new().project_instructions(instructions.to_string()),
+                )
+                .workspace(workspace.to_string_lossy().into_owned())
+                .code_only(false);
+            let tools = settings.tools;
+            let root = workspace.to_path_buf();
+            let process_store = spec
+                .durable_state
+                .as_ref()
+                .map(|state| state.shared_store());
+            builder = builder.tools_factory(move |handle| {
+                let Some(tools) = tools.as_ref() else {
+                    return Ok(ClaudeTools::new());
+                };
+                let selected = tools
+                    .materialize(handle.clone())
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+                let selected = services
+                    .prepare_tools(&handle, selected, process_store.clone())
+                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+                nanocode::claude::install_shared_tools(root.clone(), &handle, selected)
+            });
+            if let Some(checkpoint) = spec.checkpoint {
+                builder = builder.resume(checkpoint)?;
+            }
+            if let Some(state) = spec.durable_state {
+                builder = builder.durability(state).await?;
+            }
+            builder.build()
+        })
+    }
+}
+
 /// The thread's instructions are the session's project instructions, which
 /// follow the base system prompt. That replaces the environment nanocode
 /// would derive from the process's working directory, which the brain's
 /// agents cannot reach anyway.
-fn claude(base_url: Option<&str>, instructions: Arc<str>) -> ClaudeHarness {
+fn claude(base_url: Option<&str>, instructions: Arc<str>) -> DirectClaudeHarness {
     let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
     let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
         url.trim_end_matches('/')
     });
-    ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key)).configure(
-        move |builder| {
-            Ok(builder.environment(
-                ClaudeEnvironment::new().project_instructions(instructions.to_string()),
-            ))
-        },
-    )
+    DirectClaudeHarness {
+        client: ClaudeClient::with_api_key(format!("{base}/messages"), key),
+        instructions,
+    }
 }

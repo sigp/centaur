@@ -1313,4 +1313,145 @@ mod tests {
             assert_eq!(events.status(), StatusCode::UNAUTHORIZED, "{header:?}");
         }
     }
+
+    /// Claude turns must receive the direct Centaur Code Mode + hand tools
+    /// (never empty, never nanocode's `exec`/`wait`, never `WebSearch`/`WebFetch`),
+    /// and must execute tool_use calls against the Code Mode executor.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn claude_receives_direct_centaur_tools_without_code_only_wrapper() {
+        use axum::{extract::State as Shared, response::IntoResponse};
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        use crate::hands::tests::{Seen as HandsSeen, fake_api};
+
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        async fn messages(
+            Shared(bodies): Shared<Bodies>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            bodies.lock().unwrap().push(body.clone());
+            let has_tool_result = body["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|m| {
+                    m["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|b| b["type"] == "tool_result")
+                });
+            let sse = if has_tool_result {
+                concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Claude answer 42.\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )
+            } else {
+                concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-haiku-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"centaur_execute\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"code\\\":\\\"return 1\\\"}\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )
+            };
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                sse,
+            )
+        }
+
+        let bodies: Bodies = Default::default();
+        let app = axum::Router::new()
+            .route("/messages", post(messages))
+            .with_state(bodies.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let hands_seen = HandsSeen::default();
+        let api = fake_api(None, 404, hands_seen).await;
+        let hands = std::sync::Arc::new(
+            crate::hands::Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current())
+                .unwrap(),
+        );
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 1, "logs": []}),
+            )],
+            &executor_seen,
+        )
+        .await;
+        let brain = brain_with(&model_url, &executor, Some(hands)).await;
+        let thread = "slack:T:C:claude";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_claude",
+                    "input_line": {
+                        "type": "user",
+                        "model": "claude-haiku-5-5",
+                        "message": {"content": [{"type": "text", "text": "run a cell"}]}
+                    },
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let stream = events(&brain, thread, "exe_claude").await;
+        assert!(stream.contains("Claude answer 42."), "{stream}");
+        assert_eq!(executor_seen.lock().unwrap().len(), 1);
+
+        let recorded = bodies.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "tool call turn + final turn");
+        let first = &recorded[0];
+        let mut tool_names: Vec<&str> = first["tools"]
+            .as_array()
+            .expect("claude request must include tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        tool_names.sort_unstable();
+        assert_eq!(
+            tool_names,
+            vec![
+                "centaur_catalog_load",
+                "centaur_catalog_search",
+                "centaur_execute",
+                "centaur_hand_checkout",
+            ]
+        );
+        let system = first["system"].to_string();
+        assert!(
+            !system.contains("Only exec and wait are top-level tools"),
+            "must not inject nanocode code_only prompt: {system}"
+        );
+        assert!(system.contains("[Hands]"), "{system}");
+        let messages_json = first["messages"].to_string();
+        assert!(
+            !messages_json.contains("\"role\":\"system\""),
+            "must not inject role:system in messages: {messages_json}"
+        );
+    }
 }
