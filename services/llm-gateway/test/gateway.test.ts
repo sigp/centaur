@@ -108,6 +108,7 @@ const TEST_MODELS = parseModelsFile({
 const TEAM_TOKEN = "team-lighthouse-secret-token-0123456789";
 const BUDGET_TOKEN = "team-capped-secret-token-0123456789abcdef";
 const PINNED_USER_TOKEN = "user-alice-secret-token-0123456789abcdef";
+const NO_CAPTURE_TOKEN = "team-slipway-secret-token-0123456789abcd";
 
 function buildTestHarness(fetchImpl: FetchLike, providerEnv: EnvMap = {}) {
   const store = new MemoryLlmStore();
@@ -136,6 +137,14 @@ function buildTestHarness(fetchImpl: FetchLike, providerEnv: EnvMap = {}) {
         daily_budget_usd: 100,
         monthly_budget_usd: 1000,
         user_daily_budget_usd: 0.001,
+      },
+      {
+        team: "slipway",
+        token_sha256: sha256Hex(NO_CAPTURE_TOKEN),
+        require_zdr: true,
+        capture_bodies: false,
+        daily_budget_usd: 200,
+        monthly_budget_usd: 2000,
       },
     ],
   });
@@ -573,5 +582,74 @@ describe("llm-gateway", () => {
     expect(call.outputTokens).toBe(25);
     expect(call.costUsd).toBeGreaterThan(0);
     expect(JSON.stringify(call.responseJson)).not.toContain(centralKey);
+  });
+
+  test("omits request and response bodies for teams with capture_bodies=false while still tracking usage and cost", async () => {
+    const { app, store } = buildTestHarness(
+      async (_input, init) => {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { stream?: boolean };
+        if (parsed.stream) {
+          const sse = [
+            'data: {"id":"cmpl_1","choices":[{"delta":{"content":"secret client analysis"}}]}\n\n',
+            'data: {"id":"cmpl_1","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":50}}\n\n',
+            "data: [DONE]\n\n",
+          ].join("");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "cmpl_0",
+            choices: [{ message: { role: "assistant", content: "confidential response" } }],
+            usage: { prompt_tokens: 100, completion_tokens: 40 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      { FIREWORKS_API_KEY: "fw_test_secret_key" },
+    );
+
+    const nonStream = await app.request("/v1/openai/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${NO_CAPTURE_TOKEN}`,
+        "x-gateway-principal": "auditor@sigmaprime.io",
+        "x-gateway-session": "slipway:task:t1",
+      },
+      body: JSON.stringify({ model: "deepseek-v4p1-flash-1017", messages: [{ role: "user", content: "confidential client source code" }] }),
+    });
+    expect(nonStream.status).toBe(200);
+    const call1 = store.calls.at(-1)!;
+    expect(call1.team).toBe("slipway");
+    expect(call1.principal).toBe("auditor@sigmaprime.io");
+    expect(call1.sessionKey).toBe("slipway:task:t1");
+    expect(call1.requestJson).toBeNull();
+    expect(call1.responseJson).toBeNull();
+    expect(call1.inputTokens).toBe(100);
+    expect(call1.outputTokens).toBe(40);
+    expect(call1.costUsd).toBeGreaterThan(0);
+
+    const streamed = await app.request("/v1/openai/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${NO_CAPTURE_TOKEN}` },
+      body: JSON.stringify({ model: "deepseek-v4p1-flash-1017", stream: true, messages: [{ role: "user", content: "more client code" }] }),
+    });
+    expect(streamed.status).toBe(200);
+    expect(await streamed.text()).toContain("secret client analysis");
+    const call2 = store.calls.at(-1)!;
+    expect(call2.requestJson).toBeNull();
+    expect(call2.responseJson).toBeNull();
+    expect(call2.inputTokens).toBe(200);
+    expect(call2.outputTokens).toBe(50);
+
+    const denied = await app.request("/v1/openai/chat/completions", {
+      method: "POST",
+      headers: { authorization: `Bearer ${NO_CAPTURE_TOKEN}` },
+      body: JSON.stringify({ model: "leaky-model", messages: [{ role: "user", content: "confidential denied prompt" }] }),
+    });
+    expect(denied.status).toBe(403);
+    const call3 = store.calls.at(-1)!;
+    expect(call3.requestJson).toBeNull();
+    expect(call3.responseJson).toBeNull();
+    expect(call3.deniedReason).toBe("zdr_required");
   });
 });

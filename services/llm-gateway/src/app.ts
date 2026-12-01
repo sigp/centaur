@@ -235,7 +235,8 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     }
     const streaming = body.stream === true;
     const callId = newCallId();
-    const safeRequest = deps.captureBodies ? scrubSecrets(body, secrets) : null;
+    const captureBodies = deps.captureBodies && caller.policy.captureBodies;
+    const safeRequest = captureBodies ? scrubSecrets(body, secrets) : null;
 
     const recordDenied = async (err: PolicyError, modelAlias: string | null, provider: string | null, zdr: boolean) => {
       const safeMsg = replaceSecrets(err.message, secrets);
@@ -349,7 +350,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     const persistOutcome = async (opts: { status: number; body: unknown; error: string | null; latencyMs: number }) => {
       const usage = extractUsage(endpoint, opts.body);
       const costUsd = computeCostUsd(resolved.model, usage);
-      const safeResponse = deps.captureBodies ? scrubSecrets(opts.body, secrets) : null;
+      const safeResponse = captureBodies ? scrubSecrets(opts.body, secrets) : null;
       await deps.store.recordCall({
         id: callId,
         team: caller.team,

@@ -5,6 +5,7 @@ export interface TeamTokenPolicy {
   team: string;
   principal: string | null;
   requireZdr: boolean;
+  captureBodies: boolean;
   dailyBudgetUsd: number;
   monthlyBudgetUsd: number;
   userDailyBudgetUsd: number | null;
@@ -28,6 +29,7 @@ export interface RawTeamEntry {
   token_sha256?: string;
   principal?: string | null;
   require_zdr?: boolean;
+  capture_bodies?: boolean;
   daily_budget_usd: number;
   monthly_budget_usd: number;
   user_daily_budget_usd?: number | null;
@@ -89,6 +91,10 @@ export function parseTeamsConfig(raw: unknown): TeamTokenPolicy[] {
 
     const principal = typeof e.principal === "string" && e.principal.trim() ? e.principal.trim().slice(0, 128) : null;
     const requireZdr = e.require_zdr === undefined ? true : Boolean(e.require_zdr);
+    if (e.capture_bodies !== undefined && typeof e.capture_bodies !== "boolean") {
+      throw new Error(`teams config tokens[${idx}].capture_bodies must be a boolean`);
+    }
+    const captureBodies = e.capture_bodies ?? true;
     const dailyBudgetUsd = nonNegativeLimit(e.daily_budget_usd, `tokens[${idx}].daily_budget_usd`);
     const monthlyBudgetUsd = nonNegativeLimit(e.monthly_budget_usd, `tokens[${idx}].monthly_budget_usd`);
     const userDailyBudgetUsd = optionalLimit(e.user_daily_budget_usd, `tokens[${idx}].user_daily_budget_usd`);
@@ -106,6 +112,7 @@ export function parseTeamsConfig(raw: unknown): TeamTokenPolicy[] {
       team,
       principal,
       requireZdr,
+      captureBodies,
       dailyBudgetUsd,
       monthlyBudgetUsd,
       userDailyBudgetUsd,
