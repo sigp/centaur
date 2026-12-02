@@ -6,7 +6,7 @@ use centaur_api_server::{
     spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
     warm_slack_public_channel_cache,
 };
-use centaur_session_runtime::{PromptSkill, SessionRuntime, SystemPromptSource};
+use centaur_session_runtime::{HandReleaser, PromptSkill, SessionRuntime, SystemPromptSource};
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
 use centaur_workflows::WorkflowRuntime;
@@ -216,10 +216,18 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let sandbox_runtime = args.sandbox_runtime().await?;
     let iron_control = args.iron_control_runtime().await?;
     let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
+    let hands = args
+        .hands_runtime(pool.clone(), &hands_bootstrap, hands_signer.as_deref())
+        .await?;
     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
         .with_brain(brain)
         .with_codemode_token_signer(codemode_token_signer)
         .with_hands_tokens(args.hands_enabled())
+        .with_hand_releaser(
+            hands.as_ref().map(|hands| {
+                std::sync::Arc::new(hands.clone()) as std::sync::Arc<dyn HandReleaser>
+            }),
+        )
         .with_system_prompt_source(args.console_db().map(|pool| {
             std::sync::Arc::new(ConsoleSystemPrompt(pool)) as std::sync::Arc<dyn SystemPromptSource>
         }))
@@ -267,9 +275,6 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     }
     let workflows = Some(workflows);
 
-    let hands = args
-        .hands_runtime(pool.clone(), &hands_bootstrap, hands_signer.as_deref())
-        .await?;
     if let Some(hands) = &hands {
         hands.spawn_background();
     }

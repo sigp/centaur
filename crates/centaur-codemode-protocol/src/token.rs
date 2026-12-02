@@ -29,6 +29,11 @@ pub const BRAIN_AUDIENCE: &str = "centaur-brain";
 /// turn token cannot authorize hand leases, even though both are forwarded to
 /// the brain.
 pub const HANDS_AUDIENCE: &str = "centaur-hands";
+/// The audience of the LLM gateway turn token: forwarded by `centaur-brain` as
+/// `X-Centaur-Turn-Token` on outbound model requests so downstream audit
+/// gateways (e.g. Slipway) can authenticate the turn's principal and thread
+/// without receiving Code Mode or hands credentials.
+pub const LLM_AUDIENCE: &str = "centaur-llm";
 /// How long a turn token is valid: the longest a turn is expected to run.
 /// A steer re-mints it, so a turn that keeps being steered never runs out.
 pub const TTL_SECS: i64 = 60 * 60;

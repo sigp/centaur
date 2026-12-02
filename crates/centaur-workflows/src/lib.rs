@@ -105,6 +105,7 @@ pub struct WorkflowRuntime {
 
 struct WorkflowRuntimeInner {
     client: Client,
+    session_runtime: SessionRuntime,
     _worker: Worker,
     _schedule_worker: Worker,
     webhook_registry: Arc<RwLock<BTreeMap<String, RegisteredWorkflowWebhook>>>,
@@ -773,6 +774,7 @@ impl WorkflowRuntime {
         Ok(Self {
             inner: Arc::new(WorkflowRuntimeInner {
                 client,
+                session_runtime,
                 _worker: worker,
                 _schedule_worker: schedule_worker,
                 webhook_registry,
@@ -963,6 +965,18 @@ impl WorkflowRuntime {
     pub async fn cancel_run(&self, run_id: &str) -> Result<(), WorkflowRuntimeError> {
         let run = self.get_run(run_id).await?;
         self.inner.client.cancel_task(&run.task_id, None).await?;
+        if let Err(error) = self
+            .inner
+            .session_runtime
+            .stop_workflow_owned_sandboxes(run_id, "workflow_cancelled")
+            .await
+        {
+            warn!(
+                run_id,
+                %error,
+                "failed to clean up workflow-owned sandboxes and hands on cancel"
+            );
+        }
         Ok(())
     }
 

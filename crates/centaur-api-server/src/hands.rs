@@ -11,6 +11,9 @@ use centaur_codemode_protocol::token::{
     HANDS_AUDIENCE, TurnClaims, TurnTokenSigner, TurnTokenVerifier, bearer,
 };
 use centaur_hands::{HandLease, HandPool, LeaseExpiry, LeaseRequest};
+use centaur_session_core::ThreadKey;
+use centaur_session_runtime::HandReleaser;
+use serde_json::{Value, json};
 
 use crate::{ApiError, AppState};
 
@@ -36,6 +39,13 @@ impl HandsRuntime {
 
     pub fn spawn_background(&self) {
         self.pool.clone().spawn_background();
+    }
+
+    pub async fn release_thread(
+        &self,
+        thread_key: &str,
+    ) -> Result<Option<String>, centaur_hands::HandsError> {
+        self.pool.release_thread(thread_key).await
     }
 
     fn claims(&self, headers: &HeaderMap) -> Result<TurnClaims, ApiError> {
@@ -83,6 +93,35 @@ pub(crate) async fn touch_hand_lease(
         .touch(&lease_id, &claims.thread_key, claims.principal())
         .await?;
     Ok(Json(expiry))
+}
+
+#[async_trait::async_trait]
+impl HandReleaser for HandsRuntime {
+    async fn release_thread(&self, thread_key: &str) -> Result<Option<String>, String> {
+        self.pool
+            .release_thread(thread_key)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Immediately retire and delete the thread's live hand lease, if any.
+/// Protected by `GuardedRoutes` (`Capability::SessionsSandboxRelease`).
+pub(crate) async fn release_hand_lease(
+    State(state): State<AppState>,
+    Path(raw_thread_key): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.hands_enabled() {
+        return Err(ApiError::NotFound("hands are not enabled".to_owned()));
+    }
+    let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let hands = hands(&state)?;
+    let hand_id = hands.release_thread(thread_key.as_str()).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "released": hand_id.is_some(),
+        "hand_id": hand_id,
+    })))
 }
 
 /// The routes exist only when hands are enabled, so a missing runtime means

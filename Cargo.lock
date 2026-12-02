@@ -618,6 +618,7 @@ dependencies = [
  "nanocode",
  "nanocode-agent-config",
  "nanocode-executor",
+ "nanocode-http",
  "nanocode-store-sql",
  "reqwest",
  "serde",

@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::{
-    codemode::{HandsToken, TurnToken},
+    codemode::{HandsToken, LlmToken, TurnToken},
     projector::{Entry, Projector, StreamEvent},
     sessions::SessionIds,
     worker::{Command, Page, SubmitError, ThreadRef},
@@ -38,6 +38,8 @@ pub struct AppState {
     pub verifier: TurnTokenVerifier,
     /// Verifies submitted hands tokens.
     pub hands_verifier: TurnTokenVerifier,
+    /// Verifies submitted LLM gateway turn tokens.
+    pub llm_verifier: TurnTokenVerifier,
 }
 
 impl AppState {
@@ -127,6 +129,10 @@ struct SubmitRequest {
     /// minted for this thread and principal can authorize a hand.
     #[serde(default)]
     hands_token: Option<String>,
+    /// The turn's LLM gateway token (`aud = "centaur-llm"`), forwarded on
+    /// outbound model requests as `X-Centaur-Turn-Token`.
+    #[serde(default)]
+    llm_token: Option<String>,
     /// The deployment's custom system prompt, from the Console; absent or
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
@@ -154,6 +160,7 @@ async fn submit(
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
     let hands_token = verified_hands_token(&state, &thread_key, request.hands_token.as_deref());
+    let llm_token = verified_llm_token(&state, &thread_key, request.llm_token.as_deref());
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -170,6 +177,7 @@ async fn submit(
         steer: request.steer,
         tool_token,
         hands_token,
+        llm_token,
         reply,
     })
     .await;
@@ -235,6 +243,15 @@ fn verified_hands_token(
 ) -> Option<HandsToken> {
     let (token, claims) = verified(&state.hands_verifier, "hands", thread_key, token)?;
     Some(HandsToken {
+        token,
+        expires_at: claims.exp,
+        principal: claims.principal().to_owned(),
+    })
+}
+
+fn verified_llm_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<LlmToken> {
+    let (token, claims) = verified(&state.llm_verifier, "LLM gateway", thread_key, token)?;
+    Some(LlmToken {
         token,
         expires_at: claims.exp,
         principal: claims.principal().to_owned(),
@@ -439,7 +456,7 @@ mod tests {
     use super::*;
     use crate::{codemode::tests::keys, worker};
     use centaur_codemode_protocol::token::{
-        HANDS_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
+        HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
     };
 
     struct Brain {
@@ -487,6 +504,7 @@ mod tests {
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
             hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
                 .unwrap(),
+            llm_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), LLM_AUDIENCE).unwrap(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -575,6 +593,7 @@ mod tests {
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
             hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
                 .unwrap(),
+            llm_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), LLM_AUDIENCE).unwrap(),
         };
         let verified = verified_hands_token(&state, "slack:T:C:1", Some(&token)).unwrap();
         assert_eq!(verified.token, token);
@@ -1319,9 +1338,9 @@ mod tests {
     /// and must execute tool_use calls against the Code Mode executor.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn claude_receives_direct_centaur_tools_without_code_only_wrapper() {
-        use axum::{extract::State as Shared, response::IntoResponse};
         use crate::codemode::tests::{Seen as ExecutorSeen, serve};
         use crate::hands::tests::{Seen as HandsSeen, fake_api};
+        use axum::{extract::State as Shared, response::IntoResponse};
 
         type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
         async fn messages(
@@ -1329,17 +1348,13 @@ mod tests {
             Json(body): Json<Value>,
         ) -> impl IntoResponse {
             bodies.lock().unwrap().push(body.clone());
-            let has_tool_result = body["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|m| {
-                    m["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|b| b["type"] == "tool_result")
-                });
+            let has_tool_result = body["messages"].as_array().into_iter().flatten().any(|m| {
+                m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|b| b["type"] == "tool_result")
+            });
             let sse = if has_tool_result {
                 concat!(
                     "event: message_start\n",
@@ -1453,5 +1468,155 @@ mod tests {
             !messages_json.contains("\"role\":\"system\""),
             "must not inject role:system in messages: {messages_json}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_llm_requests_carry_centaur_turn_headers_on_both_harnesses() {
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        use axum::{extract::State as Shared, http::HeaderMap, response::IntoResponse};
+
+        type Captured = std::sync::Arc<
+            std::sync::Mutex<Vec<(String, Option<String>, Option<String>, Option<String>)>>,
+        >;
+
+        async fn record(headers: &HeaderMap, path: &str, captured: &Captured) {
+            let get = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            captured.lock().unwrap().push((
+                path.to_owned(),
+                get("x-centaur-thread"),
+                get("x-centaur-turn-token"),
+                get("x-centaur-principal"),
+            ));
+        }
+
+        async fn responses(
+            Shared(captured): Shared<Captured>,
+            headers: HeaderMap,
+            Json(_body): Json<Value>,
+        ) -> impl IntoResponse {
+            record(&headers, "/responses", &captured).await;
+            let usage = json!({
+                "input_tokens": 1, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 2
+            });
+            let part = json!({"type": "output_text", "text": "ok-oai", "annotations": []});
+            let message = |status: &str, content: Value| json!({"type": "message", "id": "msg_1", "role": "assistant", "status": status, "content": content});
+            let response = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let events = vec![
+                json!({"type": "response.created", "response": response("in_progress", json!([]))}),
+                json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "ok-oai"}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                json!({"type": "response.completed", "response": response("completed", json!([message("completed", json!([part]))]))}),
+            ];
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        async fn messages(
+            Shared(captured): Shared<Captured>,
+            headers: HeaderMap,
+            Json(_body): Json<Value>,
+        ) -> impl IntoResponse {
+            record(&headers, "/messages", &captured).await;
+            let chunks = [
+                (
+                    "message_start",
+                    json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok-claude"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": 0}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+                ),
+                ("message_stop", json!({"type": "message_stop"})),
+            ];
+            let body = chunks
+                .into_iter()
+                .map(|(ev, data)| format!("event: {ev}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], body)
+        }
+
+        let captured: Captured = Default::default();
+        let app = axum::Router::new()
+            .route("/responses", post(responses))
+            .route("/messages", post(messages))
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(vec![], &executor_seen).await;
+        let brain = brain_with(&model_url, &executor, None).await;
+
+        for (thread, model, expected_path, expected_reply) in [
+            ("slipway:task:oai", "luna", "/responses", "ok-oai"),
+            (
+                "slipway:task:claude",
+                "claude-haiku-5-5",
+                "/messages",
+                "ok-claude",
+            ),
+        ] {
+            let grant = TurnGrant {
+                principal: "slipway-target-demo".into(),
+                requester: None,
+                thread_key: thread.into(),
+                execution_id: "exe_hdr".into(),
+                tools: ToolPolicy::default(),
+            };
+            let (llm_token, _) = brain.signer.sign_for(&grant, now(), LLM_AUDIENCE).unwrap();
+            let (status, body) = brain
+                .submit_body(
+                    thread,
+                    json!({
+                        "request_id": "exe_hdr",
+                        "input_line": {
+                            "type": "user",
+                            "model": model,
+                            "message": {"content": [{"type": "text", "text": "ping"}]}
+                        },
+                        "llm_token": llm_token,
+                    }),
+                )
+                .await;
+            assert_eq!(status, 200, "{body}");
+            let stream = events(&brain, thread, "exe_hdr").await;
+            assert!(stream.contains(expected_reply), "{stream}");
+            let rows = captured.lock().unwrap();
+            let last = rows.last().expect("recorded request");
+            assert_eq!(last.0, expected_path);
+            assert_eq!(last.1.as_deref(), Some(thread));
+            assert_eq!(last.2.as_deref(), Some(llm_token.as_str()));
+            assert_eq!(last.3.as_deref(), Some("slipway-target-demo"));
+        }
     }
 }

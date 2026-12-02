@@ -86,6 +86,14 @@ spec:
             # Verifies the turn token on every request. The executor holds no
             # credential, signing key, or sync token.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- range $name, $value := $executor.extraEnv }}
+            - name: {{ $name }}
+{{- if kindIs "map" $value }}
+{{ toYaml $value | nindent 14 }}
+{{- else }}
+              value: {{ $value | quote }}
+{{- end }}
+{{- end }}
           ports:
             - name: http
               containerPort: 8790
@@ -375,6 +383,18 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "centaur.onepasswordConnectPort" . }}
+{{- end }}
+{{- range $index, $destination := .Values.networkPolicy.ironProxyEgress }}
+{{- if not $destination.ports }}
+{{- fail (printf "networkPolicy.ironProxyEgress[%d].ports must contain at least one port" $index) }}
+{{- end }}
+    - to:
+        {{- include "centaur.namespacedPeer" (dict "peer" $destination "path" (printf "networkPolicy.ironProxyEgress[%d]" $index)) | nindent 8 }}
+      ports:
+{{- range $portIndex, $port := $destination.ports }}
+        - protocol: {{ default "TCP" $port.protocol }}
+          port: {{ required (printf "networkPolicy.ironProxyEgress[%d].ports[%d].port is required" $index $portIndex) $port.port }}
+{{- end }}
 {{- end }}
     # Public addresses only: private, loopback, link-local, and reserved
     # ranges are excluded, as in the per-sandbox iron-proxy policies.

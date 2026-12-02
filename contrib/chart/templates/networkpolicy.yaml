@@ -928,12 +928,26 @@ spec:
         - protocol: TCP
           port: {{ include "centaur.onepasswordConnectPort" . }}
 {{- end }}
+{{- range $index, $destination := .Values.networkPolicy.handsEgress }}
+{{- if not $destination.ports }}
+{{- fail (printf "networkPolicy.handsEgress[%d].ports must contain at least one port" $index) }}
+{{- end }}
+    - to:
+        {{- include "centaur.namespacedPeer" (dict "peer" $destination "path" (printf "networkPolicy.handsEgress[%d]" $index)) | nindent 8 }}
+      ports:
+{{- range $portIndex, $port := $destination.ports }}
+        - protocol: {{ default "TCP" $port.protocol }}
+          port: {{ required (printf "networkPolicy.handsEgress[%d].ports[%d].port is required" $index $portIndex) $port.port }}
+{{- end }}
+{{- end }}
+{{- if ne .Values.hands.allowDirectPublicEgress false }}
     # Everything else is direct public egress without credentials.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
 {{ toYaml ($handEgressExcept | uniq | sortAlpha) | nindent 14 }}
+{{- end }}
 ---
 {{- end }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}

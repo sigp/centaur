@@ -217,7 +217,10 @@ impl Args {
                 )?,
                 iron_proxy_env_from_secret_names: proxy.env_from_secret_names.clone(),
                 iron_proxy_extra_env: proxy.extra_env.clone(),
-                iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
+                iron_proxy_upstream_deny_cidrs: self
+                    .hands
+                    .iron_proxy_upstream_deny_cidrs()
+                    .unwrap_or_else(|| proxy.upstream_deny_cidrs.clone()),
                 ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
                 ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
                 ca_key_secret_name: proxy.ca_key_secret_name.clone(),
@@ -1131,9 +1134,28 @@ struct HandsArgs {
         default_value_t = 20
     )]
     max_hands: usize,
+    /// Optional comma-separated upstream deny CIDRs override for hand
+    /// iron-proxy sidecars (e.g. omitting the cluster pod CIDR when hands
+    /// reach an approved in-cluster service gated by NetworkPolicy).
+    #[arg(
+        id = "hands_iron_proxy_upstream_deny_cidrs",
+        long = "hands-iron-proxy-upstream-deny-cidrs",
+        env = "CENTAUR_HANDS_IRON_PROXY_UPSTREAM_DENY_CIDRS"
+    )]
+    iron_proxy_upstream_deny_cidrs: Option<String>,
 }
 
 impl HandsArgs {
+    fn iron_proxy_upstream_deny_cidrs(&self) -> Option<Vec<String>> {
+        self.iron_proxy_upstream_deny_cidrs.as_deref().map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|cidr| !cidr.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+
     fn extra_env(&self) -> Result<BTreeMap<String, String>, ServerError> {
         let Some(raw) = self
             .extra_env_json

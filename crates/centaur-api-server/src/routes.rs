@@ -50,7 +50,7 @@ use crate::{
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
-    hands::{create_hand_lease, touch_hand_lease},
+    hands::{create_hand_lease, release_hand_lease, touch_hand_lease},
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
@@ -341,6 +341,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::DELETE, Capability::SessionsSandboxRelease)],
         )
         .methods(
+            "/api/hands/leases/{thread_key}",
+            delete(release_hand_lease),
+            [(Method::DELETE, Capability::SessionsSandboxRelease)],
+        )
+        .methods(
             "/api/sandboxes/drain",
             post(drain_sandboxes),
             [(Method::POST, Capability::SandboxesDrain)],
@@ -541,14 +546,15 @@ async fn metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-/// API clients reach only session routes, and only for thread keys in their
-/// own `api:<client id>:` namespace.
+/// API clients reach only session routes (and releasing their own thread's
+/// hand lease), and only for thread keys in their own `api:<client id>:`
+/// namespace.
 pub(crate) fn api_client_may_touch(
     client: &ApiClientContext,
     route: &str,
     thread_key: Option<ThreadKey>,
 ) -> bool {
-    route.starts_with("/api/session/")
+    (route.starts_with("/api/session/") || route == "/api/hands/leases/{thread_key}")
         && thread_key.is_some_and(|thread_key| client.owns_thread_key(&thread_key))
 }
 
@@ -590,8 +596,15 @@ pub(crate) fn thread_key_matches_platform(prefixes: &[&str], thread_key: &str) -
 }
 
 fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
-    let rest = path.strip_prefix("/api/session/")?;
-    let raw_thread_key = rest.split('/').next()?;
+    let raw_thread_key = if let Some(rest) = path.strip_prefix("/api/session/") {
+        rest.split('/').next()?
+    } else {
+        let rest = path.strip_prefix("/api/hands/leases/")?;
+        if rest.contains('/') {
+            return None;
+        }
+        rest
+    };
     if raw_thread_key.is_empty() {
         return None;
     }

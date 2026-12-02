@@ -479,6 +479,18 @@ impl HandPool {
         Ok(total < self.config.max_hands)
     }
 
+    /// Immediately retire and delete the thread's live (`binding` or `leased`)
+    /// hand, if any. Returns the retired hand id, or `None` when the thread has
+    /// no live hand.
+    pub async fn release_thread(&self, thread_key: &str) -> HandsResult<Option<String>> {
+        let Some(hand) = self.store.find_thread_live(thread_key).await? else {
+            return Ok(None);
+        };
+        let hand_id = hand.id.clone();
+        self.retire(&hand, &hand.state).await?;
+        Ok(Some(hand_id))
+    }
+
     /// `expected_state -> deleting` for this hand (and its lease, if it has
     /// one), then delete its resources if this call won the transition.
     async fn retire(&self, hand: &HandBox, expected_state: &str) -> HandsResult<()> {
@@ -1159,5 +1171,31 @@ mod tests {
         assert_eq!(pool.infra_created().len(), 1, "one more, not two");
         let pooled = ["creating", "warming", "ready"];
         assert_eq!(pool.store.count(&pooled), 2);
+    }
+
+    #[tokio::test]
+    async fn release_thread_immediately_deletes_live_hand_and_is_idempotent() {
+        let pool = pool(FakeStore::with_ready(1), FakeInfra::default(), 10);
+        let lease = pool
+            .lease(request("thread:stop", "prn_slipway"))
+            .await
+            .expect("lease");
+        let released = pool
+            .pool
+            .release_thread("thread:stop")
+            .await
+            .expect("first release");
+        assert_eq!(released.as_deref(), Some(lease.hand_id.as_str()));
+        assert!(
+            pool.infra_deleted().iter().any(|id| id == &lease.hand_id),
+            "hand resources must be deleted immediately"
+        );
+        assert!(pool.store_hands().is_empty());
+        let second = pool
+            .pool
+            .release_thread("thread:stop")
+            .await
+            .expect("second release");
+        assert!(second.is_none());
     }
 }

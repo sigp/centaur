@@ -17,8 +17,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use centaur_codemode_protocol::token::{HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant};
 pub use centaur_codemode_protocol::token::{TurnClaims, TurnTokenSigner};
-use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
@@ -167,6 +167,14 @@ impl SessionPrincipalAdmission {
     }
 }
 
+/// Releases any leased `centaur-hand` for a thread (e.g. when a workflow
+/// finishes or is cancelled). Implemented by `centaur-api-server` over
+/// `centaur-hands` so `centaur-session-runtime` stays independent of `kube`.
+#[async_trait::async_trait]
+pub trait HandReleaser: Send + Sync {
+    async fn release_thread(&self, thread_key: &str) -> Result<Option<String>, String>;
+}
+
 #[derive(Clone)]
 pub struct SessionRuntime {
     store: PgSessionStore,
@@ -187,6 +195,8 @@ pub struct SessionRuntime {
     /// Whether `nanocode` turns also get a hands token, signed with the same
     /// key for the `centaur-hands` audience. Set when hands are enabled.
     hands_tokens: bool,
+    /// Releases leased hands immediately on workflow completion/cancellation.
+    hand_releaser: Option<Arc<dyn HandReleaser>>,
     /// The deployment's custom system prompt for `nanocode` turns. Without
     /// it, the brain applies only its built-in prompt.
     system_prompts: Option<Arc<dyn SystemPromptSource>>,
@@ -727,6 +737,7 @@ impl SessionRuntime {
             brain: None,
             codemode_token_signer: None,
             hands_tokens: false,
+            hand_releaser: None,
             system_prompts: None,
             warm_pools: None,
             personas: None,
@@ -769,6 +780,13 @@ impl SessionRuntime {
     /// hand for the thread. Without it, turns cannot check out a hand.
     pub fn with_hands_tokens(mut self, mint: bool) -> Self {
         self.hands_tokens = mint;
+        self
+    }
+
+    /// Release leased hands immediately when workflow-owned threads finish or
+    /// are cancelled.
+    pub fn with_hand_releaser(mut self, releaser: Option<Arc<dyn HandReleaser>>) -> Self {
+        self.hand_releaser = releaser;
         self
     }
 
@@ -1814,6 +1832,90 @@ impl SessionRuntime {
             }
         }
 
+        // Also clean up workflow-owned `nanocode` brain threads (which keep
+        // `sandbox_id IS NULL`): interrupt any in-flight brain turn and
+        // immediately delete any leased hand instead of waiting for lease TTL.
+        if self.brain.is_some() || self.hand_releaser.is_some() {
+            let owned_threads = self
+                .store
+                .list_workflow_owned_threads(workflow_run_id)
+                .await?;
+            for thread_key in owned_threads {
+                if let Some(brain) = &self.brain
+                    && let Err(error) = brain.interrupt(&thread_key, reason).await
+                {
+                    warn!(
+                        thread_key = %thread_key,
+                        workflow_run_id,
+                        reason,
+                        %error,
+                        "failed to interrupt workflow-owned brain turn"
+                    );
+                }
+                if let Some(releaser) = &self.hand_releaser {
+                    match releaser.release_thread(thread_key.as_str()).await {
+                        Ok(Some(hand_id)) => {
+                            if let Err(error) = self
+                                .store
+                                .append_event(
+                                    &thread_key,
+                                    None,
+                                    "session.workflow_hand_released",
+                                    json!({
+                                        "thread_key": thread_key.as_str(),
+                                        "hand_id": hand_id,
+                                        "workflow_run_id": workflow_run_id,
+                                        "reason": reason,
+                                    }),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    thread_key = %thread_key,
+                                    hand_id,
+                                    workflow_run_id,
+                                    %error,
+                                    "failed to append workflow hand release event"
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!(
+                                thread_key = %thread_key,
+                                workflow_run_id,
+                                reason,
+                                %error,
+                                "failed to release workflow-owned hand"
+                            );
+                            if let Err(event_error) = self
+                                .store
+                                .append_event(
+                                    &thread_key,
+                                    None,
+                                    "session.workflow_hand_release_failed",
+                                    json!({
+                                        "thread_key": thread_key.as_str(),
+                                        "workflow_run_id": workflow_run_id,
+                                        "reason": reason,
+                                        "error": error,
+                                    }),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    thread_key = %thread_key,
+                                    workflow_run_id,
+                                    %event_error,
+                                    "failed to append workflow hand release failure event"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(report)
     }
 
@@ -2300,6 +2402,7 @@ impl SessionRuntime {
             .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+        let llm_token = self.brain_llm_token(thread_key, session, &request_id);
         let system_prompt = self
             .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
             .await?;
@@ -2311,6 +2414,7 @@ impl SessionRuntime {
                 false,
                 grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
+                llm_token.as_deref(),
                 system_prompt.as_deref(),
             )
             .await?;
@@ -2514,6 +2618,42 @@ impl SessionRuntime {
         }
     }
 
+    /// The LLM gateway turn token (`aud = "centaur-llm"`), forwarded by
+    /// `centaur-brain` as `X-Centaur-Turn-Token` on outbound model requests.
+    fn brain_llm_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+    ) -> Option<String> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: None,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::default(),
+        };
+        match signer.sign_for(&grant, unix_now_secs(), LLM_AUDIENCE) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_llm_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the LLM gateway turn token failed"
+                );
+                None
+            }
+        }
+    }
+
     /// Cancel the thread's running brain turn, if any.
     async fn interrupt_brain_turn(
         &self,
@@ -2605,6 +2745,7 @@ impl SessionRuntime {
                     &brain::new_request_id(),
                     input_line,
                     true,
+                    None,
                     None,
                     None,
                     None,

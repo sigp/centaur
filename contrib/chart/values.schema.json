@@ -346,6 +346,7 @@
             "existingSecretName": { "type": "string" },
             "replicaCount": { "type": "integer", "minimum": 0 },
             "resources": { "type": "object" },
+            "extraEnv": { "type": "object" },
             "ironProxy": {
               "allOf": [{ "$ref": "#/definitions/podScheduling" }],
               "type": "object",
@@ -532,7 +533,9 @@
           "additionalProperties": { "type": "string" }
         },
         "leaseSeconds": { "type": "integer", "minimum": 1 },
-        "maxHands": { "type": "integer", "minimum": 0 }
+        "maxHands": { "type": "integer", "minimum": 0 },
+        "allowDirectPublicEgress": { "type": "boolean" },
+        "allowClusterPodUpstream": { "type": "boolean" }
       }
     },
     "brain": {
@@ -913,6 +916,38 @@
           }
         },
         "brainEgress": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "namespace": { "type": "string" },
+              "namespaceSelector": { "type": "object" },
+              "podSelector": { "type": "object" },
+              "ports": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "port": {
+                      "oneOf": [
+                        { "type": "integer" },
+                        { "type": "string" }
+                      ]
+                    },
+                    "protocol": {
+                      "type": "string",
+                      "enum": ["TCP", "UDP", "SCTP"]
+                    }
+                  },
+                  "required": ["port"]
+                }
+              }
+            },
+            "required": ["ports"]
+          }
+        },
+        "handsEgress": {
           "type": "array",
           "items": {
             "type": "object",

@@ -346,6 +346,9 @@ codemode:
     affinity: {}
     tolerations: []
     resources: {}
+    # Extra environment variables passed to the Code Mode executor (e.g.
+    # in-cluster service URLs consumed by overlay connectors via `ctx.env`).
+    extraEnv: {}
     ironProxy:
       replicaCount: 1
       nodeSelector: {}
@@ -388,6 +391,16 @@ hands:
   leaseSeconds: 259200
   # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
   maxHands: 20
+  # Whether hand pods may egress directly to the public internet (0.0.0.0/0
+  # minus private/CGNAT/link-local CIDRs). Set false for offline / air-gapped
+  # hand pools (e.g. confidential audit workspaces) that reach only explicit
+  # `networkPolicy.handsEgress` peers.
+  allowDirectPublicEgress: true
+  # When true, omits `ironProxy.clusterPodCidr` from the hand iron-proxy
+  # sidecar's `IRON_PROXY_UPSTREAM_DENY_CIDRS` so the sidecar can forward to
+  # approved in-cluster services admitted by `networkPolicy.handsEgress`
+  # (matching the shared tenancy iron-proxy).
+  allowClusterPodUpstream: false
 
 sandbox:
   image:
@@ -1493,6 +1506,10 @@ networkPolicy:
   # HTTPS model gateway listening on a non-443 container port). Same shape as
   # ironProxyEgress.
   brainEgress: []
+  # In-cluster destinations hand pods may reach (for example Slipway's internal
+  # machine API when hands.allowDirectPublicEgress is false). Same shape as
+  # ironProxyEgress.
+  handsEgress: []
   ingressControllerNamespaces:
     - kube-system
   # Port the kubernetes.default ClusterIP forwards to for the API server. The

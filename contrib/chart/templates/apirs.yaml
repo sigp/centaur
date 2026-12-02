@@ -427,6 +427,12 @@ spec:
               value: {{ .Values.hands.leaseSeconds | quote }}
             - name: CENTAUR_HANDS_MAX_HANDS
               value: {{ .Values.hands.maxHands | quote }}
+{{- if .Values.hands.allowClusterPodUpstream }}
+            # Omit clusterPodCidr so the hand's iron-proxy sidecar can reach
+            # approved in-cluster services admitted by networkPolicy.handsEgress.
+            - name: CENTAUR_HANDS_IRON_PROXY_UPSTREAM_DENY_CIDRS
+              value: {{ .Values.ironProxy.upstreamDenyCidrs | join "," | quote }}
+{{- end }}
 {{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
             - name: KUBERNETES_WORKFLOW_DIRS

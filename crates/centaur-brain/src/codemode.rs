@@ -19,7 +19,7 @@ use std::{
 
 use centaur_codemode_protocol::{
     EXECUTOR_URL_ENV, TOKEN_PUBLIC_KEY_ENV,
-    token::{HANDS_AUDIENCE, TurnTokenVerifier},
+    token::{HANDS_AUDIENCE, LLM_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{
         EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
@@ -68,6 +68,8 @@ pub struct Setup {
     pub verifier: TurnTokenVerifier,
     /// Verifies the hands tokens api-rs submits.
     pub hands_verifier: TurnTokenVerifier,
+    /// Verifies the LLM gateway turn tokens api-rs submits.
+    pub llm_verifier: TurnTokenVerifier,
     pub endpoints: Endpoints,
 }
 
@@ -95,9 +97,12 @@ impl Setup {
             .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
         let hands_verifier = TurnTokenVerifier::from_pem_for(pem.as_bytes(), HANDS_AUDIENCE)
             .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
+        let llm_verifier = TurnTokenVerifier::from_pem_for(pem.as_bytes(), LLM_AUDIENCE)
+            .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
         Ok(Self {
             verifier,
             hands_verifier,
+            llm_verifier,
             endpoints: Endpoints {
                 executor_url: executor_url.trim_end_matches('/').to_owned(),
             },
@@ -387,6 +392,22 @@ impl HandsToken {
     }
 }
 
+/// A verified LLM gateway turn token (`aud = "centaur-llm"`), forwarded on
+/// outbound model requests as `X-Centaur-Turn-Token`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmToken {
+    pub token: String,
+    pub expires_at: i64,
+    pub principal: String,
+}
+
+impl LlmToken {
+    /// Whether the token may still be forwarded on outbound LLM requests.
+    pub fn live(&self) -> bool {
+        self.expires_at > now_secs()
+    }
+}
+
 /// The turn a Code Mode tool call belongs to, with its token if it was given
 /// one.
 #[derive(Clone, Debug)]
@@ -407,6 +428,8 @@ pub struct Running {
     /// token from `token`, so a token forwarded to the executor cannot lease a
     /// hand.
     pub hands_token: Option<HandsToken>,
+    /// The turn's verified LLM gateway token, forwarded on outbound model calls.
+    pub llm_token: Option<LlmToken>,
 }
 
 type RunningFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + 'a>>;
@@ -427,6 +450,8 @@ impl Turns for OneLog {
                 tool_token: Option<TurnToken>,
                 #[serde(default)]
                 hands_token: Option<HandsToken>,
+                #[serde(default)]
+                llm_token: Option<LlmToken>,
             }
             let pending = self.pending().await.map_err(|error| error.to_string())?;
             let Some(record) = pending
@@ -442,6 +467,7 @@ impl Turns for OneLog {
                 request_id: record.request_id,
                 token: metadata.tool_token,
                 hands_token: metadata.hands_token,
+                llm_token: metadata.llm_token,
             }))
         })
     }
@@ -874,6 +900,7 @@ pub(crate) mod tests {
                 expires_at: now_secs() + 60,
             }),
             hands_token: None,
+            llm_token: None,
         })));
         let output = execute_on_nanocode(&code_mode, running, None, "return 7").await;
         assert!(output.success);
@@ -923,6 +950,7 @@ pub(crate) mod tests {
                 request_id: "exe_2".into(),
                 token: None,
                 hands_token: None,
+                llm_token: None,
             })),
         ] {
             let output = execute_on_nanocode(&code_mode, Arc::new(turns), None, "1").await;
@@ -1018,6 +1046,7 @@ pub(crate) mod tests {
                 expires_at: now_secs() + 600,
             }),
             hands_token: Some(tests::hands_token("prn_ok", now_secs() + 600)),
+            llm_token: None,
         })));
         let thread = hands.thread("thread-1", Arc::clone(&turns));
 

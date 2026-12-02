@@ -26,6 +26,10 @@ use nanocode::{
     turnlog::{LogHost, MemoryLog, OneLog, Policy, SqlLog},
 };
 use nanocode_agent_config::configuration::{AgentResult, RuntimeRequest};
+use nanocode_http::{
+    layer::{BoxFuture, Error as HttpLayerError, Layer, Next, Request, Response},
+    types::{HeaderName, HeaderValue},
+};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -85,6 +89,9 @@ pub enum Command {
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
+        /// The turn's verified LLM gateway token (`aud = "centaur-llm"`),
+        /// forwarded on outbound model requests.
+        llm_token: Option<codemode::LlmToken>,
         reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
     },
     Interrupt {
@@ -230,6 +237,7 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                llm_token,
                 reply,
             } => {
                 let outcome = self
@@ -240,6 +248,7 @@ impl Brain {
                         steer,
                         tool_token,
                         hands_token,
+                        llm_token,
                     )
                     .await;
                 let _ = reply.send(outcome);
@@ -289,6 +298,7 @@ impl Brain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit(
         self: &Arc<Self>,
         thread_ref: &ThreadRef,
@@ -297,6 +307,7 @@ impl Brain {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        llm_token: Option<codemode::LlmToken>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| SubmitError::BadRequest(error.to_string()))?;
@@ -324,6 +335,7 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                llm_token,
             )
             .await?;
         thread.drive();
@@ -424,14 +436,23 @@ impl Brain {
         }
         let tools = tools.build()?;
         let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
+        let turn_headers = TurnHeaderLayer {
+            thread_key: thread_key.to_owned(),
+            log: Arc::clone(&log),
+        };
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
         let runtime = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
                 Arc::clone(&instructions),
+                turn_headers.clone(),
             )?)
-            .harness(claude(self.anthropic_base_url.as_deref(), instructions))
+            .harness(claude(
+                self.anthropic_base_url.as_deref(),
+                instructions,
+                turn_headers,
+            ))
             .tools(tools)
             .without_cua()
             .runner_management(false)
@@ -479,6 +500,7 @@ impl Brain {
 }
 
 impl Thread {
+    #[allow(clippy::too_many_arguments)]
     async fn submit(
         &self,
         request_id: &str,
@@ -487,6 +509,7 @@ impl Thread {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        llm_token: Option<codemode::LlmToken>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
@@ -499,6 +522,9 @@ impl Thread {
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);
+        }
+        if let Some(token) = llm_token {
+            metadata["llm_token"] = json!(token);
         }
         let submission = Submission {
             request_id: request_id.to_owned(),
@@ -717,14 +743,64 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
     }
 }
 
+/// Attaches per-turn Centaur identity headers to every outbound LLM HTTP
+/// request made by `centaur-brain` (both OpenAI Responses and Anthropic
+/// Messages):
+///
+/// - `x-centaur-thread`: the thread key;
+/// - `x-centaur-turn-token`: the running turn's signed `centaur-llm` JWT;
+/// - `x-centaur-principal`: the verified principal from that token.
+#[derive(Clone)]
+struct TurnHeaderLayer {
+    thread_key: String,
+    log: Arc<dyn codemode::Turns>,
+}
+
+impl Layer for TurnHeaderLayer {
+    fn send<'a>(
+        &'a self,
+        mut request: Request,
+        next: Next<'a>,
+    ) -> BoxFuture<'a, Result<Response, HttpLayerError>> {
+        Box::pin(async move {
+            if let Ok(value) = HeaderValue::from_str(&self.thread_key) {
+                request
+                    .headers
+                    .insert(HeaderName::from_static("x-centaur-thread"), value);
+            }
+            if let Ok(Some(running)) = self.log.running().await
+                && let Some(llm_token) = running.llm_token.filter(codemode::LlmToken::live)
+            {
+                if let Ok(mut value) = HeaderValue::from_str(&llm_token.token) {
+                    value.set_sensitive(true);
+                    request
+                        .headers
+                        .insert(HeaderName::from_static("x-centaur-turn-token"), value);
+                }
+                if let Ok(value) = HeaderValue::from_str(&llm_token.principal) {
+                    request
+                        .headers
+                        .insert(HeaderName::from_static("x-centaur-principal"), value);
+                }
+            }
+            next.send(request).await
+        })
+    }
+}
+
 /// HTTPS SSE: the WebSocket transport does not follow a regional
 /// `OPENAI_BASE_URL`. The thread's instructions follow nanocode's base system
 /// prompt as its additional (developer) instructions.
-fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness, Error> {
+fn openai(
+    base_url: Option<&str>,
+    instructions: Arc<str>,
+    turn_headers: TurnHeaderLayer,
+) -> Result<CodexHarness, Error> {
     let key = std::env::var("OPENAI_API_KEY").unwrap_or_else(|_| "OPENAI_API_KEY".to_owned());
     let mut builder = OpenAi::builder(key)
         .transport(nanocode::oai::transport::ResponsesTransport::Https)
-        .websocket_warmup(false);
+        .websocket_warmup(false)
+        .http_layer(turn_headers);
     if let Some(base_url) = base_url {
         builder = builder.api_base_url(base_url.trim_end_matches('/'));
     }
@@ -827,13 +903,18 @@ impl RuntimeBackend for DirectClaudeHarness {
 /// follow the base system prompt. That replaces the environment nanocode
 /// would derive from the process's working directory, which the brain's
 /// agents cannot reach anyway.
-fn claude(base_url: Option<&str>, instructions: Arc<str>) -> DirectClaudeHarness {
+fn claude(
+    base_url: Option<&str>,
+    instructions: Arc<str>,
+    turn_headers: TurnHeaderLayer,
+) -> DirectClaudeHarness {
     let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
     let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
         url.trim_end_matches('/')
     });
     DirectClaudeHarness {
-        client: ClaudeClient::with_api_key(format!("{base}/messages"), key),
+        client: ClaudeClient::with_api_key(format!("{base}/messages"), key)
+            .with_http_layer(turn_headers),
         instructions,
     }
 }
