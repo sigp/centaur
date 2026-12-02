@@ -42,6 +42,7 @@ const DEFAULT_MATCH_HEADERS: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct ToolDiscoveryConfig {
     pub tool_dirs: Option<String>,
+    pub connector_dirs: Option<String>,
     pub public_tool_dirs: Option<String>,
     pub tools_path: Option<PathBuf>,
     pub tools_overlay_path: Option<PathBuf>,
@@ -122,12 +123,31 @@ impl ToolDiscoveryConfig {
             .map(|value| split_tool_dirs(&value))
             .unwrap_or_default()
     }
+
+    pub fn resolve_connector_dirs(&self) -> Vec<PathBuf> {
+        self.connector_dirs
+            .as_deref()
+            .and_then(|value| clean_optional_str(Some(value)))
+            .map(|value| split_tool_dirs(&value))
+            .unwrap_or_default()
+    }
 }
 
 pub fn discover_tool_proxy_fragment(
     tool_dirs: &[PathBuf],
 ) -> Result<DiscoveredToolProxyFragment, ToolDiscoveryError> {
-    let tools = collect_plugin_metadata(tool_dirs)?.tools;
+    discover_tool_proxy_fragment_with_connectors(tool_dirs, &[])
+}
+
+/// Discover iron-proxy secrets from legacy `tools/*/pyproject.toml` trees and
+/// Code Mode `connectors/*/connector.toml` trees. A `connector.toml` with no
+/// declared secrets is ignored so it never clobbers a matching `tools/` manifest.
+pub fn discover_tool_proxy_fragment_with_connectors(
+    tool_dirs: &[PathBuf],
+    connector_dirs: &[PathBuf],
+) -> Result<DiscoveredToolProxyFragment, ToolDiscoveryError> {
+    let mut tools = collect_plugin_metadata(tool_dirs)?.tools;
+    merge_connector_metadata(connector_dirs, &mut tools)?;
     let mut secrets = Vec::new();
     for tool in &tools {
         secrets.extend(tool.secrets.iter().cloned());
@@ -136,6 +156,7 @@ pub fn discover_tool_proxy_fragment(
     let fragment = fragment_from_secrets(secrets)?;
     info!(
         tool_dirs = ?tool_dirs,
+        connector_dirs = ?connector_dirs,
         tool_count = tools.len(),
         secret_count,
         "discovered api-rs tool proxy secrets"
@@ -378,6 +399,58 @@ fn collect_plugin_metadata(
         personas,
         overlay_chain,
     })
+}
+
+fn merge_connector_metadata(
+    connector_dirs: &[PathBuf],
+    tools: &mut Vec<LoadedToolMeta>,
+) -> Result<(), ToolDiscoveryError> {
+    for base_dir in connector_dirs {
+        if !base_dir.exists() {
+            continue;
+        }
+        let mut children = read_dirs_sorted(base_dir)?;
+        children.retain(|path| is_visible_dir(path));
+        for connector_dir in children {
+            let manifest_path = connector_dir.join("connector.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let contents =
+                fs::read_to_string(&manifest_path).map_err(|source| ToolDiscoveryError::Read {
+                    path: manifest_path.clone(),
+                    source,
+                })?;
+            let manifest = match parse_toml(&manifest_path, &contents) {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    warn!(
+                        connector_dir = ?connector_dir,
+                        error = %error,
+                        "api-rs connector.toml parse failed"
+                    );
+                    continue;
+                }
+            };
+            let Some(meta) = load_tool_meta(base_dir, &connector_dir, &manifest)? else {
+                continue;
+            };
+            if meta.secrets.is_empty() {
+                continue;
+            }
+            if let Some(prev_pos) = tools.iter().position(|tool| tool.name == meta.name) {
+                warn!(
+                    tool = %meta.name,
+                    by_dir = ?base_dir,
+                    "api-rs connector secret metadata shadowed previous entry"
+                );
+                tools[prev_pos] = meta;
+            } else {
+                tools.push(meta);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn candidate_tool_dirs(base_dir: &Path) -> Result<Vec<PathBuf>, ToolDiscoveryError> {
@@ -1934,6 +2007,72 @@ secrets = [
         let placeholders =
             centaur_iron_proxy::placeholder_env(std::slice::from_ref(&discovered.fragment));
         assert!(placeholders.is_empty());
+
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn discovers_secrets_from_connector_toml_without_clobbering_tools() {
+        let temp = temp_dir("connector-secrets");
+        let tools_dir = temp.join("tools");
+        let common_connectors = temp.join("common/connectors");
+        let team_connectors = temp.join("team/connectors");
+
+        // Legacy tool declares SLIPWAY_TOKEN; connector.toml has only description.
+        write_tool(
+            &tools_dir.join("slipway"),
+            r#"
+[tool.centaur]
+secrets = [{type = "http", name = "SLIPWAY_TOKEN", match_headers = ["Authorization"], hosts = ["slipway.internal"]}]
+"#,
+        );
+        fs::create_dir_all(common_connectors.join("slipway")).unwrap();
+        fs::write(
+            common_connectors.join("slipway/connector.toml"),
+            "description = \"Slipway\"\n",
+        )
+        .unwrap();
+
+        // Code Mode-only connector declares its secret directly in connector.toml.
+        fs::create_dir_all(common_connectors.join("custom_api")).unwrap();
+        fs::write(
+            common_connectors.join("custom_api/connector.toml"),
+            r#"
+description = "Custom API"
+secrets = [{type = "http", name = "CUSTOM_API_KEY", match_headers = ["Authorization"], hosts = ["api.common.test"]}]
+"#,
+        )
+        .unwrap();
+
+        // Later overlay connector shadows earlier connector secret.
+        fs::create_dir_all(team_connectors.join("custom_api")).unwrap();
+        fs::write(
+            team_connectors.join("custom_api/connector.toml"),
+            r#"
+description = "Team Custom API"
+secrets = [{type = "http", name = "TEAM_CUSTOM_API_KEY", match_headers = ["Authorization"], hosts = ["api.team.test"]}]
+"#,
+        )
+        .unwrap();
+
+        let discovered = discover_tool_proxy_fragment_with_connectors(
+            &[tools_dir],
+            &[common_connectors, team_connectors],
+        )
+        .unwrap();
+
+        assert_eq!(discovered.tool_count, 2);
+        assert_eq!(discovered.secret_count, 2);
+        let ids: BTreeSet<String> = discovered.fragment.transforms[0]
+            .config
+            .secrets
+            .iter()
+            .filter_map(|s| s.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            BTreeSet::from(["SLIPWAY_TOKEN".to_owned(), "TEAM_CUSTOM_API_KEY".to_owned()])
+        );
 
         let _ = fs::remove_dir_all(temp);
     }

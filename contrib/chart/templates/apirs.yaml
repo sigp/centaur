@@ -17,6 +17,8 @@
 {{- $overlaySources := include "centaur.overlaySources" . | fromJsonArray -}}
 {{- $toolSources := list -}}
 {{- $publicToolSources := list -}}
+{{- $connectorDirs := list -}}
+{{- $overlayPromptPaths := list -}}
 {{- $sandboxWorkflowDirList := list -}}
 {{- $skillDirs := list -}}
 {{- $publicSkillDirs := list -}}
@@ -32,6 +34,16 @@
 {{- $toolSources = append $toolSources $toolSource -}}
 {{- if eq $visibility "public" -}}
 {{- $publicToolSources = append $publicToolSources $toolSource -}}
+{{- end -}}
+{{- end -}}
+{{- with (get $source "connectorsSubdir") -}}
+{{- if $.Values.repoCache.enabled -}}
+{{- $connectorDirs = append $connectorDirs (printf "%s/%s/%s" $.Values.repoCache.hostPath $repo .) -}}
+{{- end -}}
+{{- end -}}
+{{- with (get $source "promptPath") -}}
+{{- if $.Values.repoCache.enabled -}}
+{{- $overlayPromptPaths = append $overlayPromptPaths (printf "%s/%s/%s" $.Values.repoCache.hostPath $repo .) -}}
 {{- end -}}
 {{- end -}}
 {{- with (get $source "workflowsSubdir") -}}
@@ -369,9 +381,21 @@ spec:
               value: info
             - name: TOOL_DIRS
               value: {{ join ":" $toolDirs | quote }}
+{{- if and (gt (len $connectorDirs) 0) (not (hasKey .Values.apiRs.extraEnv "CONNECTOR_DIRS")) }}
+            - name: CONNECTOR_DIRS
+              value: {{ join ":" $connectorDirs | quote }}
+{{- end }}
 {{- if gt (len $publicToolDirs) 0 }}
             - name: KUBERNETES_PUBLIC_TOOL_DIRS
               value: {{ join ":" $publicToolDirs | quote }}
+{{- end }}
+{{- if and .Values.overlay.systemPrompt (not (hasKey .Values.apiRs.extraEnv "CENTAUR_BRAIN_OVERLAY_PROMPT")) }}
+            - name: CENTAUR_BRAIN_OVERLAY_PROMPT
+              value: {{ .Values.overlay.systemPrompt | trim | quote }}
+{{- end }}
+{{- if and (gt (len $overlayPromptPaths) 0) (not (hasKey .Values.apiRs.extraEnv "CENTAUR_BRAIN_OVERLAY_PROMPT_PATHS")) }}
+            - name: CENTAUR_BRAIN_OVERLAY_PROMPT_PATHS
+              value: {{ join ":" $overlayPromptPaths | quote }}
 {{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "WORKFLOW_DISCOVERY_URL") }}
             - name: WORKFLOW_DISCOVERY_URL

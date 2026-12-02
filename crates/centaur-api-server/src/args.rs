@@ -14,7 +14,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use centaur_api_server::{
     ConsoleSessionConfig, DiscoveredToolProxyFragment, HandsRuntime, SandboxRuntime,
-    ToolDiscoveryConfig, discover_persona_registry, discover_tool_proxy_fragment,
+    ToolDiscoveryConfig, discover_persona_registry,
+    discover_tool_proxy_fragment_with_connectors,
 };
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
 use centaur_hands::{
@@ -111,6 +112,28 @@ impl Args {
     /// Base URL of the out-of-sandbox `nanocode` brain, when configured.
     pub(crate) fn brain_url(&self) -> Option<String> {
         self.sandbox.brain_url()
+    }
+
+    /// Deployment-level inline overlay prompt (`overlay.systemPrompt`) composed
+    /// into `nanocode` brain turns alongside Console settings.
+    pub(crate) fn brain_overlay_prompt(&self) -> Option<String> {
+        clean_optional_value(self.sandbox.brain_overlay_prompt.as_deref())
+    }
+
+    /// Ordered repo-cache overlay `SYSTEM_PROMPT.md` paths read live on each
+    /// `nanocode` brain turn.
+    pub(crate) fn brain_overlay_prompt_paths(&self) -> Vec<PathBuf> {
+        self.sandbox
+            .brain_overlay_prompt_paths
+            .as_deref()
+            .map(|raw| {
+                raw.split(':')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The `nanocode` brain client, when `CENTAUR_BRAIN_URL` is configured.
@@ -1212,6 +1235,17 @@ struct SandboxArgs {
     /// the brain instead of a sandbox; when unset, creating one is rejected.
     #[arg(long = "brain-url", env = "CENTAUR_BRAIN_URL")]
     brain_url: Option<String>,
+    /// Inline overlay system prompt (`overlay.systemPrompt`) for `nanocode`
+    /// brain turns.
+    #[arg(long = "brain-overlay-prompt", env = "CENTAUR_BRAIN_OVERLAY_PROMPT")]
+    brain_overlay_prompt: Option<String>,
+    /// Colon-separated repo-cache paths to overlay `SYSTEM_PROMPT.md` files
+    /// read live on each `nanocode` brain turn.
+    #[arg(
+        long = "brain-overlay-prompt-paths",
+        env = "CENTAUR_BRAIN_OVERLAY_PROMPT_PATHS"
+    )]
+    brain_overlay_prompt_paths: Option<String>,
     #[arg(long = "centaur-default-persona", env = "CENTAUR_DEFAULT_PERSONA")]
     default_persona: Option<String>,
     #[arg(
@@ -2063,7 +2097,9 @@ impl SandboxArgs {
         &self,
     ) -> Result<Option<DiscoveredToolProxyFragment>, ServerError> {
         let tool_dirs = self.tool_proxy_dirs()?;
-        let discovered = discover_tool_proxy_fragment(&tool_dirs)?;
+        let connector_dirs = self.tools.resolve_connector_dirs();
+        let discovered =
+            discover_tool_proxy_fragment_with_connectors(&tool_dirs, &connector_dirs)?;
         if discovered.secret_count == 0 {
             return Ok(None);
         }
@@ -2234,6 +2270,8 @@ fn should_retry_iron_control_register(error: &RegisterError) -> bool {
 struct ToolDiscoveryArgs {
     #[arg(long = "tool-dirs", env = "TOOL_DIRS")]
     tool_dirs: Option<String>,
+    #[arg(long = "connector-dirs", env = "CONNECTOR_DIRS")]
+    connector_dirs: Option<String>,
     #[arg(long = "public-tool-dirs", env = "KUBERNETES_PUBLIC_TOOL_DIRS")]
     public_tool_dirs: Option<String>,
     #[arg(long = "tools-path", env = "TOOLS_PATH")]
@@ -2250,6 +2288,7 @@ impl ToolDiscoveryArgs {
     fn resolve_tool_dirs(&self) -> Result<Vec<PathBuf>, ServerError> {
         Ok(ToolDiscoveryConfig {
             tool_dirs: self.tool_dirs.clone(),
+            connector_dirs: self.connector_dirs.clone(),
             public_tool_dirs: self.public_tool_dirs.clone(),
             tools_path: self.tools_path.clone(),
             tools_overlay_path: self.tools_overlay_path.clone(),
@@ -2259,9 +2298,23 @@ impl ToolDiscoveryArgs {
         .resolve_tool_dirs()?)
     }
 
+    fn resolve_connector_dirs(&self) -> Vec<PathBuf> {
+        ToolDiscoveryConfig {
+            tool_dirs: self.tool_dirs.clone(),
+            connector_dirs: self.connector_dirs.clone(),
+            public_tool_dirs: self.public_tool_dirs.clone(),
+            tools_path: self.tools_path.clone(),
+            tools_overlay_path: self.tools_overlay_path.clone(),
+            plugins_dir: self.plugins_dir.clone(),
+            tools_config: self.tools_config.clone(),
+        }
+        .resolve_connector_dirs()
+    }
+
     fn resolve_public_tool_dirs(&self) -> Vec<PathBuf> {
         ToolDiscoveryConfig {
             tool_dirs: self.tool_dirs.clone(),
+            connector_dirs: self.connector_dirs.clone(),
             public_tool_dirs: self.public_tool_dirs.clone(),
             tools_path: self.tools_path.clone(),
             tools_overlay_path: self.tools_overlay_path.clone(),

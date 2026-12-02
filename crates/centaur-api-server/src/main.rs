@@ -1,6 +1,8 @@
 mod activity_summary;
 mod args;
 
+use std::path::PathBuf;
+
 use centaur_api_server::{
     ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
     spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
@@ -157,31 +159,97 @@ async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) 
     }
 }
 
-/// The custom system prompt set on the Console's System Settings page, which
-/// `nanocode` turns apply.
-struct ConsoleSystemPrompt(sqlx::PgPool);
+/// The custom system prompt for `nanocode` brain turns: deployment inline
+/// overlay prompt (`overlay.systemPrompt`), any mounted overlay repo
+/// `SYSTEM_PROMPT.md` files (read live so `repo-cache` syncs apply without a
+/// restart), and the Console's System Settings prompt when configured.
+struct BrainSystemPromptSource {
+    console_db: Option<sqlx::PgPool>,
+    overlay_prompt: Option<String>,
+    overlay_prompt_paths: Vec<PathBuf>,
+}
+
+impl BrainSystemPromptSource {
+    fn into_source(self) -> Option<std::sync::Arc<dyn SystemPromptSource>> {
+        if self.console_db.is_none()
+            && self.overlay_prompt.is_none()
+            && self.overlay_prompt_paths.is_empty()
+        {
+            return None;
+        }
+        Some(std::sync::Arc::new(self))
+    }
+}
 
 #[async_trait::async_trait]
-impl SystemPromptSource for ConsoleSystemPrompt {
+impl SystemPromptSource for BrainSystemPromptSource {
     async fn system_prompt(&self) -> Result<Option<String>, String> {
-        centaur_console_db::areas::admin::system_prompt(&self.0)
-            .await
-            .map_err(|error| error.to_string())
+        let mut parts = Vec::new();
+        if let Some(prompt) = self
+            .overlay_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+        {
+            parts.push(prompt.to_owned());
+        }
+        for path in &self.overlay_prompt_paths {
+            match tokio::fs::read_to_string(path).await {
+                Ok(contents) => {
+                    let trimmed = contents.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    warn!(
+                        path = %path.display(),
+                        %error,
+                        "failed to read overlay SYSTEM_PROMPT.md for brain turn; skipping"
+                    );
+                }
+            }
+        }
+        if let Some(pool) = &self.console_db {
+            match centaur_console_db::areas::admin::system_prompt(pool).await {
+                Ok(Some(prompt)) if !prompt.trim().is_empty() => {
+                    parts.push(prompt.trim().to_owned());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if parts.is_empty() {
+                        return Err(error.to_string());
+                    }
+                    warn!(
+                        %error,
+                        "reading Console system prompt failed; keeping overlay prompts"
+                    );
+                }
+            }
+        }
+        Ok((!parts.is_empty()).then(|| parts.join("\n\n---\n\n")))
     }
 
     async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
-        centaur_console_db::areas::bots::find_bot_runtime_by_slug(&self.0, bot_slug)
+        let Some(pool) = &self.console_db else {
+            return Ok(None);
+        };
+        centaur_console_db::areas::bots::find_bot_runtime_by_slug(pool, bot_slug)
             .await
             .map(|bot| bot.and_then(|b| b.system_prompt))
             .map_err(|error| error.to_string())
     }
 
     async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+        let Some(pool) = &self.console_db else {
+            return Ok(Vec::new());
+        };
         // The sandbox skill API refuses a principal it cannot decode.
         let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {
             return Ok(Vec::new());
         };
-        centaur_console_db::areas::automation::prompt_skills(&self.0, principal_id)
+        centaur_console_db::areas::automation::prompt_skills(pool, principal_id)
             .await
             .map(|skills| {
                 skills
@@ -228,9 +296,14 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
                 std::sync::Arc::new(hands.clone()) as std::sync::Arc<dyn HandReleaser>
             }),
         )
-        .with_system_prompt_source(args.console_db().map(|pool| {
-            std::sync::Arc::new(ConsoleSystemPrompt(pool)) as std::sync::Arc<dyn SystemPromptSource>
-        }))
+        .with_system_prompt_source(
+            BrainSystemPromptSource {
+                console_db: args.console_db(),
+                overlay_prompt: args.brain_overlay_prompt(),
+                overlay_prompt_paths: args.brain_overlay_prompt_paths(),
+            }
+            .into_source(),
+        )
         .with_session_principal_admission(args.session_principal_admission())
         .with_openai_session_title_generator_from_env();
     runtime = runtime.with_personas(args.persona_registry()?);
@@ -374,4 +447,43 @@ pub(crate) enum ServerError {
     MissingIronProxyCaSecret,
     #[error("{0}")]
     UnsupportedConfig(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn brain_system_prompt_composes_overlay_and_reads_repo_prompts_live() {
+        let dir = std::env::temp_dir().join(format!("centaur-brain-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let common = dir.join("common.md");
+        let missing = dir.join("missing.md");
+        let team = dir.join("team.md");
+        std::fs::write(&common, "  Common guidance. \n").unwrap();
+        std::fs::write(&team, "Team v1.").unwrap();
+
+        let source = BrainSystemPromptSource {
+            console_db: None,
+            overlay_prompt: Some("Deployment overlay.".to_owned()),
+            overlay_prompt_paths: vec![common.clone(), missing, team.clone()],
+        };
+
+        let first = source.system_prompt().await.unwrap().unwrap();
+        assert_eq!(
+            first,
+            "Deployment overlay.\n\n---\n\nCommon guidance.\n\n---\n\nTeam v1."
+        );
+
+        // Live repo-cache update is picked up on the next turn without restart.
+        std::fs::write(&team, "Team v2.").unwrap();
+        let second = source.system_prompt().await.unwrap().unwrap();
+        assert_eq!(
+            second,
+            "Deployment overlay.\n\n---\n\nCommon guidance.\n\n---\n\nTeam v2."
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

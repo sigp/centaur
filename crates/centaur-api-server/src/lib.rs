@@ -31,6 +31,7 @@ pub use slack_proxy::spawn_slack_channel_catalog_refresh;
 pub use tool_discovery::{
     DiscoveredToolProxyFragment, ToolDiscoveryConfig, ToolDiscoveryError,
     discover_persona_registry, discover_tool_proxy_fragment,
+    discover_tool_proxy_fragment_with_connectors,
 };
 
 #[doc(hidden)]

@@ -203,7 +203,11 @@ runtime, so the defaults are safe for repos that only carry some surfaces.
 {{- else -}}
 {{- $_ := set $source "connectorsSubdir" "connectors" -}}
 {{- end -}}
+{{- if hasKey . "promptPath" -}}
 {{- with .promptPath }}{{- $_ := set $source "promptPath" . -}}{{- end -}}
+{{- else -}}
+{{- $_ := set $source "promptPath" "services/sandbox/SYSTEM_PROMPT.md" -}}
+{{- end -}}
 {{- with .personasSubdir }}{{- $_ := set $source "personasSubdir" . -}}{{- end -}}
 {{- $sources = append $sources $source -}}
 {{- end -}}
