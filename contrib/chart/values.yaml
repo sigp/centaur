@@ -1227,6 +1227,10 @@ discordbot:
 # needs a Mattermost bot account + token (MATTERMOST_BOT_TOKEN in the infra secret), serverUrl and a
 # team allowlist. Always exactly one replica (singleton websocket session).
 mattermostbot:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, an in-cluster HTTPS model gateway CA). Stored in a
+  # ConfigMap, never private keys.
+  extraCaCertificates: ""
   enabled: false
   image:
     repository: centaur-mattermostbot
@@ -1527,6 +1531,10 @@ networkPolicy:
   # machine API when hands.allowDirectPublicEgress is false). Same shape as
   # ironProxyEgress.
   handsEgress: []
+  # In-cluster destinations mattermostbot may reach (for example an in-cluster
+  # HTTPS model gateway used by the proactivity classifier). Same shape as
+  # ironProxyEgress.
+  mattermostbotEgress: []
   ingressControllerNamespaces:
     - kube-system
   # Port the kubernetes.default ClusterIP forwards to for the API server. The

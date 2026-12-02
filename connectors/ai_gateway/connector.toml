@@ -1,0 +1,5 @@
+description = "AI Gateway: check this team's LLM spend, budget usage, per-user and per-model cost breakdowns, and available model catalog"
+
+# No declared secrets. Behind iron-proxy, the AI_GATEWAY_TOKEN placeholder in
+# the Authorization header is replaced with this team's gateway token on the
+# configured AI_GATEWAY_URL host via llmGateway.

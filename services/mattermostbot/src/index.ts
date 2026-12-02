@@ -331,11 +331,13 @@ export function createMattermostbot(
   const scheduleProactiveMessage = (
     thread: Thread<MattermostbotThreadState>,
     message: ChatMessage,
+    fromSubscribed = false,
   ): void => {
     if (!options.proactivity) return;
     backgroundWaitUntil(
       handleProactiveMessage(thread, message, {
         executionLimiter,
+        fromSubscribed,
         options,
         reactions,
         state,
@@ -1118,6 +1120,7 @@ function createDefaultState(
 type ProactiveScheduler = (
   thread: Thread<MattermostbotThreadState>,
   message: ChatMessage,
+  fromSubscribed?: boolean,
 ) => void;
 
 type PendingProactiveMessage = {
@@ -1146,7 +1149,7 @@ async function handleUnmentionedMessage(
     });
     return;
   }
-  schedule(thread, message);
+  schedule(thread, message, true);
 }
 
 async function markProactiveMention(
@@ -1874,12 +1877,14 @@ async function handleProactiveMessage(
   message: ChatMessage,
   input: {
     executionLimiter: TeamExecutionLimiter;
+    fromSubscribed?: boolean;
     options: MattermostbotOptions;
     reactions: ReactionController;
     state: StateAdapter;
   },
 ): Promise<void> {
   const { options, state } = input;
+  const fromSubscribed = input.fromSubscribed === true;
   const proactivity = options.proactivity;
   if (!proactivity) return;
   const rules = resolveProactivityRules(proactivity.rules, thread.id);
@@ -1892,7 +1897,7 @@ async function handleProactiveMessage(
     });
   };
   let threadState = (await thread.state) ?? {};
-  let skipReason = proactiveSkipReason(rules, threadState, message);
+  let skipReason = proactiveSkipReason(rules, threadState, message, fromSubscribed);
   if (skipReason) {
     record(`skip_${skipReason}`);
     return;
@@ -1933,7 +1938,7 @@ async function handleProactiveMessage(
       record("skip_forwarded");
       return;
     }
-    skipReason = proactiveSkipReason(rules, threadState, message);
+    skipReason = proactiveSkipReason(rules, threadState, message, fromSubscribed);
     if (skipReason) {
       record(`skip_${skipReason}`);
       return;
@@ -1941,7 +1946,7 @@ async function handleProactiveMessage(
     burstIds = new Set(earlierBurstIds);
   }
 
-  const layers = proactiveLayers(rules, threadState);
+  const layers = proactiveLayers(rules, threadState, fromSubscribed);
   const earlier = isMattermostThreadReply(message)
     ? await proactiveThreadHistory(thread, message)
     : [];
@@ -1982,7 +1987,10 @@ async function handleProactiveMessage(
   });
   if (!respondingLayer) {
     const failure = decisions.find((decision) => decision.status === "rejected");
-    record(failure ? "error" : "decline");
+    record(
+      failure ? "error" : "decline",
+      failure ? { error: errorMessage(failure.reason) } : {},
+    );
     return;
   }
   const rulesDecision = decisions[layers.indexOf("rules")];
@@ -1997,7 +2005,12 @@ async function handleProactiveMessage(
   }
   try {
     const lateState = (await thread.state) ?? {};
-    const lateSkipReason = proactiveSkipReason(rules, lateState, message);
+    const lateSkipReason = proactiveSkipReason(
+      rules,
+      lateState,
+      message,
+      fromSubscribed,
+    );
     if (lateSkipReason) {
       record(`skip_${lateSkipReason}`);
       return;
@@ -2035,9 +2048,15 @@ function proactiveTrace(
 function proactiveLayers(
   rules: ProactivityRule[] | undefined,
   state: MattermostbotThreadState,
+  fromSubscribed = false,
 ): ProactiveLayer[] {
   const layers: ProactiveLayer[] = [];
-  if (state.proactiveEligible === true) layers.push("mentioned");
+  if (
+    state.proactiveEligible === true ||
+    (fromSubscribed && state.proactiveEligible !== false)
+  ) {
+    layers.push("mentioned");
+  }
   if (rules !== undefined && state.proactiveEligible !== false) {
     layers.push("rules");
   }
@@ -2048,8 +2067,11 @@ function proactiveSkipReason(
   rules: ProactivityRule[] | undefined,
   state: MattermostbotThreadState,
   message: ChatMessage,
+  fromSubscribed = false,
 ): string | undefined {
-  if (proactiveLayers(rules, state).length === 0) return "not_eligible";
+  if (proactiveLayers(rules, state, fromSubscribed).length === 0) {
+    return "not_eligible";
+  }
   if (!message.text.trim()) return "empty";
   return undefined;
 }

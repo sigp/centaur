@@ -2399,7 +2399,8 @@ impl SessionRuntime {
             .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
-        let llm_token = self.brain_llm_token(thread_key, session, &request_id);
+        let llm_token =
+            self.brain_llm_token(thread_key, session, &request_id, input.metadata.as_ref());
         let system_prompt = self
             .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
             .await?;
@@ -2617,11 +2618,15 @@ impl SessionRuntime {
 
     /// The LLM gateway turn token (`aud = "centaur-llm"`), forwarded by
     /// `centaur-brain` as `X-Centaur-Turn-Token` on outbound model requests.
+    /// Carries the requesting chat user's name/id (when present in turn
+    /// metadata) so the model gateway can attribute spend per user without
+    /// changing `sub` (the session's Console principal).
     fn brain_llm_token(
         &self,
         thread_key: &ThreadKey,
         session: &Session,
         execution_id: &str,
+        metadata: Option<&Value>,
     ) -> Option<String> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2631,7 +2636,7 @@ impl SessionRuntime {
             .filter(|principal| !principal.is_empty())?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
-            requester: None,
+            requester: llm_requester_from_metadata(metadata),
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
@@ -8017,6 +8022,26 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
             .as_deref(),
         Some("png" | "jpg" | "jpeg" | "gif" | "webp")
     )
+}
+
+/// Extract a sanitized human requester label (e.g. Mattermost username) from
+/// turn execute metadata for per-user LLM gateway spend attribution.
+fn llm_requester_from_metadata(metadata: Option<&Value>) -> Option<String> {
+    let meta = metadata?.as_object()?;
+    let raw = meta
+        .get("user_name")
+        .and_then(Value::as_str)
+        .or_else(|| meta.get("user_id").and_then(Value::as_str))?;
+    let trimmed = raw.trim().trim_start_matches('@');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !c.is_ascii_control())
+        .take(128)
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 /// A `nanocode` input line is one blocks-protocol JSON object, exactly what

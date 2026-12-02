@@ -256,10 +256,12 @@ fn verified_hands_token(
 
 fn verified_llm_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<LlmToken> {
     let (token, claims) = verified(&state.llm_verifier, "LLM gateway", thread_key, token)?;
+    let principal = claims.principal().to_owned();
     Some(LlmToken {
         token,
         expires_at: claims.exp,
-        principal: claims.principal().to_owned(),
+        principal,
+        requester: claims.requester,
     })
 }
 
@@ -1482,7 +1484,15 @@ mod tests {
         use axum::{extract::State as Shared, http::HeaderMap, response::IntoResponse};
 
         type Captured = std::sync::Arc<
-            std::sync::Mutex<Vec<(String, Option<String>, Option<String>, Option<String>)>>,
+            std::sync::Mutex<
+                Vec<(
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                )>,
+            >,
         >;
 
         async fn record(headers: &HeaderMap, path: &str, captured: &Captured) {
@@ -1497,6 +1507,7 @@ mod tests {
                 get("x-centaur-thread"),
                 get("x-centaur-turn-token"),
                 get("x-centaur-principal"),
+                get("x-gateway-principal"),
             ));
         }
 
@@ -1583,18 +1594,19 @@ mod tests {
         let executor = serve(vec![], &executor_seen).await;
         let brain = brain_with(&model_url, &executor, None).await;
 
-        for (thread, model, expected_path, expected_reply) in [
-            ("slipway:task:oai", "luna", "/responses", "ok-oai"),
+        for (thread, model, requester, expected_path, expected_reply) in [
+            ("slipway:task:oai", "luna", None, "/responses", "ok-oai"),
             (
                 "slipway:task:claude",
                 "claude-haiku-5-5",
+                Some("max"),
                 "/messages",
                 "ok-claude",
             ),
         ] {
             let grant = TurnGrant {
                 principal: "slipway-target-demo".into(),
-                requester: None,
+                requester: requester.map(str::to_owned),
                 thread_key: thread.into(),
                 execution_id: "exe_hdr".into(),
                 tools: ToolPolicy::default(),
@@ -1623,6 +1635,7 @@ mod tests {
             assert_eq!(last.1.as_deref(), Some(thread));
             assert_eq!(last.2.as_deref(), Some(llm_token.as_str()));
             assert_eq!(last.3.as_deref(), Some("slipway-target-demo"));
+            assert_eq!(last.4.as_deref(), requester);
         }
     }
 }

@@ -57,6 +57,9 @@ spec:
   template:
     metadata:
       annotations:
+{{- if .Values.mattermostbot.extraCaCertificates }}
+        checksum/extra-ca-certificates: {{ .Values.mattermostbot.extraCaCertificates | sha256sum }}
+{{- end }}
         checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" . }}
 {{- if $proactivityRules }}
         checksum/proactivity-rules: {{ dict "default" $proactivity.defaultRules "channels" $proactivity.channelRules | toJson | sha256sum }}
@@ -78,6 +81,10 @@ spec:
           image: {{ printf "%s:%s" .Values.mattermostbot.image.repository .Values.mattermostbot.image.tag | quote }}
           imagePullPolicy: {{ .Values.mattermostbot.image.pullPolicy }}
           env:
+{{- if .Values.mattermostbot.extraCaCertificates }}
+            - name: NODE_EXTRA_CA_CERTS
+              value: /etc/centaur/ca/extra-ca-certificates.pem
+{{- end }}
             - name: PORT
               value: "3001"
             - name: CENTAUR_API_URL
@@ -193,7 +200,11 @@ spec:
 {{- end }}
 {{- range $name, $value := .Values.mattermostbot.extraEnv }}
             - name: {{ $name }}
+{{- if kindIs "map" $value }}
+{{ toYaml $value | nindent 14 }}
+{{- else }}
               value: {{ $value | quote }}
+{{- end }}
 {{- end }}
           ports:
             - containerPort: 3001
@@ -220,15 +231,41 @@ spec:
             runAsGroup: 1000
           resources:
 {{ toYaml .Values.mattermostbot.resources | nindent 12 }}
-{{- if $proactivityRules }}
+{{- if or $proactivityRules .Values.mattermostbot.extraCaCertificates }}
           volumeMounts:
+{{- if .Values.mattermostbot.extraCaCertificates }}
+            - name: extra-ca-certificates
+              mountPath: /etc/centaur/ca
+              readOnly: true
+{{- end }}
+{{- if $proactivityRules }}
             - name: proactivity-rules
               mountPath: /etc/mattermostbot/proactivity-rules
               readOnly: true
+{{- end }}
       volumes:
+{{- if .Values.mattermostbot.extraCaCertificates }}
+        - name: extra-ca-certificates
+          configMap:
+            name: {{ include "centaur.componentName" (dict "root" . "component" "mattermostbot-ca") }}
+{{- end }}
+{{- if $proactivityRules }}
         - name: proactivity-rules
           configMap:
             name: {{ include "centaur.componentName" (dict "root" . "component" "mattermostbot") }}-proactivity-rules
+{{- end }}
+{{- end }}
+{{- if .Values.mattermostbot.extraCaCertificates }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "centaur.componentName" (dict "root" . "component" "mattermostbot-ca") }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "mattermostbot") | nindent 4 }}
+data:
+  extra-ca-certificates.pem: |
+{{ .Values.mattermostbot.extraCaCertificates | indent 4 }}
 {{- end }}
 ---
 apiVersion: v1

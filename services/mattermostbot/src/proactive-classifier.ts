@@ -159,6 +159,128 @@ export function createOpenAiProactiveClassifier(
   };
 }
 
+/**
+ * Asks an OpenAI-compatible `/chat/completions` endpoint (such as sigp/ai-gateway)
+ * whether the bot should reply. Parses a strict JSON decision object and fails
+ * closed on malformed responses.
+ */
+export function createChatCompletionsProactiveClassifier(
+  options: OpenAiProactiveClassifierOptions,
+): ProactiveClassifier {
+  const completionsUrl = `${(options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "")}/chat/completions`;
+  const fetchFn = options.fetch ?? fetch;
+  return async (input, signal) => {
+    const rules = input.rules?.length ? input.rules : undefined;
+    const baseInstructions = rules
+      ? ruleMatchInstructions(input.botName, rules)
+      : proactiveDecisionInstructions(input.botName);
+    const outputContract = rules
+      ? `Reply with ONLY a single JSON object and no other text: {"matched_rule": <1-based rule number from 1 to ${rules.length}, or null if no rule matches>}.`
+      : 'Reply with ONLY a single JSON object and no other text: {"respond": true} or {"respond": false}.';
+
+    const response = await fetchFn(completionsUrl, {
+      body: JSON.stringify({
+        max_tokens: 256,
+        messages: [
+          {
+            content: `${baseInstructions}\n\n${outputContract}`,
+            role: "system",
+          },
+          { content: proactiveDecisionTranscript(input), role: "user" },
+        ],
+        model: options.model,
+      }),
+      headers: {
+        authorization: `Bearer ${options.apiKey}`,
+        "content-type": "application/json",
+        "x-gateway-principal": "mattermostbot-proactivity",
+        "x-gateway-source": "mattermostbot-proactivity",
+      },
+      method: "POST",
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(
+        `proactive classifier request failed with HTTP ${response.status} ${response.statusText}`,
+      );
+    }
+    const body: unknown = await response.json();
+    const rawContent = extractChatCompletionText(body);
+    if (!rawContent) {
+      throw new Error("proactive classifier response did not include message content");
+    }
+    const parsed = parseJsonObjectFromText(rawContent);
+    if (!parsed) {
+      throw new Error("proactive classifier response was not a JSON object");
+    }
+    if (!rules) {
+      if (typeof parsed.respond !== "boolean") {
+        throw new Error("proactive classifier JSON did not include a boolean respond field");
+      }
+      return {
+        probability: parsed.respond ? 1 : 0,
+        respond: parsed.respond,
+      };
+    }
+    const matched = parsed.matched_rule;
+    if (matched === null || matched === undefined || matched === false || matched === 0) {
+      return { probability: 0, respond: false };
+    }
+    if (
+      typeof matched === "number" &&
+      Number.isInteger(matched) &&
+      matched >= 1 &&
+      matched <= rules.length
+    ) {
+      return {
+        probability: 1,
+        respond: true,
+        rule: rules[matched - 1]!.name,
+      };
+    }
+    throw new Error(`proactive classifier returned invalid matched_rule: ${String(matched)}`);
+  };
+}
+
+function extractChatCompletionText(body: unknown): string | undefined {
+  if (!isJsonObject(body) || !Array.isArray(body.choices) || body.choices.length === 0) {
+    return undefined;
+  }
+  const choice = body.choices[0];
+  if (!isJsonObject(choice) || !isJsonObject(choice.message)) return undefined;
+  const content = choice.message.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts = content
+      .map((item) => (isJsonObject(item) && typeof item.text === "string" ? item.text : ""))
+      .filter(Boolean);
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+  return undefined;
+}
+
+function parseJsonObjectFromText(raw: string): Record<string, unknown> | undefined {
+  const cleaned = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/```(?:json)?\s*([\s\S]*?)```/gi, "$1")
+    .trim();
+  const candidates = [cleaned];
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start !== -1 && end > start) {
+    candidates.push(cleaned.slice(start, end + 1));
+  }
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (isJsonObject(parsed)) return parsed;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return undefined;
+}
+
 // Rule names are free text, so questions are named by position.
 function ruleQuestionName(index: number): string {
   return `rule_${index + 1}`;

@@ -891,6 +891,13 @@ impl Layer for TurnHeaderLayer {
                         .headers
                         .insert(HeaderName::from_static("x-centaur-principal"), value);
                 }
+                if let Some(requester) = llm_token.requester.as_deref()
+                    && let Ok(value) = HeaderValue::from_str(requester)
+                {
+                    request
+                        .headers
+                        .insert(HeaderName::from_static("x-gateway-principal"), value);
+                }
             }
             next.send(request).await
         })

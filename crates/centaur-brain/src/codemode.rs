@@ -399,6 +399,11 @@ pub struct LlmToken {
     pub token: String,
     pub expires_at: i64,
     pub principal: String,
+    /// Requesting human user label (e.g. Mattermost username) when supplied in
+    /// the turn token, forwarded as `X-Gateway-Principal` for per-user spend
+    /// attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
 }
 
 impl LlmToken {

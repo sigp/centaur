@@ -6,7 +6,10 @@ import {
   createFlagMessageOverridesStrategy,
   createOpenAiMessageOverridesStrategy,
 } from "./message-overrides-strategy";
-import { createOpenAiProactiveClassifier } from "./proactive-classifier";
+import {
+  createChatCompletionsProactiveClassifier,
+  createOpenAiProactiveClassifier,
+} from "./proactive-classifier";
 import { loadProactivityRules } from "./proactivity-rules";
 import { isHarnessEnabled, parseEnabledHarnesses } from "./overrides";
 
@@ -219,9 +222,26 @@ function createProactiveClassifier(
         model: stringEnv("MATTERMOSTBOT_PROACTIVITY_MODEL", "gpt-6-luna"),
       });
     }
+    case "chat_completions":
+    case "chat-completions": {
+      const apiKey =
+        optionalEnv("MATTERMOSTBOT_PROACTIVITY_OPENAI_API_KEY") ??
+        optionalEnv("AI_GATEWAY_TOKEN") ??
+        optionalEnv("OPENAI_API_KEY");
+      if (!apiKey) {
+        throw new Error(
+          "MATTERMOSTBOT_PROACTIVITY_OPENAI_API_KEY, AI_GATEWAY_TOKEN, or OPENAI_API_KEY is required for the chat_completions proactivity classifier",
+        );
+      }
+      return createChatCompletionsProactiveClassifier({
+        apiKey,
+        baseUrl: optionalEnv("MATTERMOSTBOT_PROACTIVITY_OPENAI_BASE_URL"),
+        model: stringEnv("MATTERMOSTBOT_PROACTIVITY_MODEL", "gpt-6-luna"),
+      });
+    }
     default:
       throw new Error(
-        `MATTERMOSTBOT_PROACTIVITY_CLASSIFIER must be "openai" (got "${backend}")`,
+        `MATTERMOSTBOT_PROACTIVITY_CLASSIFIER must be "openai" or "chat_completions" (got "${backend}")`,
       );
   }
 }
