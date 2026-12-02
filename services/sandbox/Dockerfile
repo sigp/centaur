@@ -4,25 +4,18 @@ FROM ubuntu:24.04 AS toolchain
 
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# Bump this pin to refresh the trust store even when the base image is cached.
-ARG CA_CERTIFICATES_VERSION=20261130ubuntu0.24.04.1
-
-# ── System packages (cached unless base image or package pins change) ─────────
+# ── System packages (cached unless base image changes) ───────────────────────
 RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
     printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-    openssh-client git curl wget ca-certificates=${CA_CERTIFICATES_VERSION} libnss3-tools gnupg lsb-release sudo \
+    openssh-client git curl wget ca-certificates libnss3-tools gnupg lsb-release sudo \
     build-essential pkg-config cmake ninja-build \
-    ffmpeg ghostscript dvisvgm file \
+    ffmpeg file \
     libssl-dev libclang-dev protobuf-compiler \
-    libcairo2-dev libpango1.0-dev \
     ripgrep fd-find jq tree tmux unzip xz-utils gettext-base vim \
     postgresql-client libpq-dev \
     python3 python3-pip python3-venv python3-dev \
-    texlive texlive-latex-base texlive-latex-extra \
-    texlive-latex-recommended texlive-fonts-recommended \
-    texlive-plain-generic texlive-science tipa cm-super \
     procps htop \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /usr/share/doc /usr/share/man /usr/share/info
@@ -144,7 +137,7 @@ RUN set -eux; \
       arm64) echo aarch64 ;; \
       *) echo unsupported-architecture >&2; exit 1 ;; \
     esac)"; \
-    curl -fsSL \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
       "https://github.com/nushell/nushell/releases/download/${NUSHELL_VERSION}/nu-${NUSHELL_VERSION}-${nu_arch}-unknown-linux-gnu.tar.gz" \
       -o /tmp/nu.tar.gz; \
     mkdir -p /tmp/nu; \
@@ -212,7 +205,6 @@ ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin
 
 ARG FOUNDRY_VERSION=v1.9.0
 ARG AMP_CLI_VERSION=0.0.1794945632-gf6a800
-ARG MANIM_VERSION=0.22.1
 ARG BUN_VERSION=bun-v1.4.4
 ARG OMP_VERSION=19.1.1
 
@@ -249,9 +241,6 @@ RUN set -eux; \
       "@oh-my-pi/pi-natives-${omp_platform}@${OMP_VERSION}"; \
     rm -rf "$HOME/.bun/install/cache"; \
     omp --version | grep -Fx "omp/${OMP_VERSION}"
-RUN --mount=type=cache,target=/home/agent/.cache/uv,uid=1001,gid=1001,sharing=locked \
-    uv tool install "manim==${MANIM_VERSION}" \
-    && manim --version
 RUN curl -L https://foundry.paradigm.xyz | bash \
     && /home/agent/.foundry/bin/foundryup --install ${FOUNDRY_VERSION} \
     && for bin in forge cast anvil chisel; do \

@@ -86,6 +86,10 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   the turn token as the tunnel's `Proxy-Authorization`, over clients built
   per token; iron-proxy applies that principal's credentials. `--ca-file`
   trusts iron-proxy's MITM CA.
+- Each `/v1/exec` cell receives its own ephemeral temporary directory as
+  `ctx.files` (deleted when the cell completes), so `@requires files`
+  connectors can chain within one cell without persisting or sharing files
+  across cells or principals.
 - When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
   `tools.hand.<name>(args)` namespace implemented in the Rust host. Each call
   POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
@@ -95,7 +99,7 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
 
 ## Packaging
 
-A dedicated slim image, built from `services/codemode/Dockerfile`, runs Code
+A dedicated slim image, built from the `codemode` target of `Dockerfile.rust`, runs Code
 Mode sandboxes and is configured by `codemode.image` /
 `CENTAUR_CODEMODE_IMAGE` (default `centaur-codemode:latest`). It
 contains only the `centaur-codemode` binary at
@@ -196,10 +200,12 @@ With `--files-dir`, connectors get `ctx.files`, rooted at that directory: in a
 Centaur sandbox, the agent's workspace. Without it `ctx.files` is `null`.
 Cells never get file access; they pass paths between tools.
 
-- `read`, `readText`, `write`, `stat`. Paths are relative to the root or
+- `read`, `readText`, `write`, `stat`, `pdfInfo`, `pdfText`. Paths are relative to the root or
   absolute inside it, and must stay inside it after symlinks resolve. Writes
   create parent directories and land atomically (temporary file, then
-  rename), so they never follow a symlink at the destination.
+  rename), so they never follow a symlink at the destination. `pdfInfo` and
+  `pdfText` run bounded `pdfinfo`/`pdftotext` (`poppler-utils`) subprocesses
+  on resolved files.
 - `download(url, path, init?)` streams a 2xx body to disk in the host, past the
   10 MiB response limit and without the bytes entering the realm. A non-2xx
   response saves nothing and returns the start of its body.

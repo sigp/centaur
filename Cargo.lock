@@ -545,6 +545,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "centaur-activity-summary"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "centaur-api-server"
 version = "0.1.0"
 dependencies = [
@@ -554,6 +563,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bcrypt",
+ "centaur-activity-summary",
  "centaur-codemode-protocol",
  "centaur-console-db",
  "centaur-hands",
@@ -611,6 +621,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "centaur-activity-summary",
  "centaur-codemode-protocol",
  "clap",
  "futures-util",
@@ -620,10 +631,12 @@ dependencies = [
  "nanocode-executor",
  "nanocode-http",
  "nanocode-store-sql",
+ "nanocode-types-core",
  "reqwest",
  "serde",
  "serde_json",
  "sqlx",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -644,6 +657,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "libc",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

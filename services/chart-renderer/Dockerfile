@@ -9,6 +9,7 @@ RUN case "$TARGETARCH" in \
     esac && \
     archive="sccache-v${SCCACHE_VERSION}-${archive_arch}-unknown-linux-musl.tar.gz" && \
     curl --fail --location --silent --show-error \
+      --retry 5 --retry-delay 2 --retry-all-errors \
       --output "/tmp/${archive}" \
       "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${archive}" && \
     echo "${checksum}  /tmp/${archive}" | sha256sum --check - && \
@@ -20,26 +21,33 @@ ENV CARGO_INCREMENTAL=0 \
     RUSTC_WRAPPER=/usr/local/bin/sccache \
     SCCACHE_DIR=/var/cache/sccache
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
-COPY crates/ crates/
+COPY crates/centaur-chart-renderer/ crates/centaur-chart-renderer/
 ARG RUST_BUILD_PROFILE=release
-RUN --mount=type=cache,id=token-broker-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=token-broker-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=token-broker-sccache-${TARGETARCH},target=/var/cache/sccache,sharing=locked \
+RUN --mount=type=cache,id=chart-renderer-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=chart-renderer-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=chart-renderer-sccache-${TARGETARCH},target=/var/cache/sccache,sharing=locked \
     case "$RUST_BUILD_PROFILE" in \
-      release) cargo build --release --locked -p centaur-token-broker && cp target/release/centaur-token-broker /usr/local/bin/centaur-token-broker ;; \
-      debug|dev) cargo build --locked -p centaur-token-broker && cp target/debug/centaur-token-broker /usr/local/bin/centaur-token-broker ;; \
+      release) cargo build --release --locked --manifest-path crates/centaur-chart-renderer/Cargo.toml && cp crates/centaur-chart-renderer/target/release/centaur-chart-renderer /usr/local/bin/centaur-chart-renderer ;; \
+      debug|dev) cargo build --locked --manifest-path crates/centaur-chart-renderer/Cargo.toml && cp crates/centaur-chart-renderer/target/debug/centaur-chart-renderer /usr/local/bin/centaur-chart-renderer ;; \
       *) echo "unsupported RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" >&2; exit 2 ;; \
     esac && \
     sccache --show-stats
 
 FROM debian:bookworm-slim
-RUN --mount=type=cache,id=token-broker-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=token-broker-apt-lib,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=chart-renderer-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=chart-renderer-apt-lib,target=/var/lib/apt,sharing=locked \
     printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
-    && apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      fontconfig \
+      fonts-dejavu-core \
+    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /usr/local/bin/centaur-token-broker /usr/local/bin/centaur-token-broker
-USER 65532:65532
+RUN groupadd --gid 1001 agent \
+    && useradd --uid 1001 --gid 1001 --create-home --home-dir /home/agent --shell /bin/bash agent
+COPY --from=builder /usr/local/bin/centaur-chart-renderer /usr/local/bin/centaur-chart-renderer
+ENV BIND_ADDR=0.0.0.0:8080 \
+    RUST_MIN_STACK=16777216
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/centaur-token-broker"]
+USER agent
+ENTRYPOINT ["centaur-chart-renderer"]

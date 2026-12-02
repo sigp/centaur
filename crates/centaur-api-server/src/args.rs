@@ -2644,6 +2644,19 @@ struct IronProxyArgs {
         env = "KUBERNETES_IRON_PROXY_EXTRA_CA_CERT"
     )]
     extra_ca_cert: Option<String>,
+    /// In-cluster chart-renderer API URL that per-sandbox proxies may reach.
+    #[arg(
+        long = "kubernetes-iron-proxy-chart-renderer-url",
+        env = "KUBERNETES_IRON_PROXY_CHART_RENDERER_URL"
+    )]
+    chart_renderer_url: Option<String>,
+    /// Pod labels for the chart-renderer service.
+    #[arg(
+        long = "kubernetes-iron-proxy-chart-renderer-pod-label-selector",
+        env = "KUBERNETES_IRON_PROXY_CHART_RENDERER_POD_LABEL_SELECTOR",
+        value_parser = parse_label_selector_arg
+    )]
+    chart_renderer_pod_label_selector: Option<BTreeMap<String, String>>,
 }
 
 impl IronProxyArgs {
@@ -2726,6 +2739,15 @@ impl IronProxyArgs {
             .filter(|labels| !labels.is_empty())
         {
             config.company_context_pod_labels = labels.clone();
+        }
+        config.chart_renderer_url =
+            non_empty(self.chart_renderer_url.as_deref()).map(ToOwned::to_owned);
+        if let Some(labels) = self
+            .chart_renderer_pod_label_selector
+            .as_ref()
+            .filter(|labels| !labels.is_empty())
+        {
+            config.chart_renderer_pod_labels = labels.clone();
         }
         Ok(config)
     }

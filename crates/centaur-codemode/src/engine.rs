@@ -20,7 +20,7 @@
 //!    including the work connectors do.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -41,6 +41,7 @@ use rquickjs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -120,6 +121,10 @@ pub struct ExecRequest {
     /// Set only by the authenticated executor, never from an unauthenticated body.
     #[serde(skip)]
     pub hand: Option<HandTarget>,
+    /// Per-cell files root, in place of the engine's `--files-dir` (used by
+    /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
+    #[serde(skip)]
+    pub files: Option<Files>,
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -376,7 +381,7 @@ impl Engine {
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
             hand: request.hand.clone(),
-            files: self.files.clone(),
+            files: request.files.clone().or_else(|| self.files.clone()),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(started + CELL_TIMEOUT),
@@ -893,37 +898,101 @@ impl Cell {
         }
     }
 
-    /// Join body parts, reading file parts through the files capability.
+    /// Join body parts, streaming file parts from disk without buffering them
+    /// in memory. Returns `(content_length, body)`.
     async fn request_body(
         &self,
         call: usize,
         parts: Option<Vec<BodyPart>>,
-    ) -> std::result::Result<Option<Vec<u8>>, String> {
+    ) -> std::result::Result<Option<(u64, reqwest::Body)>, String> {
+        const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+        enum StreamPart {
+            Bytes(Vec<u8>),
+            File(tokio::fs::File, u64),
+        }
+
         let Some(parts) = parts else {
             return Ok(None);
         };
-        let mut body = Vec::new();
+        let has_files = parts.iter().any(|part| matches!(part, BodyPart::File(_)));
+        if !has_files {
+            let mut body = Vec::new();
+            for part in parts {
+                if let BodyPart::Bytes(bytes) = part {
+                    if body.len().saturating_add(bytes.len()) > MAX_FILE_BYTES {
+                        return Err(format!(
+                            "request body is over the {MAX_FILE_BYTES}-byte limit"
+                        ));
+                    }
+                    body.extend_from_slice(&bytes);
+                }
+            }
+            let len = body.len() as u64;
+            return Ok(Some((len, reqwest::Body::from(body))));
+        }
+
+        let mut total: u64 = 0;
+        let mut queue = VecDeque::with_capacity(parts.len());
         for part in parts {
             match part {
-                BodyPart::Bytes(bytes) => body.extend_from_slice(&bytes),
+                BodyPart::Bytes(bytes) => {
+                    total = total.saturating_add(bytes.len() as u64);
+                    if !bytes.is_empty() {
+                        queue.push_back(StreamPart::Bytes(bytes));
+                    }
+                }
                 BodyPart::File(path) => {
                     let files = self.files.as_ref().ok_or_else(|| {
                         "a { file } body part needs the files capability (--files-dir)".to_owned()
                     })?;
-                    let result = files.read(&path).await;
+                    let result = files.open(&path).await;
                     self.record_file(call, "upload", &path, result.as_ref().map(|(info, _)| info));
-                    let (_, data) =
-                        result.map_err(|error| format!("files.read({path:?}): {error:#}"))?;
-                    body.extend_from_slice(&data);
+                    let (info, file) =
+                        result.map_err(|error| format!("files.open({path:?}): {error:#}"))?;
+                    total = total.saturating_add(info.bytes);
+                    if info.bytes > 0 {
+                        queue.push_back(StreamPart::File(file, info.bytes));
+                    }
                 }
             }
-            if body.len() > MAX_FILE_BYTES {
+            if total > MAX_FILE_BYTES as u64 {
                 return Err(format!(
                     "request body is over the {MAX_FILE_BYTES}-byte limit"
                 ));
             }
         }
-        Ok(Some(body))
+
+        let stream = futures_util::stream::try_unfold(queue, |mut queue| async move {
+            loop {
+                match queue.pop_front() {
+                    None => return Ok(None),
+                    Some(StreamPart::Bytes(bytes)) => {
+                        return Ok(Some((bytes, queue)));
+                    }
+                    Some(StreamPart::File(mut file, remaining)) => {
+                        if remaining == 0 {
+                            continue;
+                        }
+                        let to_read = (remaining as usize).min(STREAM_CHUNK_BYTES);
+                        let mut buf = vec![0u8; to_read];
+                        let n = file.read(&mut buf).await?;
+                        if n == 0 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file truncated during upload",
+                            ));
+                        }
+                        buf.truncate(n);
+                        let left = remaining - n as u64;
+                        if left > 0 {
+                            queue.push_front(StreamPart::File(file, left));
+                        }
+                        return Ok(Some((buf, queue)));
+                    }
+                }
+            }
+        });
+        Ok(Some((total, reqwest::Body::wrap_stream(stream))))
     }
 
     /// The `invoke` host function: record, check policy, run, record.
@@ -1665,6 +1734,8 @@ fn connector_host<'js>(
         )?,
     )?;
     let download_cell = cell.clone();
+    let download_files = files.clone();
+    let download_deadline = deadline.clone();
     host.set(
         "filesDownload",
         Function::new(
@@ -1677,8 +1748,8 @@ fn connector_host<'js>(
                       headers: String,
                       timeout_ms: f64,
                       body: Opt<Value<'js>>| {
-                    let (cell, files) = (download_cell.clone(), files.clone());
-                    let timeout = cell.request_timeout(&deadline, timeout_ms);
+                    let (cell, files) = (download_cell.clone(), download_files.clone());
+                    let timeout = cell.request_timeout(&download_deadline, timeout_ms);
                     let parts = body_parts(body.0);
                     async move {
                         let parts =
@@ -1723,7 +1794,104 @@ fn connector_host<'js>(
             ),
         )?,
     )?;
+    let pdf_info_cell = cell.clone();
+    let pdf_info_files = files.clone();
+    let pdf_info_deadline = deadline.clone();
+    host.set(
+        "filesPdfInfo",
+        Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, path: String| {
+                let (cell, files, deadline) = (
+                    pdf_info_cell.clone(),
+                    pdf_info_files.clone(),
+                    pdf_info_deadline.clone(),
+                );
+                async move {
+                    let remaining = deadline
+                        .get()
+                        .saturating_duration_since(Instant::now())
+                        .min(crate::pdf::MAX_PDF_TIMEOUT);
+                    let result = crate::pdf::info(&files, &path, remaining).await;
+                    cell.record_file(
+                        call,
+                        "pdf_info",
+                        &path,
+                        result.as_ref().map(|(info, _)| info),
+                    );
+                    let (_, parsed) = result.map_err(|error| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!("files.pdfInfo({path:?}): {error:#}"),
+                        )
+                    })?;
+                    serde_json::to_string(&parsed).map_err(|error| {
+                        Exception::throw_message(&ctx, &format!("serializing pdfInfo: {error}"))
+                    })
+                }
+            }),
+        )?,
+    )?;
+    let pdf_text_cell = cell.clone();
+    host.set(
+        "filesPdfText",
+        Function::new(
+            ctx.clone(),
+            Async(
+                move |ctx: Ctx<'js>,
+                      path: String,
+                      first_page: Option<f64>,
+                      last_page: Option<f64>,
+                      layout: bool| {
+                    let (cell, files, deadline) =
+                        (pdf_text_cell.clone(), files.clone(), deadline.clone());
+                    async move {
+                        let first_page = parse_page_arg("first_page", first_page)
+                            .map_err(|message| Exception::throw_type(&ctx, &message))?;
+                        let last_page = parse_page_arg("last_page", last_page)
+                            .map_err(|message| Exception::throw_type(&ctx, &message))?;
+                        let remaining = deadline
+                            .get()
+                            .saturating_duration_since(Instant::now())
+                            .min(crate::pdf::MAX_PDF_TIMEOUT);
+                        let options = crate::pdf::ExtractOptions {
+                            first_page,
+                            last_page,
+                            layout,
+                        };
+                        let result =
+                            crate::pdf::extract_text(&files, &path, options, remaining).await;
+                        cell.record_file(
+                            call,
+                            "pdf_text",
+                            &path,
+                            result.as_ref().map(|(info, _)| info),
+                        );
+                        let (_, extracted) = result.map_err(|error| {
+                            Exception::throw_message(
+                                &ctx,
+                                &format!("files.pdfText({path:?}): {error:#}"),
+                            )
+                        })?;
+                        serde_json::to_string(&extracted).map_err(|error| {
+                            Exception::throw_message(&ctx, &format!("serializing pdfText: {error}"))
+                        })
+                    }
+                },
+            ),
+        )?,
+    )?;
     Ok(host)
+}
+
+fn parse_page_arg(name: &str, value: Option<f64>) -> Result<Option<u32>, String> {
+    let Some(n) = value else {
+        return Ok(None);
+    };
+    if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > u32::MAX as f64 {
+        return Err(format!("{name} must be a positive integer >= 1"));
+    }
+    Ok(Some(n as u32))
 }
 
 /// The websocket host functions of one connector call. Sockets are handles
@@ -1874,7 +2042,7 @@ async fn send(
     method: &str,
     headers: &str,
     timeout: Option<Duration>,
-    body: Option<Vec<u8>>,
+    body: Option<(u64, reqwest::Body)>,
 ) -> std::result::Result<reqwest::Response, String> {
     let parsed = reqwest::Url::parse(url).map_err(|error| format!("invalid URL: {error}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1884,11 +2052,17 @@ async fn send(
         .map_err(|_| format!("invalid HTTP method {method:?}"))?;
     let headers: BTreeMap<String, String> =
         serde_json::from_str(headers).map_err(|error| format!("invalid headers: {error}"))?;
+    let has_content_length = headers
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("content-length"));
     let mut request = http.request(method, parsed);
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    if let Some(body) = body {
+    if let Some((len, body)) = body {
+        if !has_content_length {
+            request = request.header(reqwest::header::CONTENT_LENGTH, len);
+        }
         request = request.body(body);
     }
     if let Some(timeout) = timeout {
@@ -2179,6 +2353,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                files: None,
             })
             .await
     }
@@ -2549,6 +2724,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                files: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -3014,6 +3190,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             egress: None,
             context: None,
             hand: None,
+            files: None,
         };
         let response = engine
             .exec(request(
@@ -3129,6 +3306,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: Some(broken_proxy),
                 context: None,
                 hand: Some(hand),
+                files: None,
             })
             .await;
         assert!(response.ok, "{response:?}");
@@ -3209,6 +3387,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     egress: None,
                     context: None,
                     hand: Some(hand),
+                    files: None,
                 })
                 .await
         });
