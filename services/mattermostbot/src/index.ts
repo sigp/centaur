@@ -23,9 +23,11 @@ import {
   encodeMattermostThreadKey,
   fetchMattermostChannel,
   isAllowedMattermostMessage,
+  isDirectMattermostBotMention,
   isMattermostAllowlistEmpty,
   isMattermostDirectMessagesEnabled,
   isMattermostTeamRecordAllowed,
+  resolveMattermostChannelType,
   resolveMattermostConversationName,
   resolveMattermostTeamAllowlist,
 } from "./mattermost-allowlist";
@@ -350,8 +352,18 @@ export function createMattermostbot(
     );
   };
 
+  const botUserName = options.userName ?? "centaur";
+
   chat.onNewMention(async (thread, message) => {
     if (!(await isAllowedMattermostMessage(message, options, logger))) return;
+    const channelType = await resolveMattermostChannelType(options, message.threadId);
+    if (!isDirectMattermostBotMention(message, botUserName, channelType)) {
+      logger.debug("mattermostbot_mention_ignored_non_direct", {
+        message_id: message.id,
+        thread_id: thread.id,
+      });
+      return;
+    }
     if (await handleStopCommand(thread, message, options)) return;
     await markProactiveMention(thread, message, options, state);
     await thread.subscribe();
@@ -366,7 +378,8 @@ export function createMattermostbot(
 
   chat.onSubscribedMessage(async (thread, message) => {
     if (!(await isAllowedMattermostMessage(message, options, logger))) return;
-    if (message.isMention !== true) {
+    const channelType = await resolveMattermostChannelType(options, message.threadId);
+    if (!isDirectMattermostBotMention(message, botUserName, channelType)) {
       await handleUnmentionedMessage(
         thread,
         message,
@@ -2200,6 +2213,23 @@ function scheduleExecutionRender(
         attempt += 1;
         await sleep(delayMs);
       }
+    } catch (error) {
+      const logger = options.logger ?? noopLogger;
+      mattermostbotMetrics.executionsFailed.inc({ reason: "render_error" });
+      logger.error("mattermostbot_render_failed", {
+        error: errorMessage(error),
+        message_id: message.id,
+        thread_id: thread.id,
+      });
+      const maxChars = Math.max(
+        1,
+        options.maxPostChars ?? DEFAULT_MAX_POST_CHARS,
+      );
+      const notice = `Centaur failed to post the reply: ${errorMessage(error)}`.slice(
+        0,
+        maxChars,
+      );
+      await thread.post(notice).catch(() => undefined);
     } finally {
       mattermostbotMetrics.activeLiveRenders.dec();
       await renderLease.release?.();

@@ -4,6 +4,7 @@ import {
   clearMattermostChannelCacheForTests,
   encodeMattermostThreadKey,
   isAllowedMattermostMessage,
+  isDirectMattermostBotMention,
   parseMattermostThreadKey,
   resolveMattermostTeamAllowlist,
   splitMattermostEnvList,
@@ -205,5 +206,57 @@ describe("Mattermost allowlist", () => {
         teamAllowlist: ["team-x", " team-y "],
       }),
     ).toEqual(["team-x", "team-y"]);
+  });
+
+  it("ignores broadcast-only mentions in channels while allowing explicit mentions and DMs", () => {
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: true, text: "Hey @all have a great day!", raw: { message: "Hey @all have a great day!" } },
+        "centaur-devops",
+        "O",
+      ),
+    ).toBe(false);
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: true, text: "@channel please check", raw: { message: "@channel please check" } },
+        "centaur-devops",
+        "P",
+      ),
+    ).toBe(false);
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: true, text: "@here quick update", raw: { message: "@here quick update" } },
+        "centaur-devops",
+        "O",
+      ),
+    ).toBe(false);
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: true, text: "@centaur-devops-extra hi", raw: { message: "@centaur-devops-extra hi" } },
+        "centaur-devops",
+        "O",
+      ),
+    ).toBe(false);
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: true, text: "Hey @all and @centaur-devops, check this", raw: { message: "Hey @all and @centaur-devops, check this" } },
+        "centaur-devops",
+        "O",
+      ),
+    ).toBe(true);
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: true, text: "hello without mention", raw: { message: "hello without mention" } },
+        "centaur-devops",
+        "D",
+      ),
+    ).toBe(true);
+    expect(
+      isDirectMattermostBotMention(
+        { isMention: false, text: "@centaur-devops hello", raw: { message: "@centaur-devops hello" } },
+        "centaur-devops",
+        "O",
+      ),
+    ).toBe(false);
   });
 });

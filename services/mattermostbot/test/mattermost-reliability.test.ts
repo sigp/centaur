@@ -55,13 +55,11 @@ function makePost(
   };
 }
 
-function nativeAssistantDelta(text: string, seq: number): string {
+function nativeAssistantDelta(text: string, _seq: number): string {
   return JSON.stringify({
-    protocol_version: 1,
-    request_id: "fake-execution",
-    seq,
-    type: "assistant.delta",
-    payload: { phase: "final_answer", text },
+    type: "item.agentMessage.delta",
+    itemId: "answer-1",
+    delta: text,
   });
 }
 
@@ -131,7 +129,9 @@ type Harness = {
   close(): void;
   /** Final text of every bot post, in post order. */
   botPostTexts(): string[];
-  sendPosted(post: MattermostPost): void;
+  /** When set, POST /api/v4/posts rejects messages longer than this limit with HTTP 400. */
+  maxServerPostChars: number | null;
+  sendPosted(post: MattermostPost, mentions?: string[]): void;
 };
 
 function newGate(): { promise: Promise<void>; release(): void } {
@@ -172,14 +172,16 @@ function startHarness(): Harness {
     hold: null,
     interrupts: [],
     executeHold: null,
+    maxServerPostChars: null,
     posts: [],
-    sendPosted: (post) => {
+    sendPosted: (post, mentions) => {
       stored.set(post.id, post);
       harness.sockets[0]?.send(
         JSON.stringify({
           event: "posted",
           data: {
             channel_type: harness.channelType,
+            ...(mentions ? { mentions: JSON.stringify(mentions) } : {}),
             post: JSON.stringify(post),
             sender_name: "alice",
           },
@@ -285,6 +287,18 @@ function startHarness(): Harness {
           const body = new ReadableStream<Uint8Array>({
             async start(controller) {
               let id = 1;
+              controller.enqueue(
+                encoder.encode(
+                  `id: ${id++}\nevent: session.output.line\ndata: ${JSON.stringify({
+                    type: "item.started",
+                    item: {
+                      id: "answer-1",
+                      type: "agentMessage",
+                      phase: "final_answer",
+                    },
+                  })}\n\n`,
+                ),
+              );
               for (const [index, chunk] of chunks.entries()) {
                 controller.enqueue(encoder.encode(sseOutputLine(id++, chunk)));
                 if (index === 0 && hold) await hold.promise;
@@ -390,10 +404,24 @@ function startHarness(): Harness {
       }
       if (url.pathname === "/api/v4/posts" && request.method === "POST") {
         const body = (await request.json()) as Record<string, unknown>;
+        const messageText = String(body.message ?? "");
+        if (
+          harness.maxServerPostChars !== null &&
+          messageText.length > harness.maxServerPostChars
+        ) {
+          return Response.json(
+            {
+              id: "model.post.is_valid.msg.app_error",
+              message: "Invalid or missing message in request body.",
+              status_code: 400,
+            },
+            { status: 400 },
+          );
+        }
         const created = {
           ...makePost(
             `reply-${nextReply++}`,
-            String(body.message ?? ""),
+            messageText,
             String(body.root_id ?? ""),
           ),
           user_id: BOT_ID,
@@ -1560,5 +1588,37 @@ describe("Mattermost proactive replies", () => {
     h.decisionResponses.push(respondDecision());
     h.sendPosted(makePost("after-resume", "continue now", ROOT_ID));
     await waitFor(() => h.executes.length === 3);
+  });
+
+  it("ignores @all/@channel/@here broadcast mentions without replying or calling api-rs", async () => {
+    harness = startHarness();
+    const h = harness;
+    h.createStatus = 403;
+    const state = createMemoryState();
+    await startBotAndConnect({ state });
+
+    h.sendPosted(makePost(ROOT_ID, "Hey @all have a great day!"), [BOT_ID]);
+    h.sendPosted(makePost("chan-ping", "@channel please note"), [BOT_ID]);
+    h.sendPosted(makePost("here-ping", "@here quick update"), [BOT_ID]);
+    await sleep(80);
+
+    expect(h.creates).toHaveLength(0);
+    expect(h.executes).toHaveLength(0);
+    expect(h.botPostTexts()).toEqual([]);
+  });
+
+  it("surfaces a short error notice when Mattermost rejects a reply post with HTTP 400", async () => {
+    harness = startHarness();
+    const h = harness;
+    h.answerChunks = ["x".repeat(500)];
+    h.maxServerPostChars = 200;
+    const state = createMemoryState();
+    await startBotAndConnect({ maxPostChars: 1000, state });
+
+    h.sendPosted(makePost(ROOT_ID, "@centaur long output"));
+    await waitFor(() => h.botPostTexts().length === 1);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+
+    expect(h.botPostTexts()[0]).toContain("Centaur failed to post the reply:");
   });
 });

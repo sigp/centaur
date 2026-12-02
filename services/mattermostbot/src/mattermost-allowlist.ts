@@ -207,6 +207,43 @@ export function isMattermostBotMessage(
   return props.from_bot === true || props.from_webhook === true;
 }
 
+/**
+ * Mattermost includes every channel member's user ID in `data.mentions` on
+ * broadcast keywords (`@all`, `@channel`, `@here`), so `chat-adapter-mattermost`
+ * marks `message.isMention = true` for every bot in the channel. In non-DM
+ * channels, require an explicit `@<botUserName>` mention in the post text.
+ */
+export function isDirectMattermostBotMention(
+  message: Pick<Message, "isMention" | "text" | "raw">,
+  botUserName: string,
+  channelType?: string,
+): boolean {
+  if (message.isMention !== true) return false;
+  if (channelType === "D") return true;
+  const raw = message.raw as MattermostPost | undefined;
+  const text =
+    (typeof raw?.message === "string" && raw.message) || message.text || "";
+  const normalized = botUserName.trim().replace(/^@+/, "");
+  if (!normalized) return false;
+  const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `(^|[\\s(\\[{"'.,:;!?])@${escaped}(?=$|[^A-Za-z0-9._-])`,
+    "i",
+  ).test(text);
+}
+
+export async function resolveMattermostChannelType(
+  options: MattermostbotOptions,
+  threadKey: string,
+): Promise<string | undefined> {
+  const channelId = parseMattermostThreadKey(threadKey).channelId;
+  if (!channelId) return undefined;
+  const channel = await fetchMattermostChannel(options, channelId).catch(
+    () => undefined,
+  );
+  return channel?.type;
+}
+
 export async function resolveMattermostConversationName(
   options: MattermostbotOptions,
   threadKey: string,

@@ -49,13 +49,11 @@ function post(id: string, channelId: string, message: string) {
   };
 }
 
-function nativeAssistantDelta(text: string, seq: number): string {
+function nativeAssistantDelta(text: string, _seq: number): string {
   return JSON.stringify({
-    protocol_version: 1,
-    request_id: "fake-execution",
-    seq,
-    type: "assistant.delta",
-    payload: { phase: "final_answer", text },
+    type: "item.agentMessage.delta",
+    itemId: "answer-1",
+    delta: text,
   });
 }
 
@@ -119,9 +117,10 @@ describe("Mattermost real adapter wiring", () => {
           }
           if (request.method === "GET" && suffix === "events") {
             const sse = [
-              `id: 1\nevent: session.output.line\ndata: ${nativeAssistantDelta("first", 1)}\n\n`,
-              `id: 2\nevent: session.output.line\ndata: ${nativeAssistantDelta(" streamed reply", 2)}\n\n`,
-              "id: 3\nevent: session.execution_completed\ndata: {}\n\n",
+              `id: 1\nevent: session.output.line\ndata: ${JSON.stringify({ type: "item.started", item: { id: "answer-1", type: "agentMessage", phase: "final_answer" } })}\n\n`,
+              `id: 2\nevent: session.output.line\ndata: ${nativeAssistantDelta("first", 2)}\n\n`,
+              `id: 3\nevent: session.output.line\ndata: ${nativeAssistantDelta(" streamed reply", 3)}\n\n`,
+              "id: 4\nevent: session.execution_completed\ndata: {}\n\n",
             ].join("");
             return new Response(sse, {
               headers: { "content-type": "text/event-stream" },
