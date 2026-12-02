@@ -570,6 +570,14 @@ repoCache:
     periodSeconds: 30
     timeoutSeconds: 5
     failureThreshold: 3
+  # DaemonSet rollout strategy (ignored when repoCache.storage.type is
+  # persistentVolumeClaim, which uses a Recreate Deployment). Cached repos stay
+  # intact on hostPath across pod restarts, so rolling all nodes in parallel is
+  # safe and avoids O(nodes) Helm upgrade latency.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "100%"
   nodeSelector: {}
   tolerations: []
   affinity: {}

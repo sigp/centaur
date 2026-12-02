@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -267,6 +270,80 @@ class RepoCacheSyncTest(unittest.TestCase):
             self.assertEqual(current_umask, 0o022)
         finally:
             os.umask(old_umask)
+
+    def test_run_forever_exits_promptly_on_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", *args],
+                    check=True,
+                    env=git_env,
+                    text=True,
+                    capture_output=True,
+                ).stdout.strip()
+
+            remote = root / "remotes" / "acme" / "docs.git"
+            git("init", "-q", "--bare", "-b", "main", str(remote))
+            git(
+                "config",
+                "--global",
+                f"url.file://{root / 'remotes'}/.insteadOf",
+                "https://github.com/",
+            )
+            work = root / "work"
+            git("clone", "-q", str(remote), str(work))
+            git("-C", str(work), "commit", "-q", "--allow-empty", "-m", "init")
+            git("-C", str(work), "push", "-q", "origin", "HEAD:main")
+
+            cache_dir = root / "cache"
+            script = Path(__file__).with_name("repo_cache_sync.py")
+            proc = subprocess.Popen(
+                [sys.executable, str(script)],
+                env={
+                    **git_env,
+                    "REPO_CACHE_DIR": str(cache_dir),
+                    "REPOSITORIES": "acme/docs",
+                    "REPOSITORY_VISIBILITIES": "acme/docs=public",
+                    "SYNC_INTERVAL_SECONDS": "60",
+                    "GITHUB_TOKEN_FILE": str(root / "missing-token"),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ready_file = cache_dir / ".repo-cache-ready"
+                deadline = time.monotonic() + 10.0
+                while not ready_file.exists():
+                    self.assertIsNone(proc.poll(), "repo_cache_sync exited before ready")
+                    self.assertLess(time.monotonic(), deadline, "timed out waiting for initial sync")
+                    time.sleep(0.05)
+
+                started = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                returncode = proc.wait(timeout=3.0)
+                elapsed = time.monotonic() - started
+                self.assertEqual(returncode, 0)
+                self.assertLess(elapsed, 2.0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

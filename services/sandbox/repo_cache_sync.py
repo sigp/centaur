@@ -7,10 +7,13 @@ from datetime import datetime, timezone
 import glob
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 REPOSITORY_VISIBILITIES = {"private", "public"}
@@ -86,6 +89,7 @@ class RepoCacheSync:
         self.github_token_file = github_token_file
         self.git_env: dict[str, str] | None = None
         self.ready_file = self.cache_dir / ".repo-cache-ready"
+        self._stop_requested = False
 
     def repository_visibility(self, repo: str) -> str:
         return _normalize_repository_visibility(self.repository_visibilities.get(repo))
@@ -399,28 +403,75 @@ class RepoCacheSync:
     def sync_once(self) -> bool:
         sync_ok = True
         for repo in self.repositories:
+            if self._stop_requested:
+                return sync_ok
             try:
                 self.sync_repo(repo)
             except Exception as exc:
                 print(f"Failed to sync {repo}: {exc}", file=sys.stderr, flush=True)
                 sync_ok = False
+        if self._stop_requested:
+            return sync_ok
         if sync_ok:
             self.write_ready()
         else:
             _remove_path(self.ready_file)
         return sync_ok
 
+    def _wait_interval(self, wake_fd: int) -> None:
+        deadline = time.monotonic() + self.sync_interval_seconds
+        while not self._stop_requested:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                ready, _, _ = select.select([wake_fd], [], [], remaining)
+            except InterruptedError:
+                continue
+            if ready:
+                try:
+                    os.read(wake_fd, 64)
+                except OSError:
+                    pass
+
     def run_forever(self) -> int:
         os.umask(0o022)
-        self.configure_git()
-        if not self.repositories:
-            print(
-                "No repositories configured for repo-cache", file=sys.stderr, flush=True
-            )
+        self._stop_requested = False
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        prev_handlers: dict[int, object] = {}
+        if threading.current_thread() is threading.main_thread():
+            def _handle_stop(_signum: int, _frame: object) -> None:
+                self._stop_requested = True
+                try:
+                    os.write(w_fd, b"\x01")
+                except OSError:
+                    pass
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_stop)
+        try:
+            self.configure_git()
+            if not self.repositories:
+                print(
+                    "No repositories configured for repo-cache",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return 0
+            while not self._stop_requested:
+                self.sync_once()
+                if self._stop_requested:
+                    break
+                self._wait_interval(r_fd)
             return 0
-        while True:
-            self.sync_once()
-            time.sleep(self.sync_interval_seconds)
+        finally:
+            for sig, prev in prev_handlers.items():
+                signal.signal(sig, prev)
+            os.close(r_fd)
+            os.close(w_fd)
 
 
 def main() -> int:

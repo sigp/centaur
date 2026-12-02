@@ -85,6 +85,14 @@ spec:
   replicas: 1
   strategy:
     type: Recreate
+{{- else if .Values.repoCache.updateStrategy }}
+  {{- $updateStrategyType := .Values.repoCache.updateStrategy.type | default "RollingUpdate" }}
+  updateStrategy:
+    type: {{ $updateStrategyType }}
+  {{- if and (eq $updateStrategyType "RollingUpdate") .Values.repoCache.updateStrategy.rollingUpdate }}
+    rollingUpdate:
+      {{- toYaml .Values.repoCache.updateStrategy.rollingUpdate | nindent 6 }}
+  {{- end }}
 {{- end }}
   selector:
     matchLabels:
