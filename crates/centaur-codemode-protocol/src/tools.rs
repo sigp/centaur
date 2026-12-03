@@ -175,8 +175,9 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
     ))
 }
 
-/// A cell response (`{ok, result?, error?, logs}`). A failed cell is an error
-/// result carrying its message, the failing tool, its stack and the logs.
+/// A cell response (`{ok, result?, error?, logs, calls?}`). A failed cell is an
+/// error result carrying its message, the failing tool, its stack, the logs,
+/// and a compact summary of the host-recorded tool calls.
 pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
     let response: ExecOutcome = serde_json::from_value(body)?;
     if response.ok {
@@ -185,13 +186,25 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
             None => "null".to_owned(),
         };
         append_logs(&mut text, &response.logs);
+        append_calls(&mut text, &response.calls);
+        let mut structured = json!({
+            "result": response.result,
+            "logs": response.logs,
+        });
+        if !response.calls.is_empty() {
+            structured["calls"] = json!(
+                response
+                    .calls
+                    .iter()
+                    .take(MAX_RENDERED_CALLS)
+                    .map(format_call_line)
+                    .collect::<Vec<_>>()
+            );
+        }
         return Ok(Rendered {
             text,
             is_error: false,
-            structured: Some(json!({
-                "result": response.result,
-                "logs": response.logs,
-            })),
+            structured: Some(structured),
         });
     }
     let failure = response.error.unwrap_or_default();
@@ -210,8 +223,13 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
         text.push_str(&format!("\n\n{extra}"));
     }
     append_logs(&mut text, &response.logs);
+    append_calls(&mut text, &response.calls);
     Ok(Rendered::error(text))
 }
+
+const MAX_RENDERED_CALLS: usize = 40;
+const MAX_RENDERED_SUBITEMS: usize = 3;
+const MAX_CALL_ERROR_CHARS: usize = 160;
 
 fn append_logs(text: &mut String, logs: &[String]) {
     if logs.is_empty() {
@@ -221,6 +239,129 @@ fn append_logs(text: &mut String, logs: &[String]) {
     text.push_str(&logs.join("\n"));
 }
 
+fn append_calls(text: &mut String, calls: &[ExecCall]) {
+    if calls.is_empty() {
+        return;
+    }
+    text.push_str("\n\ncalls:\n");
+    let mut lines: Vec<String> = calls
+        .iter()
+        .take(MAX_RENDERED_CALLS)
+        .map(|call| format!("- {}", format_call_line(call)))
+        .collect();
+    if calls.len() > MAX_RENDERED_CALLS {
+        lines.push(format!(
+            "- ... (+{} more calls)",
+            calls.len() - MAX_RENDERED_CALLS
+        ));
+    }
+    text.push_str(&lines.join("\n"));
+}
+
+fn format_call_line(call: &ExecCall) -> String {
+    let tool = if call.tool.trim().is_empty() {
+        "unknown"
+    } else {
+        call.tool.trim()
+    };
+    let status = if call.ok { "ok" } else { "err" };
+    let mut line = format!("{tool} {status} {}ms", call.ms);
+    if !call.requests.is_empty() {
+        let mut parts: Vec<String> = call
+            .requests
+            .iter()
+            .take(MAX_RENDERED_SUBITEMS)
+            .map(format_request)
+            .collect();
+        if call.requests.len() > MAX_RENDERED_SUBITEMS {
+            parts.push(format!("+{} more", call.requests.len() - MAX_RENDERED_SUBITEMS));
+        }
+        line.push_str(" [");
+        line.push_str(&parts.join(", "));
+        line.push(']');
+    }
+    if !call.files.is_empty() {
+        let mut parts: Vec<String> = call
+            .files
+            .iter()
+            .take(MAX_RENDERED_SUBITEMS)
+            .map(|f| format!("{} {}", f.op.trim(), f.path.trim()))
+            .collect();
+        if call.files.len() > MAX_RENDERED_SUBITEMS {
+            parts.push(format!("+{} more", call.files.len() - MAX_RENDERED_SUBITEMS));
+        }
+        line.push_str(" {");
+        line.push_str(&parts.join(", "));
+        line.push('}');
+    }
+    if let Some(error) = call
+        .error
+        .as_deref()
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+    {
+        line.push_str(": ");
+        line.push_str(&truncate_chars(&error, MAX_CALL_ERROR_CHARS));
+    }
+    line
+}
+
+fn format_request(req: &ExecRequestRecord) -> String {
+    let method = if req.method.trim().is_empty() {
+        "REQ"
+    } else {
+        req.method.trim()
+    };
+    let target = url_path(&req.url);
+    match (req.status, req.error.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(code), _) => format!("{method} {target} {code}"),
+        (None, Some(_)) => format!("{method} {target} err"),
+        (None, None) => format!("{method} {target}"),
+    }
+}
+
+fn url_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_scheme) = trimmed.split_once("://").map(|(_, rest)| rest) {
+        if let Some(idx) = after_scheme.find('/') {
+            let path = &after_scheme[idx..];
+            return path.split('?').next().unwrap_or(path);
+        }
+        return "/";
+    }
+    trimmed.split('?').next().unwrap_or(trimmed)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn deserialize_calls<'de, D>(deserializer: D) -> Result<Vec<ExecCall>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = <Option<Value> as serde::Deserialize>::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| serde_json::from_value::<ExecCall>(item.clone()).ok())
+        .collect())
+}
+
 #[derive(serde::Deserialize)]
 struct ExecOutcome {
     ok: bool,
@@ -228,6 +369,44 @@ struct ExecOutcome {
     error: Option<ExecFailure>,
     #[serde(default)]
     logs: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_calls")]
+    calls: Vec<ExecCall>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExecCall {
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    ms: u64,
+    #[serde(default)]
+    requests: Vec<ExecRequestRecord>,
+    #[serde(default)]
+    files: Vec<ExecFileRecord>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExecRequestRecord {
+    #[serde(default)]
+    method: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    status: Option<u16>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ExecFileRecord {
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    path: String,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -265,6 +444,62 @@ mod tests {
         .unwrap();
         assert!(failed.is_error);
         assert_eq!(failed.text, "boom\n\ntool: slack.channels");
+    }
+
+    #[test]
+    fn renders_short_step_log_for_calls() {
+        let ok = render_exec(json!({
+            "ok": true,
+            "result": {"count": 1},
+            "logs": [],
+            "calls": [
+                {
+                    "tool": "slipway.call",
+                    "ok": true,
+                    "ms": 113,
+                    "requests": [
+                        {"method": "POST", "url": "http://slipway.slipway.svc.cluster.local/api/v1/actions/code.list?foo=1", "status": 200, "ms": 110}
+                    ]
+                },
+                {
+                    "tool": "hand.exec",
+                    "ok": false,
+                    "ms": 42,
+                    "error": "command exited 1\nwith details",
+                    "requests": [],
+                    "files": [{"op": "read", "path": "out.txt"}]
+                }
+            ]
+        }))
+        .unwrap();
+        assert!(!ok.is_error);
+        assert_eq!(
+            ok.text,
+            "{\n  \"count\": 1\n}\n\ncalls:\n- slipway.call ok 113ms [POST /api/v1/actions/code.list 200]\n- hand.exec err 42ms {read out.txt}: command exited 1 with details"
+        );
+        assert_eq!(
+            ok.structured.unwrap()["calls"],
+            json!([
+                "slipway.call ok 113ms [POST /api/v1/actions/code.list 200]",
+                "hand.exec err 42ms {read out.txt}: command exited 1 with details"
+            ])
+        );
+
+        let failed = render_exec(json!({
+            "ok": false,
+            "error": {"message": "boom", "tool": "slipway.finding_file"},
+            "logs": [],
+            "calls": [
+                {"tool": "slipway.finding_file", "ok": false, "ms": 25, "error": "invalid severity", "requests": []}
+            ]
+        }))
+        .unwrap();
+        assert!(failed.is_error);
+        assert!(failed.text.ends_with("\n\ncalls:\n- slipway.finding_file err 25ms: invalid severity"));
+
+        // Tolerates legacy/mock numeric `calls` without failing deserialization.
+        let numeric = render_exec(json!({"ok": true, "result": 1, "logs": [], "calls": 3})).unwrap();
+        assert_eq!(numeric.text, "1");
     }
 
     #[test]

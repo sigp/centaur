@@ -614,11 +614,19 @@ impl ConsoleContext {
     }
 }
 
-/// The calling context for a turn the executor runs: the turn's thread, and
-/// the principal's Console permissions (or why they are missing).
-pub(crate) fn turn_context(console: Result<Json, String>, thread_key: &str) -> Json {
+/// The calling context for a turn the executor runs: the turn's thread, the
+/// cell's model tool-call id (when present), and the principal's Console
+/// permissions (or why they are missing).
+pub(crate) fn turn_context(
+    console: Result<Json, String>,
+    thread_key: &str,
+    cell_id: Option<&str>,
+) -> Json {
     let mut context = build_console_context(console, unix_now());
     context["thread_key"] = Json::from(thread_key);
+    if let Some(id) = cell_id.map(str::trim).filter(|id| !id.is_empty()) {
+        context["cell_id"] = Json::from(id);
+    }
     context
 }
 

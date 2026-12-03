@@ -28,10 +28,11 @@ export async function get(args: { url: string }, ctx: Ctx): Promise<{ status: nu
   return { status: res.status, body: await res.text() };
 }
 
-/** The calling context's thread and principal. */
-export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; principal: string | null; harness: string | null }> {
+/** The calling context's thread, cell id, and principal. */
+export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string | null; cell_id: string | null; principal: string | null; harness: string | null }> {
   return {
     thread_key: ctx.context?.thread_key ?? null,
+    cell_id: ctx.context?.cell_id ?? null,
     principal: ctx.context?.sandbox?.principal_id ?? null,
     harness: ctx.context?.harness ?? null,
   };
@@ -278,16 +279,26 @@ async fn the_turn_token_decides_policy_and_context() {
             blocklist: Some(vec!["other".to_owned()]),
         },
     );
-    let body = fx
-        .exec(
-            &token,
-            r#"return { tools: Object.keys(tools), context: await tools.demo.context({}) };"#,
+    let (status, body) = fx
+        .post(
+            "/v1/exec",
+            Some(&token),
+            json!({
+                "code": r#"return { tools: Object.keys(tools), context: await tools.demo.context({}) };"#,
+                "cell_id": "toolu_test_123",
+            }),
         )
         .await;
+    assert_eq!(status, 200, "{body}");
     assert_eq!(body["result"]["tools"], json!(["demo"]), "{body}");
     assert_eq!(
         body["result"]["context"],
-        json!({ "thread_key": "slack:T1:C1:prn_a", "principal": "prn_from_console", "harness": "codemode" })
+        json!({
+            "thread_key": "slack:T1:C1:prn_a",
+            "cell_id": "toolu_test_123",
+            "principal": "prn_from_console",
+            "harness": "codemode"
+        })
     );
     // Console permissions came through the proxy, with the turn's credential.
     assert!(

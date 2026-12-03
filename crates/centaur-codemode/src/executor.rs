@@ -250,7 +250,7 @@ async fn exec(
                 .into_response();
         }
     };
-    let context = state.context(&turn, &egress).await;
+    let context = state.context(&turn, &egress, &request.cell_id).await;
     let trace = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
@@ -345,7 +345,7 @@ impl AppState {
     /// permissions, fetched through iron-proxy (which applies the principal's
     /// credentials for Console) and reused for [`CONTEXT_TTL`]. A failed
     /// refresh keeps the last good permissions.
-    async fn context(&self, turn: &Turn, egress: &Egress) -> Value {
+    async fn context(&self, turn: &Turn, egress: &Egress, cell_id: &str) -> Value {
         let principal = &turn.claims.sub;
         let cached = self
             .contexts
@@ -368,7 +368,7 @@ impl AppState {
                 sandbox
             }
         };
-        turn_context(sandbox, &turn.claims.thread_key)
+        turn_context(sandbox, &turn.claims.thread_key, Some(cell_id))
     }
 
     async fn fetch_permissions(&self, egress: &Egress) -> Result<Value, String> {

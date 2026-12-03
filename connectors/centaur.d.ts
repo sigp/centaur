@@ -152,6 +152,8 @@ export interface SandboxPermissions {
 export interface CallingContext {
   version?: number;
   thread_key?: string | null;
+  /** The model tool-call id (`cell_id`) of the Code Mode program invoking this connector. */
+  cell_id?: string | null;
   harness?: string | null;
   persona?: string | null;
   /** `null` when Console could not be reached; `sandbox_error` says why. */
