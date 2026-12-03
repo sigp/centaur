@@ -9,7 +9,7 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
     --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
     printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-    openssh-client git curl wget ca-certificates libnss3-tools gnupg lsb-release sudo \
+    openssh-client git curl wget ca-certificates gnupg lsb-release sudo \
     build-essential pkg-config cmake ninja-build \
     ffmpeg file \
     libssl-dev libclang-dev protobuf-compiler \
@@ -359,7 +359,6 @@ COPY --link --chmod=755 services/sandbox/compose_system_prompt.py /usr/local/bin
 COPY --link --chmod=755 services/sandbox/repo_cache_sync.py /usr/local/bin/repo-cache-sync
 COPY --link --chmod=755 services/sandbox/repo_cache_watch.py /usr/local/bin/repo-cache-watch
 COPY --link --chmod=755 services/sandbox/configure_codex_models.py /usr/local/bin/configure-codex-models
-COPY --link --chmod=755 services/sandbox/configure_llm_gateway_omp.py /usr/local/bin/configure-llm-gateway-omp
 # Codex's generic base prompt (Apache-2.0, vendored from openai/codex
 # rust-v0.167.1 codex-rs/models-manager/prompt.md) for custom catalog models.
 COPY --link --chmod=644 services/sandbox/codex-base-instructions.md /etc/centaur/codex-base-instructions.md

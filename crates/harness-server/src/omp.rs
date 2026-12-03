@@ -31,10 +31,6 @@ use crate::{
 };
 
 const DEFAULT_THINKING_LEVEL: &str = "high";
-/// OMP's side-task model roles (skill-description compression, titles, plans).
-/// Unset, OMP picks Anthropic models for them, which fail on every session in
-/// a deployment without an Anthropic key.
-const SIDE_MODEL_ROLE_ENVS: [&str; 3] = ["PI_SMOL_MODEL", "PI_SLOW_MODEL", "PI_PLAN_MODEL"];
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK_BYTES: usize = 256 * 1024;
@@ -71,10 +67,6 @@ impl HarnessServer for OmpHarness {
         let bin = env::var("CENTAUR_OMP_BIN").unwrap_or_else(|_| "omp".to_string());
         let mut command = ProcessCommand::new(bin);
         command.args(["--mode", "rpc", "--no-ui"]);
-        // Settings a deployment layers over OMP's own config.yml.
-        if let Some(config) = env::var_os("CENTAUR_OMP_CONFIG").filter(|path| !path.is_empty()) {
-            command.arg("--config").arg(config);
-        }
         // harness-server reports this turn's telemetry; OMP would otherwise
         // export its own duplicate spans to the sandbox's OTLP endpoint.
         command.env("OTEL_SDK_DISABLED", "true");
@@ -86,11 +78,6 @@ impl HarnessServer for OmpHarness {
             && let Some(proxy) = env::var_os("HTTPS_PROXY").or_else(|| env::var_os("https_proxy"))
         {
             command.env("PI_PROXY_ANTHROPIC", proxy);
-        }
-        for (role, model) in
-            side_model_roles(&self.default_model(), |role| env::var_os(role).is_some())
-        {
-            command.env(role, model);
         }
         command
     }
@@ -134,7 +121,7 @@ impl HarnessServer for OmpHarness {
         // OMP resumes the session on its saved model, and refuses to when that
         // model is no longer available, so the turn's model goes in the same call.
         let mut open = json!({"sessionDir": dir});
-        if let Some((provider, model_id)) = resolve_model(&state.model) {
+        if let Some((provider, model_id)) = split_model(&state.model) {
             open["provider"] = json!(provider);
             open["modelId"] = json!(model_id);
         }
@@ -154,17 +141,9 @@ impl HarnessServer for OmpHarness {
         true
     }
 
-    /// OMP takes seconds to load, longer when several sandboxes start at once.
-    /// Nothing before open_session depends on the thread, and open_session
-    /// rereads the workspace AGENTS.md, so a prompt the first turn recomposes
-    /// still applies.
-    fn start_before_first_turn(&self) -> bool {
-        true
-    }
-
     fn validate_model(&self, model: &str) -> std::result::Result<(), String> {
-        resolve_model(model).map(|_| ()).ok_or_else(|| {
-            format!("unsupported model `{model}` for OMP: expected provider/modelId or a configured gateway alias")
+        split_model(model).map(|_| ()).ok_or_else(|| {
+            format!("unsupported model `{model}` for OMP: expected provider/modelId")
         })
     }
 
@@ -504,44 +483,6 @@ fn split_model(model: &str) -> Option<(&str, &str)> {
         .then_some((provider, id))
 }
 
-fn gateway_aliases_path() -> Option<PathBuf> {
-    if let Some(explicit) = env::var_os("CENTAUR_OMP_GATEWAY_ALIASES").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(explicit));
-    }
-    if let Some(agent_dir) = env::var_os("OMP_CODING_AGENT_DIR")
-        .or_else(|| env::var_os("PI_CODING_AGENT_DIR"))
-        .filter(|p| !p.is_empty())
-    {
-        return Some(PathBuf::from(agent_dir).join("gateway-aliases.json"));
-    }
-    env::var_os("HOME")
-        .filter(|p| !p.is_empty())
-        .map(|home| PathBuf::from(home).join(".omp/agent/gateway-aliases.json"))
-}
-
-fn resolve_model_with_aliases(
-    model: &str,
-    aliases_path: Option<&std::path::Path>,
-) -> Option<(String, String)> {
-    if let Some((provider, id)) = split_model(model) {
-        return Some((provider.to_string(), id.to_string()));
-    }
-    if model.is_empty() || model.contains('/') || model.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let path = aliases_path?;
-    let raw = fs::read_to_string(path).ok()?;
-    let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
-    let target = map.get(&model.to_ascii_lowercase())?;
-    let (provider, id) = split_model(target)?;
-    Some((provider.to_string(), id.to_string()))
-}
-
-fn resolve_model(model: &str) -> Option<(String, String)> {
-    let path = gateway_aliases_path();
-    resolve_model_with_aliases(model, path.as_deref())
-}
-
 fn prompt_command(kind: &str, input: &[UserInput]) -> Result<Vec<u8>> {
     let mut command = json!({"type": kind, "message": message_text(input)});
     let images: Vec<Value> = input.iter().filter_map(image).collect();
@@ -585,21 +526,6 @@ fn image(input: &UserInput) -> Option<Value> {
         _ => return None,
     };
     Some(json!({"type": "image", "data": data, "mimeType": mime}))
-}
-
-/// The deployment's model for each side-task role the environment leaves unset.
-fn side_model_roles(
-    default_model: &str,
-    is_set: impl Fn(&str) -> bool,
-) -> Vec<(&'static str, String)> {
-    if default_model.trim().is_empty() {
-        return Vec::new();
-    }
-    SIDE_MODEL_ROLE_ENVS
-        .into_iter()
-        .filter(|role| !is_set(role))
-        .map(|role| (role, default_model.to_string()))
-        .collect()
 }
 
 #[cfg(test)]
@@ -693,46 +619,5 @@ mod tests {
         let mut oversized = parts[0].clone();
         oversized["byteLength"] = json!(MAX_REASSEMBLED_BYTES + 1);
         assert!(OmpEventNormalizer::default().frame(oversized).is_err());
-    }
-
-    #[test]
-    fn resolve_model_uses_gateway_aliases_for_bare_names() {
-        let path = env::temp_dir().join(format!(
-            "centaur-omp-aliases-{}.json",
-            std::process::id()
-        ));
-        fs::write(
-            &path,
-            r#"{"sonnet":"sigp-bedrock_claude/claude-sonnet-5-5","gpt-6.2-sol":"sigp-bedrock_openai/gpt-6.2-sol"}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            resolve_model_with_aliases("sonnet", Some(&path)),
-            Some(("sigp-bedrock_claude".into(), "claude-sonnet-5-5".into()))
-        );
-        assert_eq!(
-            resolve_model_with_aliases("GPT-6.2-SOL", Some(&path)),
-            Some(("sigp-bedrock_openai".into(), "gpt-6.2-sol".into()))
-        );
-        assert_eq!(
-            resolve_model_with_aliases("custom/direct", Some(&path)),
-            Some(("custom".into(), "direct".into()))
-        );
-        assert_eq!(resolve_model_with_aliases("unknown", Some(&path)), None);
-        assert_eq!(resolve_model_with_aliases("/bad", Some(&path)), None);
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn side_model_roles_default_to_the_deployment_model_unless_set() {
-        let roles = side_model_roles("fireworks/flash", |role| role == "PI_SLOW_MODEL");
-        assert_eq!(
-            roles,
-            vec![
-                ("PI_SMOL_MODEL", "fireworks/flash".to_string()),
-                ("PI_PLAN_MODEL", "fireworks/flash".to_string()),
-            ]
-        );
-        assert!(side_model_roles("", |_| false).is_empty());
     }
 }

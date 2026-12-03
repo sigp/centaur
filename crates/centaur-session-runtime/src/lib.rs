@@ -21,7 +21,7 @@ use centaur_codemode_protocol::token::{
     HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, UPSTREAM_AUDIENCE, WORKFLOW_AUDIENCE,
     WORKFLOW_TTL_SECS,
 };
-pub use centaur_codemode_protocol::token::{TurnClaims, TurnTokenSigner};
+pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
@@ -961,57 +961,6 @@ impl SessionRuntime {
             tool_filter: tool_host_tool_filter_from_spec(spec, &capabilities),
             sandbox_capabilities: capabilities,
         })
-    }
-
-    /// Mint a short-lived tenancy iron-proxy token for an external devbox acting
-    /// under `principal` (and optional `requester`). Returns `Ok(None)` when
-    /// `CENTAUR_CODEMODE_TOKEN_SIGNING_KEY` is not configured.
-    pub async fn issue_devbox_proxy_token(
-        &self,
-        principal: &str,
-        requester: Option<&str>,
-        devbox_id: &str,
-    ) -> Result<Option<(String, TurnClaims)>, SessionRuntimeError> {
-        let principal = principal.trim();
-        if principal.is_empty() || principal.chars().any(char::is_whitespace) {
-            return Err(SessionRuntimeError::BadRequest(
-                "principal is required and must not contain whitespace".to_owned(),
-            ));
-        }
-        let requester = match requester {
-            Some(value) => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-                    return Err(SessionRuntimeError::BadRequest(
-                        "requester must not be blank or contain whitespace".to_owned(),
-                    ));
-                }
-                Some(trimmed.to_owned())
-            }
-            None => None,
-        };
-        let devbox_id = devbox_id.trim();
-        if devbox_id.is_empty() || devbox_id.chars().any(char::is_whitespace) {
-            return Err(SessionRuntimeError::BadRequest(
-                "devbox_id must not be blank or contain whitespace".to_owned(),
-            ));
-        }
-        let Some(signer) = self.codemode_token_signer.as_ref() else {
-            return Ok(None);
-        };
-        let policy = self.resolve_tool_host_call_policy(principal).await?;
-        let now = unix_now_secs();
-        let grant = TurnGrant {
-            principal: principal.to_owned(),
-            requester,
-            thread_key: format!("devbox:{devbox_id}"),
-            execution_id: format!("devbox:{devbox_id}:{now}"),
-            tools: codemode_tool_policy(policy.tool_filter()),
-        };
-        let signed = signer.sign(&grant, now).map_err(|error| {
-            SessionRuntimeError::BadRequest(format!("failed to sign devbox proxy token: {error}"))
-        })?;
-        Ok(Some(signed))
     }
 
     async fn claim_stdout_owner(&self, execution_id: &str) -> Result<(), SessionRuntimeError> {

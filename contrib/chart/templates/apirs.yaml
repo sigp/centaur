@@ -407,20 +407,10 @@ spec:
             - name: CENTAUR_BRAIN_URL
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "brain")) .Values.brain.port | quote }}
 {{- end }}
-{{- if include "centaur.tenancyIronProxyEnabled" . }}
-            # Signs short-lived turn/devbox tokens for brain, Code Mode, and tenancy iron-proxy;
-            # only api-rs holds this key.
+{{- if .Values.brain.enabled }}
+            # Signs the turn token api-rs hands the brain with every nanocode
+            # turn; only api-rs holds this key.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_SIGNING_KEY" "key" "token-signing-key") | indent 12 }}
-{{- end }}
-{{- if and .Values.ironProxy.ssh .Values.ironProxy.ssh.enabled }}
-{{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_SSH_ENABLED") }}
-            - name: KUBERNETES_IRON_PROXY_SSH_ENABLED
-              value: "true"
-{{- end }}
-{{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_SSH_WORKSPACE") }}
-            - name: KUBERNETES_IRON_PROXY_SSH_WORKSPACE
-              value: {{ .Values.ironProxy.ssh.workspace | default "/workspace" | quote }}
-{{- end }}
 {{- end }}
 {{- if and .Values.ironProxy.extraCaCert (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_EXTRA_CA_CERT")) }}
             - name: KUBERNETES_IRON_PROXY_EXTRA_CA_CERT

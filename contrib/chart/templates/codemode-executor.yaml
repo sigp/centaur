@@ -1,21 +1,19 @@
 {{- /*
-Code Mode executor and the shared tenancy iron-proxy. When brain.enabled=true,
-both the executor and tenancy iron-proxy deploy. When ironProxy.tenancy.enabled=true
-on its own, only the shared tenancy iron-proxy deploys (for external governed devboxes).
+Code Mode executor and its tenancy iron-proxy. The executor runs cells and
+connector functions for the brain. Every request carries the turn token api-rs
+minted, which the executor verifies, and every connector request leaves
+through the tenancy iron-proxy with that token as Proxy-Authorization. The
+proxy fetches the turn's principal configuration from proxy-sync and injects
+its credentials, so the executor holds none. Rendered with the brain, its only
+client, whose turns get their only tools from Code Mode.
 */ -}}
-{{- $tenancyEnabled := include "centaur.tenancyIronProxyEnabled" . -}}
-{{- if $tenancyEnabled }}
+{{- if .Values.brain.enabled }}
 {{- $executor := .Values.codemode.executor -}}
-{{- $executorEnabled := .Values.brain.enabled -}}
-{{- $tenancy := .Values.ironProxy.tenancy | default dict -}}
-{{- $tenancyIngressSources := $tenancy.ingressSources | default list -}}
-{{- $proxyCfg := ternary $executor.ironProxy $tenancy $executorEnabled -}}
 {{- $executorName := include "centaur.codemodeExecutorName" . -}}
 {{- $proxyName := include "centaur.codemodeIronProxyName" . -}}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
 {{- $connectorRoots := include "centaur.codemodeConnectorRoots" . -}}
 {{- $caKey := .Values.firewall.existingCaSecretKey | default "ca-cert.pem" -}}
-{{- if $executorEnabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -153,7 +151,6 @@ spec:
             type: DirectoryOrCreate
 {{- end }}
 {{- end }}
-{{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -176,7 +173,7 @@ metadata:
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 4 }}
 spec:
-  replicas: {{ $proxyCfg.replicaCount }}
+  replicas: {{ $executor.ironProxy.replicaCount }}
   selector:
     matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 6 }}
@@ -191,7 +188,7 @@ spec:
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
       {{- end }}
-{{- include "centaur.podScheduling" (dict "values" $proxyCfg "indent" 6) }}
+{{- include "centaur.podScheduling" (dict "values" $executor.ironProxy "indent" 6) }}
       containers:
         - name: iron-proxy
           image: {{ printf "%s:%s" .Values.ironProxy.image.repository .Values.ironProxy.image.tag | quote }}
@@ -241,7 +238,7 @@ spec:
               path: /healthz
               port: health
           resources:
-{{ toYaml $proxyCfg.resources | nindent 12 }}
+{{ toYaml $executor.ironProxy.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -277,7 +274,6 @@ spec:
                   items:
                     - key: {{ .Values.firewall.existingCaKeySecretKey | default "ca-key.pem" | quote }}
                       path: ca-key.pem
-{{- if $executorEnabled }}
 ---
 # The executor runs untrusted cells: reachable only from the brain, and it may
 # reach only the tenancy iron-proxy (and leased hand pods on :7070 when hands
@@ -319,13 +315,11 @@ spec:
         - protocol: TCP
           port: 7070
 {{- end }}
-{{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the
-# executor (when enabled) and configured ironProxy.tenancy.ingressSources. It
-# fetches tenant configuration from proxy-sync, forwards calls to api-rs and
-# company context, and reaches public HTTPS upstreams as per-sandbox iron-proxy
-# pods do.
+# executor only. It fetches tenant configuration from proxy-sync, forwards
+# connector calls to api-rs and company context, and reaches public HTTPS
+# upstreams as per-sandbox iron-proxy pods do.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -338,20 +332,13 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 6 }}
   policyTypes: [Ingress, Egress]
   ingress:
-{{- if or $executorEnabled (gt (len $tenancyIngressSources) 0) }}
     - from:
-{{- if $executorEnabled }}
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
-{{- end }}
-{{- range $index, $source := $tenancyIngressSources }}
-        {{- include "centaur.namespacedPeer" (dict "peer" $source "path" (printf "ironProxy.tenancy.ingressSources[%d]" $index)) | nindent 8 }}
-{{- end }}
       ports:
         - protocol: TCP
           port: 8080
-{{- end }}
   egress:
     - to:
         - podSelector:

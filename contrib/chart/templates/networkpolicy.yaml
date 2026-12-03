@@ -195,9 +195,9 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
-{{- if include "centaur.tenancyIronProxyEnabled" . }}
-        # The tenancy iron-proxy forwards executor and devbox calls with the
-        # principal's credentials.
+{{- if .Values.brain.enabled }}
+        # The Code Mode tenancy iron-proxy forwards the executor's Console and
+        # connector calls, with the turn principal's credentials.
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
@@ -983,8 +983,8 @@ spec:
         - podSelector:
             matchLabels:
               centaur.ai/iron-proxy: "true"
-{{- if include "centaur.tenancyIronProxyEnabled" . }}
-        # The tenancy iron-proxy resolves 1password_connect sources too.
+{{- if .Values.brain.enabled }}
+        # The Code Mode tenancy iron-proxy resolves 1password_connect sources too.
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}

@@ -566,8 +566,8 @@ async function createSession(
   personaId?: string,
   conversationName?: string,
 ): Promise<CreateSessionOutcome> {
-  const requested =
-    harnessType ?? options.defaultHarnessType ?? "codex";
+  const defaultHarness = options.defaultHarnessType ?? "codex";
+  const requested = harnessType ?? defaultHarness;
   if (
     options.enabledHarnesses !== undefined &&
     !options.enabledHarnesses.includes(requested)
@@ -577,7 +577,8 @@ async function createSession(
   const response = await postCreateSession(
     options,
     threadId,
-    requested,
+    harnessType,
+    defaultHarness,
     personaId,
     conversationName,
     harnessType ? "restart" : undefined,
@@ -595,6 +596,7 @@ async function createSession(
       options,
       threadId,
       existingEnabled ? existing : requested,
+      undefined,
       personaId,
       conversationName,
       existingEnabled ? undefined : "restart",
@@ -614,7 +616,8 @@ async function createSession(
 async function postCreateSession(
   options: MattermostbotOptions,
   threadId: string,
-  harnessType: string,
+  harnessType: string | undefined,
+  defaultHarnessType: string | undefined,
   personaId?: string,
   conversationName?: string,
   onHarnessConflict?: "reject" | "restart",
@@ -622,7 +625,7 @@ async function postCreateSession(
   const fetchFn = options.fetch ?? fetch;
   const name = conversationName?.trim();
   const body: MattermostbotCreateSessionRequest = {
-    harness_type: harnessType,
+    ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
     metadata: {
       source: "mattermostbot",
       platform: "mattermost",

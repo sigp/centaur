@@ -106,9 +106,7 @@ export function ApiClientForm({ mode, defaults, cancelTo, onSubmit }: ApiClientF
           />
           {scopesError && <p className="mt-1 text-xs text-destructive">{scopesError}</p>}
           <p id="api-client-scopes-hint" className="mt-1 text-xs text-muted-foreground">
-            sessions:write creates sessions and starts turns; sessions:read reads session state and
-            events; devbox:proxy_token mints short-lived tenancy iron-proxy tokens for attached
-            principals.
+            sessions:write creates sessions and starts turns; sessions:read reads session state and events.
           </p>
         </FormSection>
 

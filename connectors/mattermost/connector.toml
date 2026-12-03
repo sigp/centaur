@@ -1,5 +1,0 @@
-description = "Mattermost: list teams and channels, read channel history and threads, search posts, post messages, and upload or download file attachments"
-
-# No declared secrets. Behind iron-proxy, MATTERMOST_BOT_TOKEN is injected on
-# the Authorization header for the configured MATTERMOST_BASE_URL host via
-# ironProxy.infraHeaderGrants (or read from MATTERMOST_BOT_TOKEN locally).

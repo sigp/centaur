@@ -37,7 +37,7 @@ use crate::{
     },
 };
 
-const SCOPES: [&str; 3] = ["sessions:read", "sessions:write", "devbox:proxy_token"];
+const SCOPES: [&str; 2] = ["sessions:read", "sessions:write"];
 const SECRET_PREFIX: &str = "acs_";
 const SCOPES_EMPTY_MESSAGE: &str = "must include at least one scope";
 
@@ -497,9 +497,7 @@ mod tests {
             Some(vec!["name".to_owned(), "scopes".to_owned()])
         );
         assert_eq!(
-            rejected(
-                json!({ "name": "client", "scopes": ["sessions:read", "sessions:write", "devbox:proxy_token"] })
-            ),
+            rejected(json!({ "name": "client", "scopes": ["sessions:read", "sessions:write"] })),
             None
         );
         // A blank entry compacts away, so the stored list keeps the real scope.

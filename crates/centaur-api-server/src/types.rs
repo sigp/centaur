@@ -275,25 +275,6 @@ pub fn stream_error_sse(message: impl Into<String>) -> Event {
         })
 }
 
-#[derive(Debug, Deserialize)]
-pub struct IssueDevboxProxyTokenRequest {
-    #[serde(default)]
-    pub principal: Option<String>,
-    #[serde(default)]
-    pub requester: Option<String>,
-    #[serde(default)]
-    pub devbox_id: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct IssueDevboxProxyTokenResponse {
-    pub token: String,
-    pub expires_at: i64,
-    pub principal: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requester: Option<String>,
-}
-
 #[derive(Debug, Error)]
 pub enum SessionEventConversionError {
     #[error("session.output.line event {event_id} payload must be a string")]

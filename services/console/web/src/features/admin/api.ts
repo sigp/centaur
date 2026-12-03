@@ -81,11 +81,7 @@ export async function revokeApiKey(queryClient: QueryClient, id: string) {
   await queryClient.invalidateQueries({ queryKey: adminKeys.list({ resource: "api_keys" }) });
 }
 
-export const API_CLIENT_SCOPES = [
-  "sessions:read",
-  "sessions:write",
-  "devbox:proxy_token",
-] as const;
+export const API_CLIENT_SCOPES = ["sessions:read", "sessions:write"] as const;
 
 export interface ApiClientPrincipalLink {
   id: string;

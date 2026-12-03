@@ -52,8 +52,6 @@ pub(crate) enum Capability {
     SlackProxy,
     SlackExternalTeamsRead,
     SlackExternalTeamsWrite,
-    /// Minting short-lived tenancy iron-proxy tokens for governed devboxes.
-    DevboxProxyToken,
     /// Reading decrypted Slack bot configs for `slackbotv2`. Granted only to
     /// the Slack ingress credential, never to the static admin key.
     SlackBotsRead,
@@ -76,7 +74,7 @@ pub(crate) enum Capability {
 impl Capability {
     /// Every capability the static admin key holds. It deliberately excludes
     /// the Console session, operator, sandbox, and Slack proxy surfaces.
-    pub(crate) const API_RS: [Self; 11] = [
+    pub(crate) const API_RS: [Self; 10] = [
         Self::SessionsRead,
         Self::SessionsWrite,
         Self::SessionsSandboxRelease,
@@ -87,7 +85,6 @@ impl Capability {
         Self::WorkflowsActions,
         Self::SlackExternalTeamsRead,
         Self::SlackExternalTeamsWrite,
-        Self::DevboxProxyToken,
     ];
 
     /// The capabilities an API client OAuth scope grants.
@@ -95,7 +92,6 @@ impl Capability {
         match scope {
             "sessions:read" => &[Self::SessionsRead],
             "sessions:write" => &[Self::SessionsWrite, Self::SessionsSandboxRelease],
-            "devbox:proxy_token" => &[Self::DevboxProxyToken],
             _ => &[],
         }
     }
@@ -114,7 +110,6 @@ impl Capability {
             Self::SlackProxy => "slack.proxy",
             Self::SlackExternalTeamsRead => "slack_external_teams.read",
             Self::SlackExternalTeamsWrite => "slack_external_teams.write",
-            Self::DevboxProxyToken => "devbox.proxy_token",
             Self::SlackBotsRead => "slack_bots.read",
             Self::ConsoleRead => "console.read",
             Self::ConsolePending => "console.pending",
@@ -132,7 +127,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 23] = [
+        const ALL: [Capability; 22] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -144,7 +139,6 @@ impl Capability {
             Capability::SlackProxy,
             Capability::SlackExternalTeamsRead,
             Capability::SlackExternalTeamsWrite,
-            Capability::DevboxProxyToken,
             Capability::SlackBotsRead,
             Capability::ConsoleRead,
             Capability::ConsolePending,
@@ -210,7 +204,6 @@ impl Capability {
             | Self::SlackProxy
             | Self::SlackExternalTeamsRead
             | Self::SlackExternalTeamsWrite
-            | Self::DevboxProxyToken
             | Self::SlackBotsRead => Surface::ApiRs,
         }
     }

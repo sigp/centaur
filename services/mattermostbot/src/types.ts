@@ -62,7 +62,10 @@ export type MattermostbotAppendMessagesRequest = {
 };
 
 export type MattermostbotCreateSessionRequest = {
-  harness_type: string;
+  /** Explicitly requested harness; omitted when falling back to existing/persona/default. */
+  harness_type?: string;
+  /** Fallback harness for a new session when harness_type is omitted and the persona sets none. */
+  default_harness_type?: string;
   metadata: JsonObject;
   /** 'restart': switch the thread to harness_type if it is pinned elsewhere. */
   on_harness_conflict?: "reject" | "restart";
