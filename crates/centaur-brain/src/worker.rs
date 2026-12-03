@@ -16,21 +16,30 @@ use std::{
 use nanocode::{
     Agent, BackendId, ClaudeClient, CodexHarness, DurableAgentExt as _, HarnessFamily, HostFuture,
     ModelSelection, Nanocode, NanocodeError, OpenAi, RuntimeBackend, Thinking, Tools,
+    antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::{BackendFuture, Prompt},
     claude::{Claude, ClaudeEnvironment, ClaudeTools, durability::ClaudeCheckpointFormat},
-    durability::{CheckpointFormat, SessionRecord},
+    durability::{CheckpointFormat, Error as DurabilityError, SessionRecord, StoreError, StoreFuture},
+    scope::{
+        self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
+        ScopeError, Wiring, Written,
+    },
     session_host::{
         Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox,
         TurnState,
     },
     tools::ToolExposure,
-    turnlog::{LogHost, MemoryLog, OneLog, Policy, SqlLog},
+    turnlog::{
+        FinishedFilter, LogHost, MemoryLog, OneLog, Parts as TurnLogParts, Policy, SqlLog,
+        ThreadFold, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy,
+    },
 };
 use nanocode_agent_config::configuration::{AgentResult, RuntimeRequest};
 use nanocode_http::{
     layer::{BoxFuture, Error as HttpLayerError, Layer, Next, Request, Response},
     types::{HeaderName, HeaderValue},
 };
+use nanocode_partitions::{Partition, Row as PartitionRow};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -64,6 +73,7 @@ pub struct Config {
     pub thinking: String,
     pub openai_base_url: Option<String>,
     pub anthropic_base_url: Option<String>,
+    pub gemini_base_url: Option<String>,
     /// The Code Mode tools every thread gets.
     pub code_mode: Arc<CodeMode>,
     /// Registers the hand tools on every thread when set.
@@ -176,11 +186,12 @@ pub fn spawn(
 
 async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
     let brain = Arc::new(Brain {
-        log_host: log_host(config.database_url.as_deref())?,
-        default_model: config.default_model.parse()?,
+        thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+        default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
         openai_base_url: config.openai_base_url,
         anthropic_base_url: config.anthropic_base_url,
+        gemini_base_url: config.gemini_base_url,
         code_mode: config.code_mode,
         hands: config.hands,
         activity_events: config.activity_events,
@@ -196,11 +207,13 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
     Ok(())
 }
 
-fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
+async fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
     Ok(match database_url {
         Some(url) => {
             let pool = PgPool::new(PgOptions::parse(url)?, PG_CONNECTIONS);
-            Arc::new(SqlLog::new(Arc::new(PgSql::reading(pool.clone(), pool))))
+            let sql = Arc::new(PgSql::reading(pool.clone(), pool));
+            let migrated = SqlLog::migrate(&*sql).await?;
+            Arc::new(SqlLog::new(sql, &migrated))
         }
         None => {
             warn!("BRAIN_DATABASE_URL is unset; sessions do not survive a restart");
@@ -210,11 +223,12 @@ fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
 }
 
 struct Brain {
-    log_host: Arc<dyn LogHost>,
+    thread_logs: Arc<ThreadLogs>,
     default_model: ModelSelection,
     thinking: Thinking,
     openai_base_url: Option<String>,
     anthropic_base_url: Option<String>,
+    gemini_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
@@ -353,7 +367,10 @@ impl Brain {
                 ));
             }
         };
-        let model = turn.model.as_deref().and_then(|model| model.parse().ok());
+        let model = turn
+            .model
+            .as_deref()
+            .and_then(|model| parse_model(model).ok());
         let thread = self
             .thread(thread_ref, Open::Create(model))
             .await
@@ -447,16 +464,12 @@ impl Brain {
             },
             ..Policy::default()
         };
-        let parts = nanocode::turnlog(Arc::clone(&self.log_host), session_id, policy).await?;
-        let model = match open {
-            Open::Create(model) => model,
-            Open::Existing => {
-                if parts.store.summary(session_id).await?.is_none() {
-                    return Ok(None);
-                }
-                // An existing session keeps the model it was created with.
-                None
-            }
+        let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
+        let existing = parts.store.summary(session_id).await?;
+        let session_model = match (open, existing) {
+            (_, Some(summary)) => summary.record.model,
+            (Open::Create(model), None) => model.unwrap_or_else(|| self.default_model.clone()),
+            (Open::Existing, None) => return Ok(None),
         };
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
@@ -486,15 +499,16 @@ impl Brain {
         };
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
-        let runtime = Nanocode::builder()
+        let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
                 Arc::clone(&instructions),
                 turn_headers.clone(),
             )?)
+            .google(google(self.gemini_base_url.as_deref()))
             .harness(claude(
                 self.anthropic_base_url.as_deref(),
-                instructions,
+                Arc::clone(&instructions),
                 turn_headers,
             ))
             .tools(tools)
@@ -502,9 +516,11 @@ impl Brain {
             .runner_management(false)
             .thinking(self.thinking)
             .durability(parts.store.clone())
-            .without_subagents()
-            .build_async()
-            .await?;
+            .without_subagents();
+        if session_model.backend.as_str() == antigravity::FAMILY {
+            builder = builder.model_instructions(session_model.clone(), instructions);
+        }
+        let runtime = builder.build_async().await?;
         // Everything already in the log is durable; later events become
         // visible only once the host has committed them.
         let durable = last_seq(&parts.log).await?;
@@ -516,11 +532,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
         });
-        let record = SessionRecord::root(
-            session_id,
-            model.unwrap_or_else(|| self.default_model.clone()),
-            None,
-        );
+        let record = SessionRecord::root(session_id, session_model, None);
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
             &parts.store,
@@ -819,35 +831,262 @@ impl InboxHost for Host {
                 });
             }
             let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
-            if seq <= prev_forwarded {
-                return Ok(());
-            }
-            if let Some(tx) = &self.activity_events {
-                for event in events {
-                    if event.seq <= prev_forwarded {
+            for event in events {
+                // Live-only telemetry events (`model.call.completed`,
+                // `model.attempt.*`) arrive with `seq == 0`; durable events
+                // (including `model.call.failed`) arrive with `seq > 0`.
+                let is_live_telemetry = event.seq == 0;
+                let is_new_durable = event.seq > prev_forwarded;
+                if !is_live_telemetry && !is_new_durable {
+                    continue;
+                }
+                let needs_activity = is_new_durable && self.activity_events.is_some();
+                let maybe_model_telemetry = has_model_telemetry(event.event.get());
+                if !needs_activity && !maybe_model_telemetry {
+                    continue;
+                }
+                let expanded = match event.expanded(&self.session_id) {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        warn!(%error, session_id = %self.session_id, "failed to expand event");
                         continue;
                     }
-                    let expanded = match event.expanded(&self.session_id) {
-                        Ok(expanded) => expanded,
-                        Err(error) => {
-                            warn!(%error, session_id = %self.session_id, "failed to expand event for activity summary");
-                            continue;
-                        }
-                    };
-                    let body: Value =
-                        serde_json::from_str(expanded.event.get()).unwrap_or_default();
-                    if let Some(input) = ActivityInput::from_logged(
+                };
+                let body: Value = serde_json::from_str(expanded.event.get()).unwrap_or_default();
+                if maybe_model_telemetry {
+                    log_model_telemetry(&self.session_id, expanded.request_id.as_deref(), &body);
+                }
+                if needs_activity
+                    && let Some(tx) = &self.activity_events
+                    && let Some(input) = ActivityInput::from_logged(
                         &self.session_id,
                         expanded.seq,
                         expanded.request_id.as_deref(),
                         &body,
-                    ) {
-                        let _ = tx.try_send(input);
-                    }
+                    )
+                {
+                    let _ = tx.try_send(input);
                 }
             }
             Ok(())
         })
+    }
+}
+
+fn has_model_telemetry(raw: &str) -> bool {
+    raw.contains("\"model.call.") || raw.contains("\"model.attempt.")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModelTelemetry<'a> {
+    CallCompleted {
+        call_index: Option<u64>,
+        model: Option<&'a str>,
+        status: Option<&'a str>,
+        attempt: Option<u64>,
+        retries: Option<u64>,
+        duration_ms: Option<u64>,
+        ttft_ms: Option<u64>,
+        ttfo_ms: Option<u64>,
+        tool_calls: Option<u64>,
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+    },
+    CallFailed {
+        call_index: Option<u64>,
+        model: Option<&'a str>,
+        duration_ms: Option<u64>,
+        error: Option<&'a str>,
+    },
+    AttemptRetrying {
+        call_index: Option<u64>,
+        attempt: Option<u64>,
+        next_attempt: Option<u64>,
+        max_attempts: Option<u64>,
+        delay_ms: Option<u64>,
+        error_class: Option<&'a str>,
+        server_requested_delay: Option<bool>,
+        error: Option<&'a str>,
+    },
+    AttemptFailed {
+        call_index: Option<u64>,
+        attempt: Option<u64>,
+        max_attempts: Option<u64>,
+        duration_ms: Option<u64>,
+        error_class: Option<&'a str>,
+        retryable: Option<bool>,
+        error: Option<&'a str>,
+    },
+}
+
+fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
+    if body["source"] != "agent" {
+        return None;
+    }
+    let event = &body["event"];
+    let payload = &event["payload"];
+    let ns_to_ms = |key: &str| payload[key].as_u64().map(|ns| ns / 1_000_000);
+    let call_index = payload["call_index"]
+        .as_u64()
+        .or_else(|| payload["model_call_index"].as_u64());
+    match event["type"].as_str()? {
+        "model.call.completed" => {
+            let attempt = payload["attempt"].as_u64();
+            let usage = &payload["usage"];
+            Some(ModelTelemetry::CallCompleted {
+                call_index,
+                model: payload["model"].as_str(),
+                status: payload["status"].as_str(),
+                attempt,
+                retries: attempt.map(|a| a.saturating_sub(1)),
+                duration_ms: ns_to_ms("duration_ns"),
+                ttft_ms: ns_to_ms("time_to_first_event_ns"),
+                ttfo_ms: ns_to_ms("time_to_first_output_ns"),
+                tool_calls: payload["tool_calls"].as_u64(),
+                input_tokens: usage["input_tokens"].as_u64(),
+                cached_tokens: usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64),
+                cache_write_tokens: usage
+                    .pointer("/input_tokens_details/cache_write_tokens")
+                    .and_then(Value::as_u64),
+                output_tokens: usage["output_tokens"].as_u64(),
+                reasoning_tokens: usage
+                    .pointer("/output_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64),
+            })
+        }
+        "model.call.failed" => Some(ModelTelemetry::CallFailed {
+            call_index,
+            model: payload["model"].as_str(),
+            duration_ms: ns_to_ms("duration_ns"),
+            error: payload["error"].as_str(),
+        }),
+        "model.attempt.retrying" => Some(ModelTelemetry::AttemptRetrying {
+            call_index,
+            attempt: payload["attempt"].as_u64(),
+            next_attempt: payload["next_attempt"].as_u64(),
+            max_attempts: payload["max_attempts"].as_u64(),
+            delay_ms: ns_to_ms("delay_ns"),
+            error_class: payload["error_class"].as_str(),
+            server_requested_delay: payload["server_requested_delay"].as_bool(),
+            error: payload["error"].as_str(),
+        }),
+        "model.attempt.failed" => Some(ModelTelemetry::AttemptFailed {
+            call_index,
+            attempt: payload["attempt"].as_u64(),
+            max_attempts: payload["max_attempts"].as_u64(),
+            duration_ms: ns_to_ms("duration_ns"),
+            error_class: payload["error_class"].as_str(),
+            retryable: payload["retryable"].as_bool(),
+            error: payload["error"].as_str(),
+        }),
+        _ => None,
+    }
+}
+
+fn log_model_telemetry(session_id: &str, request_id: Option<&str>, body: &Value) {
+    let Some(telemetry) = parse_model_telemetry(body) else {
+        return;
+    };
+    let request_id = request_id.or_else(|| body["request_id"].as_str());
+    match telemetry {
+        ModelTelemetry::CallCompleted {
+            call_index,
+            model,
+            status,
+            attempt,
+            retries,
+            duration_ms,
+            ttft_ms,
+            ttfo_ms,
+            tool_calls,
+            input_tokens,
+            cached_tokens,
+            cache_write_tokens,
+            output_tokens,
+            reasoning_tokens,
+        } => {
+            info!(
+                session_id,
+                request_id,
+                call_index,
+                model,
+                status,
+                attempt,
+                retries,
+                duration_ms,
+                ttft_ms,
+                ttfo_ms,
+                tool_calls,
+                input_tokens,
+                cached_tokens,
+                cache_write_tokens,
+                output_tokens,
+                reasoning_tokens,
+                "nanocode model call completed"
+            );
+        }
+        ModelTelemetry::CallFailed {
+            call_index,
+            model,
+            duration_ms,
+            error,
+        } => {
+            warn!(
+                session_id,
+                request_id, call_index, model, duration_ms, error, "nanocode model call failed"
+            );
+        }
+        ModelTelemetry::AttemptRetrying {
+            call_index,
+            attempt,
+            next_attempt,
+            max_attempts,
+            delay_ms,
+            error_class,
+            server_requested_delay,
+            error,
+        } => {
+            warn!(
+                session_id,
+                request_id,
+                call_index,
+                attempt,
+                next_attempt,
+                max_attempts,
+                delay_ms,
+                error_class,
+                server_requested_delay,
+                error,
+                "nanocode model attempt retrying"
+            );
+        }
+        ModelTelemetry::AttemptFailed {
+            call_index,
+            attempt,
+            max_attempts,
+            duration_ms,
+            error_class,
+            retryable,
+            error,
+        } => {
+            warn!(
+                session_id,
+                request_id,
+                call_index,
+                attempt,
+                max_attempts,
+                duration_ms,
+                error_class,
+                retryable,
+                error,
+                "nanocode model attempt failed"
+            );
+        }
     }
 }
 
@@ -1043,5 +1282,347 @@ fn claude(
         client: ClaudeClient::with_api_key(format!("{base}/messages"), key)
             .with_http_layer(turn_headers),
         instructions,
+    }
+}
+
+/// Google / Antigravity harness for Gemini models (`gemini-4-neon`, etc.).
+/// Without a `GEMINI_BASE_URL` override, nanocode discovers Google credentials
+/// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
+/// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
+fn google(base_url: Option<&str>) -> AntigravityHarness {
+    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+    if let Some(base_url) = base_url {
+        let key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+            .unwrap_or_else(|_| "GEMINI_API_KEY".to_owned());
+        harness = harness.endpoint(antigravity::Endpoint {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            auth: antigravity::Auth::ApiKey(key),
+            user_agent: String::new(),
+            route: antigravity::Route::GeminiApi,
+            notice: None,
+        });
+    }
+    harness
+}
+
+/// Parse a model name into a nanocode [`ModelSelection`].
+///
+/// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
+/// and `google/<model>` to nanocode's Antigravity backend; delegates all other
+/// names to nanocode's built-in OpenAI/Claude parser.
+pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("model identities must not be empty");
+    }
+    if let Some((prefix, rest)) = trimmed.split_once('/')
+        && (prefix.eq_ignore_ascii_case(antigravity::FAMILY)
+            || prefix.eq_ignore_ascii_case("google"))
+    {
+        let model = rest.trim();
+        if model.is_empty() {
+            return Err("model identities must not be empty");
+        }
+        return Ok(AntigravityHarness::selection(model));
+    }
+    if trimmed.eq_ignore_ascii_case("neon") {
+        return Ok(AntigravityHarness::selection(antigravity::DEFAULT_MODEL));
+    }
+    if trimmed.to_ascii_lowercase().starts_with("gemini") {
+        return Ok(AntigravityHarness::selection(trimmed));
+    }
+    trimmed.parse()
+}
+
+/// Single-node [`ThreadLogs`] over `log` using the legacy `OneLog` path,
+/// preserving compatibility with the existing `nanocode_log` table.
+pub(crate) fn thread_logs(log: Arc<dyn LogHost>) -> Arc<ThreadLogs> {
+    Arc::new(
+        ThreadLogs::new(Wiring {
+            fold: Arc::new(ThreadFold::new(ThreadPolicy {
+                part_rows: 64,
+                finished_max: None,
+                row_bytes_max: None,
+                recent_rows: 64,
+                events_ahead: 64,
+                finished_filter: FinishedFilter {
+                    bytes: 1024,
+                    hashes: 4,
+                },
+            })),
+            log,
+            leases: Arc::new(LocalLeases),
+            checkpoints: Arc::new(NoCheckpoints),
+            route: Arc::new(NoRoute),
+            policy: scope::Policy {
+                checkpoint_rows: 64,
+                checkpoint_ms: 60_000,
+                resident_bytes_max: 64 * 1024 * 1024,
+                forward_ms: 5_000,
+                admit_ms: 5_000,
+            },
+            clock: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64)
+            }),
+            claimed: None,
+        })
+        .with_paths(Arc::new(LegacyPaths)),
+    )
+}
+
+pub(crate) async fn open_turnlog(
+    logs: &Arc<ThreadLogs>,
+    session_id: &str,
+    policy: &Policy,
+) -> Result<TurnLogParts, DurabilityError> {
+    let over = OneLog::over(Arc::clone(logs), session_id, policy).await?;
+    let log = over
+        .legacy()
+        .ok_or_else(|| StoreError::Backend("expected legacy OneLog".into()))?;
+    let store = nanocode::session_store(log.store())?.with_logged_prompts();
+    let journals = log.journals().await?;
+    Ok(TurnLogParts {
+        gate: log.gate(),
+        journals,
+        log,
+        store,
+    })
+}
+
+struct LegacyPaths;
+
+impl ThreadPaths for LegacyPaths {
+    fn path(&self, _thread: &str) -> ThreadPath {
+        ThreadPath::Legacy
+    }
+}
+
+struct LocalLeases;
+
+impl Leases for LocalLeases {
+    fn node(&self) -> &str {
+        "local"
+    }
+
+    fn partition(&self, _scope: &str) -> Partition {
+        Partition(0)
+    }
+
+    fn held(&self, _part: Partition) -> Option<u64> {
+        Some(1)
+    }
+
+    fn row(&self, _part: Partition) -> StoreFuture<'_, Result<PartitionRow<String>, StoreError>> {
+        Box::pin(std::future::ready(Ok(PartitionRow::Held {
+            holder: "local".to_owned(),
+            epoch: 1,
+            expires_at: u64::MAX,
+            cursor: 0,
+        })))
+    }
+
+    fn claim(&self, _part: Partition) -> StoreFuture<'_, Result<u64, StoreError>> {
+        Box::pin(std::future::ready(Ok(1)))
+    }
+
+    fn release(&self, _part: Partition) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn renew(&self) -> StoreFuture<'_, Result<Vec<Partition>, StoreError>> {
+        Box::pin(std::future::ready(Ok(vec![Partition(0)])))
+    }
+}
+
+struct NoCheckpoints;
+
+impl Checkpoints for NoCheckpoints {
+    fn latest<'a>(
+        &'a self,
+        _scope: &'a str,
+    ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    fn parts<'a>(
+        &'a self,
+        _digests: &'a [String],
+    ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    fn write<'a>(
+        &'a self,
+        _fence: &'a Fence,
+        _manifest: &'a Manifest,
+        _listing: &'a Listing,
+        _parts: &'a [(String, String)],
+    ) -> StoreFuture<'a, Result<Written, StoreError>> {
+        Box::pin(std::future::ready(Ok(Written::Landed)))
+    }
+}
+
+struct NoRoute;
+
+impl<F: Resident> Route<F> for NoRoute {
+    fn forward<'a>(
+        &'a self,
+        holder: &'a str,
+        _scope: &'a str,
+        _command: F::Command,
+    ) -> StoreFuture<'a, Result<Committed<F::Reply>, ScopeError>> {
+        let holder = holder.to_owned();
+        Box::pin(std::future::ready(Err(ScopeError::Routed { holder })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_model_routes_neon_and_gemini_to_antigravity() {
+        let neon = parse_model("neon").unwrap();
+        assert_eq!(neon.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(neon.as_str(), "gemini-4-neon");
+
+        let explicit = parse_model("gemini-4-neon").unwrap();
+        assert_eq!(explicit.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(explicit.as_str(), "gemini-4-neon");
+
+        let prefixed = parse_model("antigravity/gemini-4-neon").unwrap();
+        assert_eq!(prefixed.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(prefixed.as_str(), "gemini-4-neon");
+
+        let google_prefixed = parse_model("google/gemini-4-neon").unwrap();
+        assert_eq!(google_prefixed.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(google_prefixed.as_str(), "gemini-4-neon");
+
+        let luna = parse_model("luna").unwrap();
+        assert_eq!(luna.backend.as_str(), "codex");
+
+        let claude = parse_model("claude-sonnet-4-6").unwrap();
+        assert_eq!(claude.backend.as_str(), "claude");
+
+        assert!(parse_model("").is_err());
+        assert!(parse_model("antigravity/").is_err());
+    }
+
+    #[test]
+    fn parse_model_telemetry_extracts_completed_failed_and_retries() {
+        let completed = json!({
+            "source": "agent",
+            "event": {
+                "type": "model.call.completed",
+                "payload": {
+                    "call_index": 2,
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "attempt": 3,
+                    "duration_ns": 12_345_000_000_u64,
+                    "time_to_first_event_ns": 1_500_000_000_u64,
+                    "time_to_first_output_ns": 4_200_000_000_u64,
+                    "tool_calls": 1,
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "input_tokens_details": {
+                            "cached_tokens": 42_000,
+                            "cache_write_tokens": 1_000
+                        },
+                        "output_tokens": 900,
+                        "output_tokens_details": {
+                            "reasoning_tokens": 600
+                        }
+                    }
+                }
+            }
+        });
+        assert!(has_model_telemetry(&completed.to_string()));
+        assert_eq!(
+            parse_model_telemetry(&completed),
+            Some(ModelTelemetry::CallCompleted {
+                call_index: Some(2),
+                model: Some("gpt-5.4"),
+                status: Some("completed"),
+                attempt: Some(3),
+                retries: Some(2),
+                duration_ms: Some(12_345),
+                ttft_ms: Some(1_500),
+                ttfo_ms: Some(4_200),
+                tool_calls: Some(1),
+                input_tokens: Some(50_000),
+                cached_tokens: Some(42_000),
+                cache_write_tokens: Some(1_000),
+                output_tokens: Some(900),
+                reasoning_tokens: Some(600),
+            })
+        );
+
+        let retrying = json!({
+            "source": "agent",
+            "event": {
+                "type": "model.attempt.retrying",
+                "payload": {
+                    "model_call_index": 2,
+                    "attempt": 1,
+                    "next_attempt": 2,
+                    "max_attempts": 5,
+                    "delay_ns": 2_500_000_000_u64,
+                    "error_class": "rate_limit",
+                    "server_requested_delay": true,
+                    "error": "429 Too Many Requests"
+                }
+            }
+        });
+        assert!(has_model_telemetry(&retrying.to_string()));
+        assert_eq!(
+            parse_model_telemetry(&retrying),
+            Some(ModelTelemetry::AttemptRetrying {
+                call_index: Some(2),
+                attempt: Some(1),
+                next_attempt: Some(2),
+                max_attempts: Some(5),
+                delay_ms: Some(2_500),
+                error_class: Some("rate_limit"),
+                server_requested_delay: Some(true),
+                error: Some("429 Too Many Requests"),
+            })
+        );
+
+        let failed = json!({
+            "source": "agent",
+            "event": {
+                "type": "model.call.failed",
+                "payload": {
+                    "call_index": 3,
+                    "model": "claude-sonnet-4-6",
+                    "duration_ns": 5_000_000_000_u64,
+                    "error": "upstream 503"
+                }
+            }
+        });
+        assert!(has_model_telemetry(&failed.to_string()));
+        assert_eq!(
+            parse_model_telemetry(&failed),
+            Some(ModelTelemetry::CallFailed {
+                call_index: Some(3),
+                model: Some("claude-sonnet-4-6"),
+                duration_ms: Some(5_000),
+                error: Some("upstream 503"),
+            })
+        );
+
+        let delta = json!({
+            "source": "agent",
+            "event": {
+                "type": "assistant.delta",
+                "payload": { "text": "hello" }
+            }
+        });
+        assert!(!has_model_telemetry(&delta.to_string()));
+        assert_eq!(parse_model_telemetry(&delta), None);
     }
 }

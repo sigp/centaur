@@ -13,9 +13,9 @@ mod sessions;
 mod translate;
 mod worker;
 
+use centaur_telemetry::{TelemetryConfig, init_telemetry};
 use clap::{Parser, Subcommand};
 use tokio::sync::mpsc;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Runs Centaur agent loops outside sandboxes")]
@@ -59,20 +59,19 @@ struct ServeArgs {
     openai_base_url: Option<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
+    #[arg(long, env = "GEMINI_BASE_URL")]
+    gemini_base_url: Option<String>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let telemetry = init_telemetry(TelemetryConfig::from_env_with_service_name("centaur-brain"))?;
     let args = match Cli::parse().command {
         CliCommand::Serve(args) => args,
         CliCommand::Migrate(args) => {
             migrate::run(&args.database_url, args.brain_database_url.as_deref()).await?;
             tracing::info!("brain migrations applied");
+            telemetry.shutdown();
             return Ok(());
         }
     };
@@ -106,6 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             thinking: args.thinking,
             openai_base_url: args.openai_base_url,
             anthropic_base_url: args.anthropic_base_url,
+            gemini_base_url: args.gemini_base_url,
             code_mode,
             hands,
             activity_events,
@@ -129,5 +129,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await?;
+    telemetry.shutdown();
     Ok(())
 }
