@@ -138,6 +138,10 @@ spec:
               value: {{ .Values.mattermostbot.steeringReaction | quote }}
             - name: MATTERMOSTBOT_RESPONSE_METADATA_MODE
               value: {{ .Values.mattermostbot.responseMetadataMode | quote }}
+{{- if .Values.mattermostbot.maxConcurrentExecutionsPerTeam }}
+            - name: MATTERMOSTBOT_MAX_CONCURRENT_EXECUTIONS_PER_TEAM
+              value: {{ .Values.mattermostbot.maxConcurrentExecutionsPerTeam | quote }}
+{{- end }}
             - name: MATTERMOSTBOT_RESPONSE_SERVICE_TIER_ENABLED
               value: {{ .Values.mattermostbot.responseServiceTierEnabled | quote }}
             - name: MATTERMOSTBOT_MESSAGE_OVERRIDES_STRATEGY

@@ -109,6 +109,9 @@ const options: MattermostbotOptions = {
   ),
   idleTimeoutMs: optionalNumberEnv("SESSION_IDLE_TIMEOUT_MS"),
   logger,
+  maxConcurrentExecutionsPerTeam: optionalNumberEnv(
+    "MATTERMOSTBOT_MAX_CONCURRENT_EXECUTIONS_PER_TEAM",
+  ),
   maxDurationMs: optionalNumberEnv("SESSION_MAX_DURATION_MS"),
   maxPostChars: optionalNumberEnv("MATTERMOSTBOT_MAX_POST_CHARS"),
   postgresUrl,

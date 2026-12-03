@@ -1301,6 +1301,8 @@ mattermostbot:
   # disables the feature for the running process.
   steeringReactionEnabled: false
   steeringReaction: hourglass_flowing_sand
+  # Max concurrent agent executions per Mattermost team (default: 10 in app).
+  maxConcurrentExecutionsPerTeam: null
   # Append model, harness, and reasoning effort to the reply to a thread's first
   # turn (first), every reply (always), or none (never). Rendered as a trailing
   # markdown line, or as its own short reply when it would not fit in

@@ -139,7 +139,7 @@ export {
   splitMattermostEnvList,
 } from "./mattermost-allowlist";
 
-const DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_TEAM = 3;
+const DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_TEAM = 10;
 const DEFAULT_ACTIVE_EXECUTION_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_ANSWER_EDIT_INTERVAL_MS = 500;
 const DEFAULT_MAX_POST_CHARS = 16_000;
@@ -1320,6 +1320,7 @@ async function syncThreadMessageToSession(
   let reactionAck = input.reactionAck;
 
   let releaseExecutionSlot: (() => void) | null = null;
+  let executionCapped = false;
   const parsedChannel = await fetchMattermostChannel(
     options,
     threadChannelId(thread.id),
@@ -1329,6 +1330,7 @@ async function syncThreadMessageToSession(
     releaseExecutionSlot = input.executionLimiter.acquire(teamId);
     if (!releaseExecutionSlot) {
       shouldStartExecution = false;
+      executionCapped = true;
       logger.warn("mattermostbot_team_execution_capped", {
         message_id: message.id,
         team_id: teamId,
@@ -1343,6 +1345,17 @@ async function syncThreadMessageToSession(
   };
 
   try {
+    if (executionCapped) {
+      if (input.proactive !== true) {
+        await thread
+          .post(
+            "I'm busy with other tasks right now — please retry in a moment.",
+          )
+          .catch(() => undefined);
+      }
+      return;
+    }
+
     // A reply that starts an execution carries the thread's earlier messages
     // into that execution, because the agent behind the thread may be new (its
     // first start failed, or it was replaced) and could not see them otherwise.
@@ -1672,7 +1685,6 @@ async function syncThreadMessageToSession(
       reactionAck = undefined;
       if (ack) backgroundWaitUntil(input.reactions.complete(ack));
     };
-
 
     if (!shouldStartExecution) {
       if (messagesToAppend.length === 0) {

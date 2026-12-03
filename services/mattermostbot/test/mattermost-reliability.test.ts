@@ -1142,6 +1142,44 @@ describe("Mattermost reliability", () => {
     await waitFor(() => h.botPostTexts().join("\n").includes("first streamed reply"));
     expect(h.executes).toHaveLength(1);
   });
+
+  it("posts a busy reply instead of silently dropping when team concurrency cap is hit", async () => {
+    harness = startHarness();
+    const h = harness;
+    h.hold = newGate();
+    const state = createMemoryState();
+    await startBotAndConnect({
+      maxConcurrentExecutionsPerTeam: 1,
+      state,
+    });
+
+    h.sendPosted(makePost(ROOT_ID, "@centaur first"));
+    await waitFor(() => h.executes.length === 1);
+
+    const SECOND_ROOT = "rootsecond";
+    h.sendPosted(makePost(SECOND_ROOT, "@centaur second"));
+    await waitFor(() =>
+      h.botPostTexts().some((text) => text.includes("busy with other tasks")),
+    );
+    expect(h.executes).toHaveLength(1);
+    const busyPost = h.posts.find((post) =>
+      String(post.message ?? "").includes("busy with other tasks"),
+    );
+    expect(busyPost).toMatchObject({
+      channel_id: CHANNEL_ID,
+      root_id: SECOND_ROOT,
+    });
+
+    h.hold.release();
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+    await waitFor(() => h.botPostTexts().join("\n").includes("first streamed reply"));
+
+    // Once the first execution finishes and frees the team slot, retrying works.
+    h.hold = null;
+    h.sendPosted(makePost("secondretry", "@centaur retry", SECOND_ROOT));
+    await waitFor(() => h.executes.length === 2);
+  });
+
   it("renders the response footer only on the first reply by default", async () => {
     harness = startHarness();
     const h = harness;
