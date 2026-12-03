@@ -408,8 +408,8 @@ spec:
           port: {{ .Values.brain.port }}
 {{- end }}
 {{- if .Values.hands.enabled }}
-    # Hand pods' iron-proxy management API: api-rs waits for the lease
-    # principal to be acknowledged before it returns a hand.
+    # Hand pods: iron-proxy management API (:9092) for lease principal binding,
+    # and the hand tool server (:7070) for direct /api/hands/exec/{thread_key}.
     - to:
         - podSelector:
             matchLabels:
@@ -417,6 +417,8 @@ spec:
       ports:
         - protocol: TCP
           port: 9092
+        - protocol: TCP
+          port: 7070
 {{- end }}
     # Code Mode sandboxes (centaur.ai/workload=codemode, created by api-rs) serve
     # the connector HTTP API on a fixed port. api-rs calls them directly: their
@@ -896,8 +898,8 @@ spec:
       ports:
         - protocol: TCP
           port: 7070
-    # api-rs waits for the proxy to acknowledge the lease principal before it
-    # returns the hand.
+    # api-rs waits for the proxy to acknowledge the lease principal (:9092) and
+    # proxies direct /api/hands/exec/{thread_key} tool calls (:7070).
     - from:
         - podSelector:
             matchLabels:
@@ -905,6 +907,8 @@ spec:
       ports:
         - protocol: TCP
           port: 9092
+        - protocol: TCP
+          port: 7070
     # Kubelet probes originate from the node, not a pod, so the probe ports
     # are open: the hand's /healthz and the iron-proxy sidecar's health port.
     - ports:
