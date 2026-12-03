@@ -17,7 +17,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use centaur_codemode_protocol::token::{HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant};
+use centaur_codemode_protocol::token::{
+    HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, UPSTREAM_AUDIENCE, WORKFLOW_AUDIENCE,
+    WORKFLOW_TTL_SECS,
+};
 pub use centaur_codemode_protocol::token::{TurnClaims, TurnTokenSigner};
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
@@ -2401,6 +2404,8 @@ impl SessionRuntime {
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
         let llm_token =
             self.brain_llm_token(thread_key, session, &request_id, input.metadata.as_ref());
+        let upstream_token =
+            self.brain_upstream_token(thread_key, session, &request_id, input.metadata.as_ref());
         let system_prompt = self
             .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
             .await?;
@@ -2413,6 +2418,7 @@ impl SessionRuntime {
                 grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 llm_token.as_deref(),
+                upstream_token.as_deref(),
                 system_prompt.as_deref(),
             )
             .await?;
@@ -2656,6 +2662,88 @@ impl SessionRuntime {
         }
     }
 
+    /// The upstream service turn token (`aud = "centaur-upstream"`), forwarded
+    /// to Code Mode connectors (`ctx.env.CENTAUR_TURN_TOKEN`) and leased hands
+    /// (`X-Centaur-Turn-Token` → `~/.centaur/turn-token`) so downstream APIs
+    /// (e.g. Slipway) authenticate machine API requests cryptographically
+    /// without Console-synced bearer secrets.
+    fn brain_upstream_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+        metadata: Option<&Value>,
+    ) -> Option<String> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: llm_requester_from_metadata(metadata),
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::default(),
+        };
+        match signer.sign_for(&grant, unix_now_secs(), UPSTREAM_AUDIENCE) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_upstream_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the upstream service turn token failed"
+                );
+                None
+            }
+        }
+    }
+
+    /// Mint a workflow host token (`aud = "centaur-workflow"`, 24h TTL) for a
+    /// Python workflow run executing under `principal`.
+    pub fn sign_workflow_token(
+        &self,
+        principal: &str,
+        workflow_name: &str,
+        task_id: &str,
+        run_id: &str,
+    ) -> Option<String> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = principal.trim();
+        if principal.is_empty() {
+            return None;
+        }
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: None,
+            thread_key: format!("workflow:{workflow_name}:{task_id}"),
+            execution_id: run_id.to_owned(),
+            tools: ToolPolicy::default(),
+        };
+        match signer.sign_for_with_ttl(
+            &grant,
+            unix_now_secs(),
+            WORKFLOW_AUDIENCE,
+            WORKFLOW_TTL_SECS,
+        ) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "workflow_token_sign_failed",
+                    workflow_name,
+                    task_id,
+                    %error,
+                    "signing the workflow host token failed"
+                );
+                None
+            }
+        }
+    }
+
     /// Cancel the thread's running brain turn, if any.
     async fn interrupt_brain_turn(
         &self,
@@ -2748,6 +2836,7 @@ impl SessionRuntime {
                     &brain::new_request_id(),
                     input_line,
                     true,
+                    None,
                     None,
                     None,
                     None,

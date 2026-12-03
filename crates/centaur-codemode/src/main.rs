@@ -264,6 +264,8 @@ async fn run(cli: Cli) -> Result<()> {
                     context: None,
                     hand: None,
                     files: None,
+                    upstream_token: None,
+                    thread_key: None,
                 })
                 .await;
             // Before any exit: the process ends right after this.

@@ -297,3 +297,53 @@ async fn client_disconnect_kills_only_that_calls_process() {
     }
     assert!(survived, "unrelated background session did not survive");
 }
+
+#[tokio::test]
+async fn materializes_upstream_turn_token_and_thread_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::start().await;
+    let resp = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .header("x-centaur-turn-token", "jwt.payload.sig")
+        .header("x-centaur-thread", "mattermost:chan1:root1")
+        .json(&json!({"cmd": "echo ok"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let centaur_dir = fixture.workspace.parent().unwrap().join(".centaur");
+    let token_path = centaur_dir.join("turn-token");
+    let session_path = centaur_dir.join("slipway-session");
+    assert_eq!(
+        std::fs::read_to_string(&token_path).unwrap().trim(),
+        "jwt.payload.sig"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&session_path).unwrap().trim(),
+        "mattermost:chan1:root1"
+    );
+    assert_eq!(
+        std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // A later turn refreshes the token atomically.
+    let resp2 = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .header("x-centaur-turn-token", "jwt.payload.sig2")
+        .json(&json!({"cmd": "echo ok2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    assert_eq!(
+        std::fs::read_to_string(&token_path).unwrap().trim(),
+        "jwt.payload.sig2"
+    );
+}

@@ -42,7 +42,7 @@ impl fmt::Debug for HandTarget {
 }
 
 /// Run one cell.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// The body of an async function.
     pub code: String,
@@ -51,6 +51,26 @@ pub struct ExecRequest {
     /// Optional leased hand exposed as `tools.hand.*` inside the cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand: Option<HandTarget>,
+    /// Optional verified upstream turn token (`aud = "centaur-upstream"`),
+    /// exposed to connectors (`ctx.env.CENTAUR_TURN_TOKEN`) and forwarded to
+    /// leased hands (`X-Centaur-Turn-Token`). Redacted from [`fmt::Debug`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_token: Option<String>,
+}
+
+impl fmt::Debug for ExecRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecRequest")
+            .field("code", &self.code)
+            .field("cell_id", &self.cell_id)
+            .field("hand", &self.hand)
+            .field(
+                "upstream_token",
+                &self.upstream_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,15 +103,21 @@ mod tests {
             code: "return 1".to_owned(),
             cell_id: "c1".to_owned(),
             hand: None,
+            upstream_token: None,
         };
         let json = serde_json::to_string(&without).unwrap();
         assert!(!json.contains("hand"), "{json}");
+        assert!(!json.contains("upstream_token"), "{json}");
 
         let with = ExecRequest {
             code: "return 1".to_owned(),
             cell_id: "c1".to_owned(),
             hand: Some(target.clone()),
+            upstream_token: Some("secret-upstream-jwt".to_owned()),
         };
+        let req_debug = format!("{with:?}");
+        assert!(!req_debug.contains("secret-upstream-jwt"));
+        assert!(req_debug.contains("[redacted]"));
         let encoded = serde_json::to_string(&with).unwrap();
         let decoded: ExecRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with);

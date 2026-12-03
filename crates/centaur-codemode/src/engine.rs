@@ -125,6 +125,16 @@ pub struct ExecRequest {
     /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
     #[serde(skip)]
     pub files: Option<Files>,
+    /// Optional verified upstream service turn token (`aud = "centaur-upstream"`),
+    /// injected into connectors' `ctx.env.CENTAUR_TURN_TOKEN` (never into the
+    /// untrusted cell realm) and forwarded as `X-Centaur-Turn-Token` on hand
+    /// calls.
+    #[serde(skip)]
+    pub upstream_token: Option<String>,
+    /// Verified thread key for the current turn, forwarded as `X-Centaur-Thread`
+    /// on hand calls.
+    #[serde(skip)]
+    pub thread_key: Option<String>,
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -382,6 +392,8 @@ impl Engine {
             hand_http: self.hand_http.clone(),
             hand: request.hand.clone(),
             files: request.files.clone().or_else(|| self.files.clone()),
+            upstream_token: request.upstream_token.clone(),
+            thread_key: request.thread_key.clone(),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(started + CELL_TIMEOUT),
@@ -758,6 +770,8 @@ struct Cell {
     hand_http: reqwest::Client,
     hand: Option<HandTarget>,
     files: Option<Files>,
+    upstream_token: Option<String>,
+    thread_key: Option<String>,
     logs: Mutex<Vec<String>>,
     calls: Mutex<Vec<Call>>,
     deadline: Deadline,
@@ -1058,6 +1072,10 @@ impl Cell {
         let started = Instant::now();
         let deadline = Deadline::new(self.deadline.get().min(started + TOOL_TIMEOUT));
         let sockets = Arc::new(Sockets::default());
+        let connector_env = match self.upstream_token.as_deref() {
+            Some(token) => environment_with_turn_token(token),
+            None => environment().to_owned(),
+        };
         let realm = Realm {
             host: HostKind::Connector {
                 call: id,
@@ -1066,7 +1084,7 @@ impl Cell {
                 sockets: sockets.clone(),
             },
             prelude: connector_prelude(),
-            globals: vec![("__env", environment().to_owned())],
+            globals: vec![("__env", connector_env)],
             entry: Entry::Function {
                 bytecode: &connector.bytecode,
                 function,
@@ -1119,19 +1137,22 @@ impl Cell {
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
         let url = format!("{}/tools/{function}", hand.url.trim_end_matches('/'));
         let call = async {
-            let mut response = self
+            let mut req = self
                 .hand_http
                 .post(&url)
                 .bearer_auth(&hand.token)
-                .header("content-type", "application/json")
-                .body(args)
-                .send()
-                .await
-                .map_err(|error| {
-                    let message = transport(error);
-                    self.record_request(id, "POST", &url, started, Err(&message));
-                    ExecError::new(format!("{label}: {message}"))
-                })?;
+                .header("content-type", "application/json");
+            if let Some(token) = self.upstream_token.as_deref() {
+                req = req.header("x-centaur-turn-token", token);
+            }
+            if let Some(thread_key) = self.thread_key.as_deref() {
+                req = req.header("x-centaur-thread", thread_key);
+            }
+            let mut response = req.body(args).send().await.map_err(|error| {
+                let message = transport(error);
+                self.record_request(id, "POST", &url, started, Err(&message));
+                ExecError::new(format!("{label}: {message}"))
+            })?;
             let status = response.status();
             self.record_request(id, "POST", &url, started, Ok(status.as_u16()));
             let body = body_within(&mut response, MAX_RESULT_BYTES)
@@ -1417,6 +1438,15 @@ fn environment() -> &'static str {
             .collect();
         serde_json::to_string(&vars).expect("environment serializes")
     })
+}
+
+/// Connector-only `ctx.env` with `CENTAUR_TURN_TOKEN` merged in for the
+/// current turn. Never exposed to the cell realm.
+fn environment_with_turn_token(token: &str) -> String {
+    let mut vars: BTreeMap<String, String> =
+        serde_json::from_str(environment()).unwrap_or_default();
+    vars.insert("CENTAUR_TURN_TOKEN".to_owned(), token.to_owned());
+    serde_json::to_string(&vars).expect("environment serializes")
 }
 
 fn truncate(mut line: String, max: usize) -> String {
@@ -2354,6 +2384,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                upstream_token: None,
+                thread_key: None,
             })
             .await
     }
@@ -2725,6 +2757,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                upstream_token: None,
+                thread_key: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -2956,6 +2990,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand_http: engine.hand_http.clone(),
             hand: None,
             files: None,
+            upstream_token: None,
+            thread_key: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(Instant::now() + CELL_TIMEOUT),
@@ -3099,6 +3135,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand_http: engine.hand_http.clone(),
             hand: None,
             files: None,
+            upstream_token: None,
+            thread_key: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(Instant::now() + CELL_TIMEOUT),
@@ -3115,6 +3153,33 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 .iter()
                 .all(|call| !call.ok && call.requests.is_empty())
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn upstream_token_reaches_connectors_and_hands_not_cells() {
+        let (_dir, engine) = engine();
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"return {
+                    connector: await tools.demo.env({ name: "CENTAUR_TURN_TOKEN" }),
+                    cellHasGlobal: JSON.stringify(globalThis).includes("up-secret-jwt"),
+                };"#
+                .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+                upstream_token: Some("up-secret-jwt".to_owned()),
+                thread_key: Some("mattermost:c1:r1".to_owned()),
+            })
+            .await;
+        assert!(response.ok, "{:?}", response.error);
+        let result = response.result.unwrap();
+        assert_eq!(result["connector"]["value"], "up-secret-jwt");
+        assert_eq!(result["cellHasGlobal"], false);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3191,6 +3256,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             context: None,
             hand: None,
             files: None,
+            upstream_token: None,
+            thread_key: None,
         };
         let response = engine
             .exec(request(
@@ -3307,6 +3374,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand),
                 files: None,
+                upstream_token: None,
+                thread_key: None,
             })
             .await;
         assert!(response.ok, "{response:?}");
@@ -3388,6 +3457,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     context: None,
                     hand: Some(hand),
                     files: None,
+                    upstream_token: None,
+                    thread_key: None,
                 })
                 .await
         });

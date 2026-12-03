@@ -122,6 +122,21 @@ jobs:
             --tag "$image:$GITHUB_SHA" \
             --push
 
+      - name: Build and push centaur-hand
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$NAMESPACE/centaur-hand"
+          cache="$REGISTRY/$NAMESPACE/centaur-rust-workspace:buildcache"
+          docker buildx build . \
+            --file Dockerfile.rust \
+            --target hand \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --build-arg "RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" \
+            --cache-from "type=registry,ref=$cache" \
+            --tag "$image:$GITHUB_SHA" \
+            --push
+
   mattermostbot:
     if: github.repository == 'sigp/centaur'
     runs-on: ubuntu-24.04
@@ -283,7 +298,7 @@ jobs:
 
           while read -r image; do
             case "$image" in
-              centaur-api-rs|centaur-brain|centaur-codemode|centaur-mattermostbot|centaur-agent|centaur-iron-proxy)
+              centaur-api-rs|centaur-brain|centaur-codemode|centaur-hand|centaur-mattermostbot|centaur-agent|centaur-iron-proxy)
                 continue
                 ;;
             esac

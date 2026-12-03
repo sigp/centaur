@@ -34,9 +34,23 @@ pub const HANDS_AUDIENCE: &str = "centaur-hands";
 /// gateways (e.g. Slipway) can authenticate the turn's principal and thread
 /// without receiving Code Mode or hands credentials.
 pub const LLM_AUDIENCE: &str = "centaur-llm";
+/// The audience of the upstream service turn token: forwarded by
+/// `centaur-codemode` to connectors (`ctx.env.CENTAUR_TURN_TOKEN`) and to
+/// leased `centaur-hand` pods (`X-Centaur-Turn-Token` → `~/.centaur/turn-token`)
+/// so downstream APIs (e.g. Slipway) authenticate machine API requests
+/// cryptographically without Console-synced bearer secrets. Distinct from
+/// [`LLM_AUDIENCE`] so neither hands nor connectors can call LLM gateway routes.
+pub const UPSTREAM_AUDIENCE: &str = "centaur-upstream";
+/// The audience of the workflow host token: passed as `CENTAUR_WORKFLOW_TOKEN`
+/// to Python workflow-host sandboxes so downstream APIs (e.g. Slipway's
+/// `/api/v1/workflow/*` routes) authenticate workflow runs cryptographically.
+pub const WORKFLOW_AUDIENCE: &str = "centaur-workflow";
 /// How long a turn token is valid: the longest a turn is expected to run.
 /// A steer re-mints it, so a turn that keeps being steered never runs out.
 pub const TTL_SECS: i64 = 60 * 60;
+/// How long a workflow host token is valid: long enough for multi-stage runs
+/// between sandbox restarts/resumes.
+pub const WORKFLOW_TTL_SECS: i64 = 24 * 60 * 60;
 /// How long a brain request token is valid. api-rs mints one per HTTP request.
 pub const BRAIN_TTL_SECS: i64 = 60;
 /// Clock skew tolerated between api-rs and the verifiers.
@@ -186,6 +200,17 @@ impl TurnTokenSigner {
         now: i64,
         audience: &str,
     ) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_for_with_ttl(grant, now, audience, TTL_SECS)
+    }
+
+    /// Mint a token for `grant` with an explicit audience and TTL in seconds.
+    pub fn sign_for_with_ttl(
+        &self,
+        grant: &TurnGrant,
+        now: i64,
+        audience: &str,
+        ttl_secs: i64,
+    ) -> Result<(String, TurnClaims), TokenError> {
         let claims = TurnClaims {
             iss: ISSUER.to_owned(),
             aud: audience.to_owned(),
@@ -195,7 +220,7 @@ impl TurnTokenSigner {
             execution_id: grant.execution_id.clone(),
             tools: grant.tools.clone(),
             iat: now,
-            exp: now + TTL_SECS,
+            exp: now + ttl_secs,
         };
         let token = jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
             .map_err(|error| TokenError::Sign(error.to_string()))?;
@@ -493,5 +518,44 @@ mod tests {
         assert!(verifier.verify(&brain_token).is_err());
         let (turn_token, _) = signer.sign(&grant(), now()).expect("sign");
         assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
+    }
+
+    #[test]
+    fn upstream_and_workflow_tokens_stay_audience_isolated() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let (upstream, upstream_claims) = signer
+            .sign_for(&grant(), now(), UPSTREAM_AUDIENCE)
+            .expect("sign upstream");
+        let (workflow, workflow_claims) = signer
+            .sign_for_with_ttl(&grant(), now(), WORKFLOW_AUDIENCE, WORKFLOW_TTL_SECS)
+            .expect("sign workflow");
+        assert_eq!(upstream_claims.aud, UPSTREAM_AUDIENCE);
+        assert_eq!(upstream_claims.exp - upstream_claims.iat, TTL_SECS);
+        assert_eq!(workflow_claims.aud, WORKFLOW_AUDIENCE);
+        assert_eq!(workflow_claims.exp - workflow_claims.iat, WORKFLOW_TTL_SECS);
+
+        let upstream_verifier =
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), UPSTREAM_AUDIENCE).unwrap();
+        let workflow_verifier =
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), WORKFLOW_AUDIENCE).unwrap();
+        let llm_verifier =
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), LLM_AUDIENCE).unwrap();
+        let codemode_verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+
+        assert_eq!(
+            upstream_verifier.verify(&upstream).unwrap(),
+            upstream_claims
+        );
+        assert_eq!(
+            workflow_verifier.verify(&workflow).unwrap(),
+            workflow_claims
+        );
+        assert!(upstream_verifier.verify(&workflow).is_err());
+        assert!(workflow_verifier.verify(&upstream).is_err());
+        assert!(llm_verifier.verify(&upstream).is_err());
+        assert!(llm_verifier.verify(&workflow).is_err());
+        assert!(codemode_verifier.verify(&upstream).is_err());
+        assert!(codemode_verifier.verify(&workflow).is_err());
     }
 }

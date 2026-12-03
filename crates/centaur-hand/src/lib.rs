@@ -15,10 +15,11 @@ use std::{
     collections::HashMap,
     future::Future,
     net::SocketAddr,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -29,7 +30,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path as AxumPath, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -74,6 +75,11 @@ struct AppState {
     /// which require a `nanocode_executor` runtime.
     nanocode: nanocode_executor::Runtime,
     calls: AtomicU64,
+    /// Directory where per-turn credentials/session metadata are materialized
+    /// (`$HOME/.centaur`, i.e., `<workspace>/../.centaur`).
+    centaur_dir: PathBuf,
+    /// Last materialized `(turn_token, thread_key)` to avoid redundant writes.
+    turn_auth: Mutex<(Option<String>, Option<String>)>,
 }
 
 /// A running hand daemon.
@@ -152,11 +158,18 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         .create(env, None);
 
     let tools = register_tools(executor.tools());
+    let centaur_dir = config
+        .workspace
+        .parent()
+        .unwrap_or(&config.workspace)
+        .join(".centaur");
     let state = Arc::new(AppState {
         token,
         tools,
         nanocode,
         calls: AtomicU64::new(0),
+        centaur_dir,
+        turn_auth: Mutex::new((None, None)),
     });
 
     let listener = TcpListener::bind(config.listen)
@@ -232,9 +245,65 @@ fn bearer(value: &str) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
+/// Atomically write the turn's verified upstream token (`X-Centaur-Turn-Token`)
+/// and thread key (`X-Centaur-Thread`) into `<centaur_dir>` (`0600`) so CLIs
+/// running inside the hand (e.g. `slipway`) can authenticate directly with
+/// short-lived Ed25519 turn tokens without Console-synced static secrets.
+fn materialize_turn_auth(state: &AppState, headers: &HeaderMap) {
+    let turn_token = headers
+        .get("x-centaur-turn-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let thread_key = headers
+        .get("x-centaur-thread")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if turn_token.is_none() && thread_key.is_none() {
+        return;
+    }
+    let mut guard = state
+        .turn_auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(token) = turn_token
+        && guard.0.as_deref() != Some(token)
+    {
+        if let Err(error) = write_secret_file(&state.centaur_dir, "turn-token", token) {
+            warn!(%error, "failed to write hand turn-token");
+        } else {
+            guard.0 = Some(token.to_owned());
+        }
+    }
+    if let Some(thread) = thread_key
+        && guard.1.as_deref() != Some(thread)
+    {
+        if let Err(error) = write_secret_file(&state.centaur_dir, "slipway-session", thread) {
+            warn!(%error, "failed to write hand slipway-session");
+        } else {
+            guard.1 = Some(thread.to_owned());
+        }
+    }
+}
+
+fn write_secret_file(dir: &Path, name: &str, value: &str) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let target = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{value}\n"))
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", tmp.display()))?;
+    std::fs::rename(&tmp, &target)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))?;
+    Ok(())
+}
+
 async fn call_tool(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
     let Some(entry) = state.tools.get(&name) else {
@@ -262,6 +331,8 @@ async fn call_tool(
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
         }
     };
+
+    materialize_turn_auth(&state, &headers);
 
     let tool = Arc::clone(&entry.tool);
     let call_id = format!("hand-call-{}", state.calls.fetch_add(1, Ordering::Relaxed));

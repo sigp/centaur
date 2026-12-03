@@ -2713,6 +2713,16 @@ async fn run_python_workflow_host_in_sandbox(
         .env("WORKFLOW_RUN_ID", ctx.run_id())
         .env("WORKFLOW_TASK_ID", ctx.task_id())
         .env("WORKFLOW_NAME", input.workflow_name.clone());
+    if let Some(principal) = spec.iron_control_principal.as_deref()
+        && let Some(token) = session_runtime.sign_workflow_token(
+            principal,
+            &input.workflow_name,
+            ctx.task_id(),
+            ctx.run_id(),
+        )
+    {
+        spec = spec.env("CENTAUR_WORKFLOW_TOKEN", token);
+    }
     let (sandbox_id, io) = sandbox.runtime.create_running_io(spec).await?;
     let mut stdin = io.stdin;
     let stderr_task = tokio::spawn(async move {

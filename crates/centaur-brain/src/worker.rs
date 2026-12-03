@@ -96,6 +96,9 @@ pub enum Command {
         /// The turn's verified LLM gateway token (`aud = "centaur-llm"`),
         /// forwarded on outbound model requests.
         llm_token: Option<codemode::LlmToken>,
+        /// The turn's verified upstream service token (`aud = "centaur-upstream"`),
+        /// forwarded to Code Mode connectors and leased hands.
+        upstream_token: Option<codemode::TurnToken>,
         reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
     },
     Interrupt {
@@ -253,6 +256,7 @@ impl Brain {
                 tool_token,
                 hands_token,
                 llm_token,
+                upstream_token,
                 reply,
             } => {
                 let outcome = self
@@ -264,6 +268,7 @@ impl Brain {
                         tool_token,
                         hands_token,
                         llm_token,
+                        upstream_token,
                     )
                     .await;
                 let _ = reply.send(outcome);
@@ -336,6 +341,7 @@ impl Brain {
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         llm_token: Option<codemode::LlmToken>,
+        upstream_token: Option<codemode::TurnToken>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| SubmitError::BadRequest(error.to_string()))?;
@@ -364,6 +370,7 @@ impl Brain {
                 tool_token,
                 hands_token,
                 llm_token,
+                upstream_token,
             )
             .await?;
         if outcome.created
@@ -550,6 +557,7 @@ impl Thread {
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         llm_token: Option<codemode::LlmToken>,
+        upstream_token: Option<codemode::TurnToken>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
@@ -565,6 +573,9 @@ impl Thread {
         }
         if let Some(token) = llm_token {
             metadata["llm_token"] = json!(token);
+        }
+        if let Some(token) = upstream_token {
+            metadata["upstream_token"] = json!(token);
         }
         let submission = Submission {
             request_id: request_id.to_owned(),

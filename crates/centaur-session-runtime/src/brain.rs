@@ -160,6 +160,7 @@ impl BrainClient {
         tool_token: Option<&str>,
         hands_token: Option<&str>,
         llm_token: Option<&str>,
+        upstream_token: Option<&str>,
         system_prompt: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
         let response = self
@@ -176,6 +177,7 @@ impl BrainClient {
                 tool_token,
                 hands_token,
                 llm_token,
+                upstream_token,
                 system_prompt,
             })
             .send()
@@ -312,6 +314,11 @@ struct SubmitTurn<'a> {
     /// outbound model requests as `X-Centaur-Turn-Token`.
     #[serde(skip_serializing_if = "Option::is_none")]
     llm_token: Option<&'a str>,
+    /// The turn's upstream service token (`centaur-upstream` audience),
+    /// forwarded to Code Mode connectors and leased hands as
+    /// `X-Centaur-Turn-Token`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_token: Option<&'a str>,
     /// The deployment's custom system prompt; absent when there is none. The
     /// brain applies the one the thread's first turn brought.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -600,6 +607,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -623,6 +631,7 @@ mod tests {
                 Some("token"),
                 None,
                 Some("llm-token"),
+                Some("upstream-token"),
                 Some("Answer in French."),
             )
             .await
@@ -639,6 +648,8 @@ mod tests {
         assert_eq!(turns[1].body["tool_token"], "token");
         assert!(turns[0].body.get("llm_token").is_none());
         assert_eq!(turns[1].body["llm_token"], "llm-token");
+        assert!(turns[0].body.get("upstream_token").is_none());
+        assert_eq!(turns[1].body["upstream_token"], "upstream-token");
         // No system prompt is no field.
         assert!(turns[0].body.get("system_prompt").is_none());
         assert_eq!(turns[1].body["system_prompt"], "Answer in French.");
@@ -661,6 +672,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,

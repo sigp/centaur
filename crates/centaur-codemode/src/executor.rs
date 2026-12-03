@@ -266,6 +266,8 @@ async fn exec(
             context: Some(context.to_string()),
             hand: request.hand,
             files: Some(files),
+            upstream_token: request.upstream_token,
+            thread_key: Some(turn.claims.thread_key.clone()),
         })
         .await;
     drop(scratch);
