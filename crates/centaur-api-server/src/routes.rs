@@ -347,7 +347,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .methods(
             "/api/hands/exec/{thread_key}",
             post(exec_hand_tool),
-            [(Method::POST, Capability::SessionsWrite)],
+            [(Method::POST, Capability::SessionsSandboxRelease)],
         )
         .methods(
             "/api/sandboxes/drain",

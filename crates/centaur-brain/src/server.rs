@@ -44,6 +44,8 @@ pub struct AppState {
     pub llm_verifier: TurnTokenVerifier,
     /// Verifies submitted upstream service turn tokens (`aud = "centaur-upstream"`).
     pub upstream_verifier: TurnTokenVerifier,
+    /// Verifies submitted hand upstream turn tokens (`aud = "centaur-hand-upstream"`).
+    pub hand_upstream_verifier: TurnTokenVerifier,
 }
 
 impl AppState {
@@ -141,10 +143,13 @@ struct SubmitRequest {
     #[serde(default)]
     llm_token: Option<String>,
     /// The turn's upstream service token (`aud = "centaur-upstream"`),
-    /// forwarded to Code Mode connectors and leased hands as
-    /// `X-Centaur-Turn-Token`.
+    /// forwarded to Code Mode connectors.
     #[serde(default)]
     upstream_token: Option<String>,
+    /// The turn's hand upstream token (`aud = "centaur-hand-upstream"`),
+    /// forwarded exclusively to leased hands as `X-Centaur-Turn-Token`.
+    #[serde(default)]
+    hand_upstream_token: Option<String>,
     /// The deployment's custom system prompt, from the Console; absent or
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
@@ -175,6 +180,11 @@ async fn submit(
     let llm_token = verified_llm_token(&state, &thread_key, request.llm_token.as_deref());
     let upstream_token =
         verified_upstream_token(&state, &thread_key, request.upstream_token.as_deref());
+    let hand_upstream_token = verified_hand_upstream_token(
+        &state,
+        &thread_key,
+        request.hand_upstream_token.as_deref(),
+    );
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -193,6 +203,7 @@ async fn submit(
         hands_token,
         llm_token,
         upstream_token,
+        hand_upstream_token,
         reply,
     })
     .await;
@@ -281,6 +292,23 @@ fn verified_upstream_token(
     token: Option<&str>,
 ) -> Option<TurnToken> {
     let (token, claims) = verified(&state.upstream_verifier, "upstream", thread_key, token)?;
+    Some(TurnToken {
+        token,
+        expires_at: claims.exp,
+    })
+}
+
+fn verified_hand_upstream_token(
+    state: &AppState,
+    thread_key: &str,
+    token: Option<&str>,
+) -> Option<TurnToken> {
+    let (token, claims) = verified(
+        &state.hand_upstream_verifier,
+        "hand upstream",
+        thread_key,
+        token,
+    )?;
     Some(TurnToken {
         token,
         expires_at: claims.exp,
@@ -485,7 +513,8 @@ mod tests {
     use super::*;
     use crate::{codemode::tests::keys, worker};
     use centaur_codemode_protocol::token::{
-        HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner, UPSTREAM_AUDIENCE,
+        HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
+        UPSTREAM_AUDIENCE,
     };
 
     struct Brain {
@@ -539,6 +568,11 @@ mod tests {
             upstream_verifier: TurnTokenVerifier::from_pem_for(
                 public.as_bytes(),
                 UPSTREAM_AUDIENCE,
+            )
+            .unwrap(),
+            hand_upstream_verifier: TurnTokenVerifier::from_pem_for(
+                public.as_bytes(),
+                HAND_UPSTREAM_AUDIENCE,
             )
             .unwrap(),
         };
@@ -633,6 +667,11 @@ mod tests {
             upstream_verifier: TurnTokenVerifier::from_pem_for(
                 public.as_bytes(),
                 UPSTREAM_AUDIENCE,
+            )
+            .unwrap(),
+            hand_upstream_verifier: TurnTokenVerifier::from_pem_for(
+                public.as_bytes(),
+                HAND_UPSTREAM_AUDIENCE,
             )
             .unwrap(),
         };

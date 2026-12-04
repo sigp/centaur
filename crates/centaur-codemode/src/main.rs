@@ -265,6 +265,7 @@ async fn run(cli: Cli) -> Result<()> {
                     hand: None,
                     files: None,
                     upstream_token: None,
+                    hand_upstream_token: None,
                     thread_key: None,
                 })
                 .await;

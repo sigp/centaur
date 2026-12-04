@@ -450,7 +450,9 @@ async fn finish(
     let thread_key = crate::routes::session_thread_key_from_request(&request);
 
     if let Some(prefixes) = caller.platform_prefixes()
-        && route.starts_with("/api/session/")
+        && (route.starts_with("/api/session/")
+            || route == "/api/hands/leases/{thread_key}"
+            || route == "/api/hands/exec/{thread_key}")
         && let Some(thread_key) = thread_key.clone()
         && !crate::routes::thread_key_matches_platform(prefixes, thread_key.as_str())
     {

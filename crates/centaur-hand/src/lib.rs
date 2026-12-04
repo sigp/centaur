@@ -68,6 +68,40 @@ struct RegisteredTool {
     freeform: bool,
 }
 
+struct TurnAuthState {
+    active_calls: usize,
+    last_token: Option<String>,
+    last_thread: Option<String>,
+}
+
+struct TurnAuthGuard {
+    state: Arc<AppState>,
+    held: bool,
+}
+
+impl Drop for TurnAuthGuard {
+    fn drop(&mut self) {
+        if !self.held {
+            return;
+        }
+        let mut guard = self
+            .state
+            .turn_auth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_calls = guard.active_calls.saturating_sub(1);
+        if guard.active_calls == 0 {
+            let token_path = self.state.centaur_dir.join("turn-token");
+            if let Err(error) = std::fs::remove_file(&token_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(%error, "failed to remove hand turn-token after tool call");
+            }
+            guard.last_token = None;
+        }
+    }
+}
+
 struct AppState {
     token: String,
     tools: HashMap<String, RegisteredTool>,
@@ -78,8 +112,9 @@ struct AppState {
     /// Directory where per-turn credentials/session metadata are materialized
     /// (`$HOME/.centaur`, i.e., `<workspace>/../.centaur`).
     centaur_dir: PathBuf,
-    /// Last materialized `(turn_token, thread_key)` to avoid redundant writes.
-    turn_auth: Mutex<(Option<String>, Option<String>)>,
+    /// Active call count + last materialized `(turn_token, thread_key)`.
+    /// `turn-token` is deleted as soon as the last in-flight tool call finishes.
+    turn_auth: Mutex<TurnAuthState>,
 }
 
 /// A running hand daemon.
@@ -169,7 +204,11 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         nanocode,
         calls: AtomicU64::new(0),
         centaur_dir,
-        turn_auth: Mutex::new((None, None)),
+        turn_auth: Mutex::new(TurnAuthState {
+            active_calls: 0,
+            last_token: None,
+            last_thread: None,
+        }),
     });
 
     let listener = TcpListener::bind(config.listen)
@@ -245,11 +284,11 @@ fn bearer(value: &str) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// Atomically write the turn's verified upstream token (`X-Centaur-Turn-Token`)
-/// and thread key (`X-Centaur-Thread`) into `<centaur_dir>` (`0600`) so CLIs
-/// running inside the hand (e.g. `slipway`) can authenticate directly with
-/// short-lived Ed25519 turn tokens without Console-synced static secrets.
-fn materialize_turn_auth(state: &AppState, headers: &HeaderMap) {
+/// Atomically write the turn's verified hand token (`X-Centaur-Turn-Token`)
+/// and thread key (`X-Centaur-Thread`) into `<centaur_dir>` (`0600`) for the
+/// duration of this tool call, returning an RAII guard that removes
+/// `turn-token` as soon as no tool call is in flight.
+fn acquire_turn_auth(state: &Arc<AppState>, headers: &HeaderMap) -> TurnAuthGuard {
     let turn_token = headers
         .get("x-centaur-turn-token")
         .and_then(|v| v.to_str().ok())
@@ -261,29 +300,37 @@ fn materialize_turn_auth(state: &AppState, headers: &HeaderMap) {
         .map(str::trim)
         .filter(|v| !v.is_empty());
     if turn_token.is_none() && thread_key.is_none() {
-        return;
+        return TurnAuthGuard {
+            state: Arc::clone(state),
+            held: false,
+        };
     }
     let mut guard = state
         .turn_auth
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.active_calls += 1;
     if let Some(token) = turn_token
-        && guard.0.as_deref() != Some(token)
+        && guard.last_token.as_deref() != Some(token)
     {
         if let Err(error) = write_secret_file(&state.centaur_dir, "turn-token", token) {
             warn!(%error, "failed to write hand turn-token");
         } else {
-            guard.0 = Some(token.to_owned());
+            guard.last_token = Some(token.to_owned());
         }
     }
     if let Some(thread) = thread_key
-        && guard.1.as_deref() != Some(thread)
+        && guard.last_thread.as_deref() != Some(thread)
     {
         if let Err(error) = write_secret_file(&state.centaur_dir, "slipway-session", thread) {
             warn!(%error, "failed to write hand slipway-session");
         } else {
-            guard.1 = Some(thread.to_owned());
+            guard.last_thread = Some(thread.to_owned());
         }
+    }
+    TurnAuthGuard {
+        state: Arc::clone(state),
+        held: true,
     }
 }
 
@@ -332,7 +379,7 @@ async fn call_tool(
         }
     };
 
-    materialize_turn_auth(&state, &headers);
+    let _turn_auth_guard = acquire_turn_auth(&state, &headers);
 
     let tool = Arc::clone(&entry.tool);
     let call_id = format!("hand-call-{}", state.calls.fetch_add(1, Ordering::Relaxed));

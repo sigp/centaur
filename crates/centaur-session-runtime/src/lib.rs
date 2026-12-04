@@ -18,8 +18,8 @@ use std::{
 };
 
 use centaur_codemode_protocol::token::{
-    HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, UPSTREAM_AUDIENCE, WORKFLOW_AUDIENCE,
-    WORKFLOW_TTL_SECS,
+    HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, UPSTREAM_AUDIENCE,
+    WORKFLOW_AUDIENCE, WORKFLOW_TTL_SECS,
 };
 pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
@@ -198,6 +198,10 @@ pub struct SessionRuntime {
     /// Whether `nanocode` turns also get a hands token, signed with the same
     /// key for the `centaur-hands` audience. Set when hands are enabled.
     hands_tokens: bool,
+    /// Tracks `(request_id, requester)` for the latest running brain turn per
+    /// thread so steering from a different requester starts a separate queued
+    /// turn with its own tokens instead of borrowing the first asker's token.
+    active_brain_requesters: Arc<Mutex<HashMap<ThreadKey, (String, Option<String>)>>>,
     /// Releases leased hands immediately on workflow completion/cancellation.
     hand_releaser: Option<Arc<dyn HandReleaser>>,
     /// The deployment's custom system prompt for `nanocode` turns. Without
@@ -780,6 +784,7 @@ impl SessionRuntime {
             brain: None,
             codemode_token_signer: None,
             hands_tokens: false,
+            active_brain_requesters: Arc::new(Mutex::new(HashMap::new())),
             hand_releaser: None,
             system_prompts: None,
             warm_pools: None,
@@ -2397,6 +2402,13 @@ impl SessionRuntime {
             self.brain_llm_token(thread_key, session, &request_id, input.metadata.as_ref());
         let upstream_token =
             self.brain_upstream_token(thread_key, session, &request_id, input.metadata.as_ref());
+        let hand_upstream_token = self.brain_hand_upstream_token(
+            thread_key,
+            session,
+            &request_id,
+            input.metadata.as_ref(),
+        );
+        let turn_requester = llm_requester_from_metadata(input.metadata.as_ref());
         let system_prompt = self
             .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
             .await?;
@@ -2410,9 +2422,14 @@ impl SessionRuntime {
                 hands_token.as_deref(),
                 llm_token.as_deref(),
                 upstream_token.as_deref(),
+                hand_upstream_token.as_deref(),
                 system_prompt.as_deref(),
             )
             .await?;
+        self.active_brain_requesters
+            .lock()
+            .await
+            .insert(thread_key.clone(), (submitted.request_id.clone(), turn_requester));
         info!(
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_brain_turn_submitted",
@@ -2654,10 +2671,8 @@ impl SessionRuntime {
     }
 
     /// The upstream service turn token (`aud = "centaur-upstream"`), forwarded
-    /// to Code Mode connectors (`ctx.env.CENTAUR_TURN_TOKEN`) and leased hands
-    /// (`X-Centaur-Turn-Token` → `~/.centaur/turn-token`) so downstream APIs
-    /// (e.g. Slipway) authenticate machine API requests cryptographically
-    /// without Console-synced bearer secrets.
+    /// to Code Mode connectors (`ctx.env.CENTAUR_TURN_TOKEN`) so downstream
+    /// APIs (e.g. Slipway) authenticate connector requests cryptographically.
     fn brain_upstream_token(
         &self,
         thread_key: &ThreadKey,
@@ -2687,6 +2702,48 @@ impl SessionRuntime {
                     thread_key = %thread_key,
                     %error,
                     "signing the upstream service turn token failed"
+                );
+                None
+            }
+        }
+    }
+
+    /// The hand upstream turn token (`aud = "centaur-hand-upstream"`),
+    /// forwarded exclusively to leased hands (`X-Centaur-Turn-Token` →
+    /// `~/.centaur/turn-token`). Separate audience from connectors so a token
+    /// observed inside a hand cannot impersonate a connector or LLM call.
+    fn brain_hand_upstream_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+        metadata: Option<&Value>,
+    ) -> Option<String> {
+        if !self.hands_tokens {
+            return None;
+        }
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: llm_requester_from_metadata(metadata),
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::default(),
+        };
+        match signer.sign_for(&grant, unix_now_secs(), HAND_UPSTREAM_AUDIENCE) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_hand_upstream_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the hand upstream turn token failed"
                 );
                 None
             }
@@ -2761,6 +2818,7 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         session: &Session,
         input_lines: Vec<String>,
+        steer_metadata: Option<&Value>,
     ) -> SteeringOutcome {
         let status = match brain.thread_status(thread_key).await {
             Ok(status) => status,
@@ -2793,6 +2851,37 @@ impl SessionRuntime {
                 execution_id: None,
             };
         };
+        let steer_requester = llm_requester_from_metadata(steer_metadata);
+        let active_entry = self
+            .active_brain_requesters
+            .lock()
+            .await
+            .get(thread_key)
+            .cloned();
+        // Only fold a reply into the running turn if it comes from the same
+        // requester (or both sides have no requester metadata). When a teammate
+        // replies in a shared thread while another person's turn is running,
+        // submit as a separate queued turn (`steer = false`) with fresh tokens
+        // signed for the replying user so the first person's token/notes are
+        // never reused.
+        let can_fold = match (&active_entry, &steer_requester) {
+            (Some((recorded_id, recorded_requester)), incoming)
+                if recorded_id == &active_request_id =>
+            {
+                recorded_requester == incoming
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !can_fold {
+            info!(
+                component = COMPONENT_SESSION_RUNTIME,
+                event = "session_brain_steer_requester_mismatch",
+                thread_key = %thread_key,
+                active_execution_id = %active_request_id,
+                "reply requester differs from running turn; queuing separate turn with fresh tokens"
+            );
+        }
         let input_lines = fold_brain_input_lines(input_lines);
         let input_lines = match self.persona_model(session) {
             Some(model) => input_lines_with_persona_model(input_lines, model),
@@ -2818,33 +2907,55 @@ impl SessionRuntime {
                     };
                 }
             };
-            // A steer folds into the running turn and uses its tokens. It
-            // mints none: a steer that becomes a turn of its own runs without
-            // Code Mode, so a hand would be no use to it.
+            let request_id = brain::new_request_id();
+            // Always mint fresh tokens for the replying user so that both
+            // requester-mismatched turns (`steer = false`) and raced steers
+            // that miss the running turn execute under the replying user's own
+            // credentials.
+            let grant = self
+                .brain_tool_token(thread_key, session, &request_id, steer_metadata)
+                .await;
+            let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+            let llm_token = self.brain_llm_token(thread_key, session, &request_id, steer_metadata);
+            let upstream_token =
+                self.brain_upstream_token(thread_key, session, &request_id, steer_metadata);
+            let hand_upstream_token = self.brain_hand_upstream_token(
+                thread_key,
+                session,
+                &request_id,
+                steer_metadata,
+            );
             match brain
                 .submit_turn(
                     thread_key,
-                    &brain::new_request_id(),
+                    &request_id,
                     input_line,
-                    true,
-                    None,
-                    None,
-                    None,
-                    None,
+                    can_fold,
+                    grant.as_ref().map(|(token, _)| token.as_str()),
+                    hands_token.as_deref(),
+                    llm_token.as_deref(),
+                    upstream_token.as_deref(),
+                    hand_upstream_token.as_deref(),
                     None,
                 )
                 .await
             {
                 Ok(submitted) if submitted.steered => {}
                 Ok(submitted) => {
-                    // The turn ended before the steer landed, so the brain
-                    // queued this line as a turn of its own.
-                    warn!(
-                        component = COMPONENT_SESSION_RUNTIME,
-                        event = "session_brain_steer_became_turn",
-                        thread_key = %thread_key,
-                        execution_id = %submitted.request_id,
-                        "brain queued a steer as a new turn"
+                    if can_fold {
+                        // The turn ended before the steer landed, so the brain
+                        // queued this line as a turn of its own.
+                        warn!(
+                            component = COMPONENT_SESSION_RUNTIME,
+                            event = "session_brain_steer_became_turn",
+                            thread_key = %thread_key,
+                            execution_id = %submitted.request_id,
+                            "brain queued a steer as a new turn"
+                        );
+                    }
+                    self.active_brain_requesters.lock().await.insert(
+                        thread_key.clone(),
+                        (submitted.request_id.clone(), steer_requester.clone()),
                     );
                     execution_id = submitted.request_id;
                 }
@@ -3039,8 +3150,13 @@ impl SessionRuntime {
         if let Some(session) = session.as_ref()
             && let Some(brain) = self.nanocode_brain(session)
         {
+            let steer_metadata = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User && m.metadata.is_object())
+                .map(|m| &m.metadata);
             return Some(
-                self.submit_brain_steer(&brain, thread_key, session, input_lines)
+                self.submit_brain_steer(&brain, thread_key, session, input_lines, steer_metadata)
                     .await,
             );
         }
@@ -8117,14 +8233,16 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
     )
 }
 
-/// Extract a sanitized human requester label (e.g. Mattermost username) from
-/// turn execute metadata for per-user LLM gateway spend attribution.
+/// Extract a sanitized human requester identity from turn execute metadata.
+/// Prefers immutable `user_id` (e.g. Mattermost account ID / verified email)
+/// over display `user_name` so downstream services can match on stable IDs.
 fn llm_requester_from_metadata(metadata: Option<&Value>) -> Option<String> {
     let meta = metadata?.as_object()?;
     let raw = meta
-        .get("user_name")
+        .get("user_id")
         .and_then(Value::as_str)
-        .or_else(|| meta.get("user_id").and_then(Value::as_str))?;
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| meta.get("user_name").and_then(Value::as_str))?;
     let trimmed = raw.trim().trim_start_matches('@');
     if trimmed.is_empty() {
         return None;
@@ -8879,6 +8997,7 @@ mod tests {
                 &thread_key,
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
+                None,
             )
             .await;
         assert_eq!(steered.status, SteeringStatus::Delivered);
@@ -8909,6 +9028,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nanocode_steer_from_different_requester_queues_new_turn() {
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        fake_brain.set_thread_status(json!({
+            "running": "exe_alice",
+            "queued": [],
+        }));
+        fake_brain.set_turn_response(json!({
+            "request_id": "exe_bob",
+            "status": "queued",
+            "created": true,
+            "steered": false,
+        }));
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain);
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        runtime.active_brain_requesters.lock().await.insert(
+            thread_key.clone(),
+            ("exe_alice".to_owned(), Some("mm_alice_id".to_owned())),
+        );
+
+        let bob_meta = json!({"user_id": "mm_bob_id", "user_name": "bob"});
+        assert_eq!(
+            llm_requester_from_metadata(Some(&bob_meta)).as_deref(),
+            Some("mm_bob_id")
+        );
+
+        let outcome = runtime
+            .submit_brain_steer(
+                &brain,
+                &thread_key,
+                &session,
+                vec![nanocode_steer_line(&thread_key)],
+                Some(&bob_meta),
+            )
+            .await;
+        assert_eq!(outcome.status, SteeringStatus::Delivered);
+        assert_eq!(outcome.execution_id.as_deref(), Some("exe_bob"));
+
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].body["steer"], false,
+            "different requester must queue a separate turn instead of folding"
+        );
+    }
+
+    #[tokio::test]
     async fn nanocode_steer_without_a_running_turn_is_not_submitted() {
         for thread_status in [
             json!({"running": null, "queued": []}),
@@ -8929,6 +9096,7 @@ mod tests {
                     &thread_key,
                     &session,
                     vec![nanocode_steer_line(&thread_key)],
+                    None,
                 )
                 .await;
             assert_eq!(idle.status, SteeringStatus::NoActiveExecution);
@@ -8963,6 +9131,7 @@ mod tests {
                 &thread_key,
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
+                None,
             )
             .await;
         assert_eq!(outcome.status, SteeringStatus::Delivered);
@@ -8990,6 +9159,7 @@ mod tests {
                 &thread_key,
                 &session,
                 vec![nanocode_steer_line(&thread_key)],
+                None,
             )
             .await;
         assert_eq!(outcome.status, SteeringStatus::NotDelivered);

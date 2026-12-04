@@ -267,6 +267,7 @@ async fn exec(
             hand: request.hand,
             files: Some(files),
             upstream_token: request.upstream_token,
+            hand_upstream_token: request.hand_upstream_token,
             thread_key: Some(turn.claims.thread_key.clone()),
         })
         .await;

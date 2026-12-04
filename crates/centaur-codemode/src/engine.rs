@@ -127,10 +127,13 @@ pub struct ExecRequest {
     pub files: Option<Files>,
     /// Optional verified upstream service turn token (`aud = "centaur-upstream"`),
     /// injected into connectors' `ctx.env.CENTAUR_TURN_TOKEN` (never into the
-    /// untrusted cell realm) and forwarded as `X-Centaur-Turn-Token` on hand
-    /// calls.
+    /// untrusted cell realm).
     #[serde(skip)]
     pub upstream_token: Option<String>,
+    /// Optional verified hand upstream turn token (`aud = "centaur-hand-upstream"`),
+    /// forwarded exclusively as `X-Centaur-Turn-Token` on hand calls.
+    #[serde(skip)]
+    pub hand_upstream_token: Option<String>,
     /// Verified thread key for the current turn, forwarded as `X-Centaur-Thread`
     /// on hand calls.
     #[serde(skip)]
@@ -393,6 +396,7 @@ impl Engine {
             hand: request.hand.clone(),
             files: request.files.clone().or_else(|| self.files.clone()),
             upstream_token: request.upstream_token.clone(),
+            hand_upstream_token: request.hand_upstream_token.clone(),
             thread_key: request.thread_key.clone(),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -779,6 +783,7 @@ struct Cell {
     hand: Option<HandTarget>,
     files: Option<Files>,
     upstream_token: Option<String>,
+    hand_upstream_token: Option<String>,
     thread_key: Option<String>,
     logs: Mutex<Vec<String>>,
     calls: Mutex<Vec<Call>>,
@@ -1150,7 +1155,7 @@ impl Cell {
                 .post(&url)
                 .bearer_auth(&hand.token)
                 .header("content-type", "application/json");
-            if let Some(token) = self.upstream_token.as_deref() {
+            if let Some(token) = self.hand_upstream_token.as_deref() {
                 req = req.header("x-centaur-turn-token", token);
             }
             if let Some(thread_key) = self.thread_key.as_deref() {
@@ -2393,6 +2398,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 hand: None,
                 files: None,
                 upstream_token: None,
+                hand_upstream_token: None,
                 thread_key: None,
             })
             .await
@@ -2766,6 +2772,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 hand: None,
                 files: None,
                 upstream_token: None,
+                hand_upstream_token: None,
                 thread_key: None,
             })
             .await;
@@ -2999,6 +3006,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand: None,
             files: None,
             upstream_token: None,
+                hand_upstream_token: None,
             thread_key: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -3144,6 +3152,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand: None,
             files: None,
             upstream_token: None,
+                hand_upstream_token: None,
             thread_key: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -3181,6 +3190,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 hand: None,
                 files: None,
                 upstream_token: Some("up-secret-jwt".to_owned()),
+                hand_upstream_token: Some("hand-secret-jwt".to_owned()),
                 thread_key: Some("mattermost:c1:r1".to_owned()),
             })
             .await;
@@ -3265,6 +3275,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand: None,
             files: None,
             upstream_token: None,
+                hand_upstream_token: None,
             thread_key: None,
         };
         let response = engine
@@ -3383,6 +3394,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 hand: Some(hand),
                 files: None,
                 upstream_token: None,
+                hand_upstream_token: None,
                 thread_key: None,
             })
             .await;
@@ -3466,6 +3478,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     hand: Some(hand),
                     files: None,
                     upstream_token: None,
+                hand_upstream_token: None,
                     thread_key: None,
                 })
                 .await

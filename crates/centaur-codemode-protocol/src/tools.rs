@@ -230,6 +230,8 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
 const MAX_RENDERED_CALLS: usize = 40;
 const MAX_RENDERED_SUBITEMS: usize = 3;
 const MAX_CALL_ERROR_CHARS: usize = 160;
+const MAX_URL_PATH_CHARS: usize = 128;
+const MAX_STEP_LOG_CHARS: usize = 4096;
 
 fn append_logs(text: &mut String, logs: &[String]) {
     if logs.is_empty() {
@@ -255,7 +257,8 @@ fn append_calls(text: &mut String, calls: &[ExecCall]) {
             calls.len() - MAX_RENDERED_CALLS
         ));
     }
-    text.push_str(&lines.join("\n"));
+    let joined = lines.join("\n");
+    text.push_str(&truncate_chars(&joined, MAX_STEP_LOG_CHARS));
 }
 
 fn format_call_line(call: &ExecCall) -> String {
@@ -285,7 +288,13 @@ fn format_call_line(call: &ExecCall) -> String {
             .files
             .iter()
             .take(MAX_RENDERED_SUBITEMS)
-            .map(|f| format!("{} {}", f.op.trim(), f.path.trim()))
+            .map(|f| {
+                format!(
+                    "{} {}",
+                    f.op.trim(),
+                    truncate_chars(f.path.trim(), MAX_URL_PATH_CHARS)
+                )
+            })
             .collect();
         if call.files.len() > MAX_RENDERED_SUBITEMS {
             parts.push(format!("+{} more", call.files.len() - MAX_RENDERED_SUBITEMS));
@@ -312,7 +321,7 @@ fn format_request(req: &ExecRequestRecord) -> String {
     } else {
         req.method.trim()
     };
-    let target = url_path(&req.url);
+    let target = truncate_chars(url_path(&req.url), MAX_URL_PATH_CHARS);
     match (req.status, req.error.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
         (Some(code), _) => format!("{method} {target} {code}"),
         (None, Some(_)) => format!("{method} {target} err"),

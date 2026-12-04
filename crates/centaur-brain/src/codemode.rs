@@ -19,7 +19,9 @@ use std::{
 
 use centaur_codemode_protocol::{
     EXECUTOR_URL_ENV, TOKEN_PUBLIC_KEY_ENV,
-    token::{HANDS_AUDIENCE, LLM_AUDIENCE, TurnTokenVerifier, UPSTREAM_AUDIENCE},
+    token::{
+        HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, LLM_AUDIENCE, TurnTokenVerifier, UPSTREAM_AUDIENCE,
+    },
     tools::{self, Rendered, ToolSpec},
     wire::{
         EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
@@ -72,6 +74,8 @@ pub struct Setup {
     pub llm_verifier: TurnTokenVerifier,
     /// Verifies the upstream service turn tokens api-rs submits.
     pub upstream_verifier: TurnTokenVerifier,
+    /// Verifies the hand upstream turn tokens api-rs submits.
+    pub hand_upstream_verifier: TurnTokenVerifier,
     pub endpoints: Endpoints,
 }
 
@@ -103,11 +107,15 @@ impl Setup {
             .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
         let upstream_verifier = TurnTokenVerifier::from_pem_for(pem.as_bytes(), UPSTREAM_AUDIENCE)
             .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
+        let hand_upstream_verifier =
+            TurnTokenVerifier::from_pem_for(pem.as_bytes(), HAND_UPSTREAM_AUDIENCE)
+                .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
         Ok(Self {
             verifier,
             hands_verifier,
             llm_verifier,
             upstream_verifier,
+            hand_upstream_verifier,
             endpoints: Endpoints {
                 executor_url: executor_url.trim_end_matches('/').to_owned(),
             },
@@ -232,6 +240,11 @@ impl CodeMode {
             .as_ref()
             .filter(|t| t.expires_at > now_secs())
             .map(|t| t.token.clone());
+        let hand_upstream_token = turn
+            .hand_upstream_token
+            .as_ref()
+            .filter(|t| t.expires_at > now_secs())
+            .map(|t| t.token.clone());
         let rendered = self
             .request(
                 kind,
@@ -240,6 +253,7 @@ impl CodeMode {
                 args,
                 turn.hand.clone(),
                 upstream_token,
+                hand_upstream_token,
             )
             .await;
         info!(
@@ -254,6 +268,7 @@ impl CodeMode {
         rendered
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
         kind: Kind,
@@ -262,6 +277,7 @@ impl CodeMode {
         args: Value,
         hand: Option<HandTarget>,
         upstream_token: Option<String>,
+        hand_upstream_token: Option<String>,
     ) -> Rendered {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
@@ -308,6 +324,7 @@ impl CodeMode {
                     cell_id: call_id.to_owned(),
                     hand,
                     upstream_token,
+                    hand_upstream_token,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
                 match self.post(&url, token, &body, EXEC_TIMEOUT).await {
@@ -441,6 +458,7 @@ pub struct Turn {
     pub token: Option<TurnToken>,
     pub hand: Option<HandTarget>,
     pub upstream_token: Option<TurnToken>,
+    pub hand_upstream_token: Option<TurnToken>,
 }
 
 /// The thread's running turn, as a tool call sees it.
@@ -455,8 +473,10 @@ pub struct Running {
     pub hands_token: Option<HandsToken>,
     /// The turn's verified LLM gateway token, forwarded on outbound model calls.
     pub llm_token: Option<LlmToken>,
-    /// The turn's verified upstream service token, forwarded to connectors and hands.
+    /// The turn's verified upstream service token, forwarded to connectors.
     pub upstream_token: Option<TurnToken>,
+    /// The turn's verified hand upstream token, forwarded to leased hands.
+    pub hand_upstream_token: Option<TurnToken>,
 }
 
 type RunningFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + 'a>>;
@@ -481,6 +501,8 @@ impl Turns for OneLog {
                 llm_token: Option<LlmToken>,
                 #[serde(default)]
                 upstream_token: Option<TurnToken>,
+                #[serde(default)]
+                hand_upstream_token: Option<TurnToken>,
             }
             let pending = self.pending().await.map_err(|error| error.to_string())?;
             let Some(record) = pending
@@ -498,6 +520,7 @@ impl Turns for OneLog {
                 hands_token: metadata.hands_token,
                 llm_token: metadata.llm_token,
                 upstream_token: metadata.upstream_token,
+                hand_upstream_token: metadata.hand_upstream_token,
             }))
         })
     }
@@ -560,6 +583,7 @@ impl Tool for CentaurTool {
                 token: running.token,
                 hand,
                 upstream_token: running.upstream_token,
+                hand_upstream_token: running.hand_upstream_token,
             };
             let rendered = match args {
                 Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
@@ -654,6 +678,7 @@ pub(crate) mod tests {
             }),
             hand: None,
             upstream_token: None,
+                hand_upstream_token: None,
         }
     }
 
@@ -934,6 +959,7 @@ pub(crate) mod tests {
             hands_token: None,
             llm_token: None,
             upstream_token: None,
+                hand_upstream_token: None,
         })));
         let output = execute_on_nanocode(&code_mode, running, None, "return 7").await;
         assert!(output.success);
@@ -985,6 +1011,7 @@ pub(crate) mod tests {
                 hands_token: None,
                 llm_token: None,
                 upstream_token: None,
+                hand_upstream_token: None,
             })),
         ] {
             let output = execute_on_nanocode(&code_mode, Arc::new(turns), None, "1").await;
@@ -1083,6 +1110,7 @@ pub(crate) mod tests {
             hands_token: Some(tests::hands_token("prn_ok", now_secs() + 600)),
             llm_token: None,
             upstream_token: None,
+                hand_upstream_token: None,
         })));
         let thread = hands.thread("thread-1", Arc::clone(&turns));
 

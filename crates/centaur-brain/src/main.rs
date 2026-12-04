@@ -123,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             hands_verifier: setup.hands_verifier,
             llm_verifier: setup.llm_verifier,
             upstream_verifier: setup.upstream_verifier,
+            hand_upstream_verifier: setup.hand_upstream_verifier,
         }),
     )
     .with_graceful_shutdown(async {

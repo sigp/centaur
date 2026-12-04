@@ -2,26 +2,31 @@
 
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, header},
 };
 use centaur_codemode_protocol::token::{
-    HANDS_AUDIENCE, ToolPolicy, TurnClaims, TurnGrant, TurnTokenSigner, TurnTokenVerifier,
-    UPSTREAM_AUDIENCE, bearer,
+    HAND_EXEC_TTL_SECS, HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, ToolPolicy, TurnClaims, TurnGrant,
+    TurnTokenSigner, TurnTokenVerifier, bearer,
 };
 use centaur_hands::{HandLease, HandPool, LeaseExpiry, LeaseRequest};
 use centaur_session_core::ThreadKey;
-use centaur_session_runtime::HandReleaser;
+use centaur_session_runtime::{HandReleaser, SessionRuntimeError};
+use centaur_session_sqlx::SessionStoreError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{ApiError, AppState};
+use crate::{
+    ApiError, AppState,
+    api_clients::{ApiClientContext, select_principal},
+    auth::{AuthenticatedCaller, CallerClass},
+};
 
 const ALLOWED_EXEC_TOOLS: &[&str] = &[
     "exec_command",
@@ -141,6 +146,14 @@ pub(crate) async fn release_hand_lease(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let hands = hands(&state)?;
     let hand_id = hands.release_thread(thread_key.as_str()).await?;
+    tracing::info!(
+        component = "api_server",
+        event = "hand_lease_released",
+        thread_key = %thread_key,
+        released = hand_id.is_some(),
+        hand_id = hand_id.as_deref().unwrap_or(""),
+        "released hand lease"
+    );
     Ok(Json(json!({
         "ok": true,
         "released": hand_id.is_some(),
@@ -173,20 +186,57 @@ fn default_exec_args() -> Value {
 
 /// Lease (or reuse) the thread's hand and execute one literal hand tool call
 /// directly without invoking an LLM turn. Protected by `GuardedRoutes`
-/// (`Capability::SessionsWrite`).
+/// (`Capability::SessionsSandboxRelease`).
 pub(crate) async fn exec_hand_tool(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
     Json(body): Json<HandExecRequest>,
 ) -> Result<Json<Value>, ApiError> {
     if !state.hands_enabled() {
         return Err(ApiError::NotFound("hands are not enabled".to_owned()));
     }
-    let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let principal = body.principal.trim();
-    if principal.is_empty() {
-        return Err(ApiError::BadRequest("principal is required".to_owned()));
+    if !matches!(caller.class(), CallerClass::Admin | CallerClass::ApiClient) {
+        return Err(ApiError::Forbidden(
+            "caller is not authorized to execute hand tools".to_owned(),
+        ));
     }
+    let started = Instant::now();
+    let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let requested_principal = body.principal.trim();
+    let existing_principal = if let Ok(runtime) = state.runtime() {
+        match runtime.session(&thread_key).await {
+            Ok(session) => session
+                .iron_control_principal
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty()),
+            Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
+    let principal = match (existing_principal.as_deref(), requested_principal) {
+        (Some(bound), req) if !req.is_empty() && req != bound => {
+            return Err(ApiError::Forbidden(
+                "principal does not match the thread's bound session principal".to_owned(),
+            ));
+        }
+        (Some(bound), _) => bound.to_owned(),
+        (None, req) if !req.is_empty() => req.to_owned(),
+        (None, _) => return Err(ApiError::BadRequest("principal is required".to_owned())),
+    };
+    let principal = if let Some(Extension(client)) = api_client {
+        let attached = client.principals(&state.console_db()?).await?;
+        select_principal(
+            &attached,
+            (!requested_principal.is_empty()).then_some(requested_principal),
+            existing_principal.as_deref(),
+        )?
+    } else {
+        principal
+    };
     let tool = body.tool.trim();
     if !ALLOWED_EXEC_TOOLS.contains(&tool) {
         return Err(ApiError::BadRequest(format!(
@@ -199,35 +249,36 @@ pub(crate) async fn exec_hand_tool(
         .pool
         .lease(LeaseRequest {
             thread_key: thread_key.as_str(),
-            principal,
+            principal: &principal,
         })
         .await?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
+    let requester = body
+        .requester
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
     let grant = TurnGrant {
-        principal: principal.to_owned(),
-        requester: body
-            .requester
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(ToOwned::to_owned),
+        principal: principal.clone(),
+        requester: requester.clone(),
         thread_key: thread_key.as_str().to_owned(),
         execution_id: format!("hand-exec-{}", Uuid::new_v4().simple()),
         tools: ToolPolicy::default(),
     };
-    let (upstream_token, _) = hands
+    let (hand_token, _) = hands
         .signer
-        .sign_for(&grant, now, UPSTREAM_AUDIENCE)
-        .map_err(|error| ApiError::Internal(format!("signing upstream turn token: {error}")))?;
+        .sign_for_with_ttl(&grant, now, HAND_UPSTREAM_AUDIENCE, HAND_EXEC_TTL_SECS)
+        .map_err(|error| ApiError::Internal(format!("signing hand turn token: {error}")))?;
     let url = format!("{}/tools/{tool}", lease.url.trim_end_matches('/'));
     let response = hands
         .http
         .post(&url)
         .header(header::AUTHORIZATION, format!("Bearer {}", lease.token))
-        .header("x-centaur-turn-token", upstream_token)
+        .header("x-centaur-turn-token", hand_token)
         .header("x-centaur-thread", thread_key.as_str())
         .json(&body.args)
         .send()
@@ -238,6 +289,19 @@ pub(crate) async fn exec_hand_tool(
         .json()
         .await
         .map_err(|error| ApiError::Internal(format!("unreadable hand response: {error}")))?;
+    tracing::info!(
+        component = "api_server",
+        event = "hand_tool_executed",
+        thread_key = %thread_key,
+        principal = %principal,
+        requester = requester.as_deref().unwrap_or(""),
+        tool = %tool,
+        hand_id = %lease.hand_id,
+        lease_id = %lease.lease_id,
+        status = status.as_u16(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "executed direct hand tool call"
+    );
     if !status.is_success() {
         return Err(ApiError::Internal(format!(
             "hand returned HTTP {}: {payload}",

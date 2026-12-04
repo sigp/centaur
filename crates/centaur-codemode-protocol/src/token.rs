@@ -35,19 +35,26 @@ pub const HANDS_AUDIENCE: &str = "centaur-hands";
 /// without receiving Code Mode or hands credentials.
 pub const LLM_AUDIENCE: &str = "centaur-llm";
 /// The audience of the upstream service turn token: forwarded by
-/// `centaur-codemode` to connectors (`ctx.env.CENTAUR_TURN_TOKEN`) and to
-/// leased `centaur-hand` pods (`X-Centaur-Turn-Token` → `~/.centaur/turn-token`)
-/// so downstream APIs (e.g. Slipway) authenticate machine API requests
+/// `centaur-codemode` to connectors (`ctx.env.CENTAUR_TURN_TOKEN`) so
+/// downstream APIs (e.g. Slipway) authenticate connector requests
 /// cryptographically without Console-synced bearer secrets. Distinct from
-/// [`LLM_AUDIENCE`] so neither hands nor connectors can call LLM gateway routes.
+/// [`LLM_AUDIENCE`] and [`HAND_UPSTREAM_AUDIENCE`].
 pub const UPSTREAM_AUDIENCE: &str = "centaur-upstream";
+/// The audience of the hand upstream turn token: forwarded to leased
+/// `centaur-hand` pods (`X-Centaur-Turn-Token` → `~/.centaur/turn-token`) so
+/// downstream APIs can distinguish code-execution hands from connectors and
+/// LLM gateway routes.
+pub const HAND_UPSTREAM_AUDIENCE: &str = "centaur-hand-upstream";
 /// The audience of the workflow host token: passed as `CENTAUR_WORKFLOW_TOKEN`
 /// to Python workflow-host sandboxes so downstream APIs (e.g. Slipway's
 /// `/api/v1/workflow/*` routes) authenticate workflow runs cryptographically.
 pub const WORKFLOW_AUDIENCE: &str = "centaur-workflow";
-/// How long a turn token is valid: the longest a turn is expected to run.
+/// How long a turn token is valid: matches long-running tasks (up to 8 hours).
 /// A steer re-mints it, so a turn that keeps being steered never runs out.
-pub const TTL_SECS: i64 = 60 * 60;
+pub const TTL_SECS: i64 = 8 * 60 * 60;
+/// How long a direct `/api/hands/exec` turn token is valid: minted fresh on
+/// each command invocation.
+pub const HAND_EXEC_TTL_SECS: i64 = 15 * 60;
 /// How long a workflow host token is valid: long enough for multi-stage runs
 /// between sandbox restarts/resumes.
 pub const WORKFLOW_TTL_SECS: i64 = 24 * 60 * 60;
@@ -527,16 +534,26 @@ mod tests {
         let (upstream, upstream_claims) = signer
             .sign_for(&grant(), now(), UPSTREAM_AUDIENCE)
             .expect("sign upstream");
+        let (hand_upstream, hand_upstream_claims) = signer
+            .sign_for_with_ttl(&grant(), now(), HAND_UPSTREAM_AUDIENCE, HAND_EXEC_TTL_SECS)
+            .expect("sign hand upstream");
         let (workflow, workflow_claims) = signer
             .sign_for_with_ttl(&grant(), now(), WORKFLOW_AUDIENCE, WORKFLOW_TTL_SECS)
             .expect("sign workflow");
         assert_eq!(upstream_claims.aud, UPSTREAM_AUDIENCE);
         assert_eq!(upstream_claims.exp - upstream_claims.iat, TTL_SECS);
+        assert_eq!(hand_upstream_claims.aud, HAND_UPSTREAM_AUDIENCE);
+        assert_eq!(
+            hand_upstream_claims.exp - hand_upstream_claims.iat,
+            HAND_EXEC_TTL_SECS
+        );
         assert_eq!(workflow_claims.aud, WORKFLOW_AUDIENCE);
         assert_eq!(workflow_claims.exp - workflow_claims.iat, WORKFLOW_TTL_SECS);
 
         let upstream_verifier =
             TurnTokenVerifier::from_pem_for(public.as_bytes(), UPSTREAM_AUDIENCE).unwrap();
+        let hand_upstream_verifier =
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), HAND_UPSTREAM_AUDIENCE).unwrap();
         let workflow_verifier =
             TurnTokenVerifier::from_pem_for(public.as_bytes(), WORKFLOW_AUDIENCE).unwrap();
         let llm_verifier =
@@ -547,6 +564,12 @@ mod tests {
             upstream_verifier.verify(&upstream).unwrap(),
             upstream_claims
         );
+        assert_eq!(
+            hand_upstream_verifier.verify(&hand_upstream).unwrap(),
+            hand_upstream_claims
+        );
+        assert!(upstream_verifier.verify(&hand_upstream).is_err());
+        assert!(hand_upstream_verifier.verify(&upstream).is_err());
         assert_eq!(
             workflow_verifier.verify(&workflow).unwrap(),
             workflow_claims
