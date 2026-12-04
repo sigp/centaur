@@ -633,6 +633,8 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
     let target = SessionTarget::from_thread_key(&thread_key);
+    let mut bot_model: Option<String> = None;
+    let mut bot_thinking_level: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
             if matches!(target, SessionTarget::SlackBot { .. }) {
@@ -674,6 +676,8 @@ async fn create_or_get_session(
                         "named Slack bots only support the nanocode harness".to_owned(),
                     ));
                 }
+                bot_model = admitted.bot.model.clone();
+                bot_thinking_level = admitted.bot.thinking_level.clone();
                 runtime
                     .create_or_get_session_with_principal(
                         &thread_key,
@@ -698,12 +702,14 @@ async fn create_or_get_session(
             }
         },
     };
-    let persona_model = runtime.persona_model(&outcome.session).map(str::to_owned);
+    let persona_model =
+        bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
         harness_switched: outcome.harness_switched,
         unavailable_requested_persona_id: outcome.unavailable_requested_persona_id,
         persona_model,
+        pinned_thinking_level: bot_thinking_level,
     }))
 }
 
@@ -1359,9 +1365,10 @@ async fn invoke_workflow_button(
                 centaur_workflows::slack_button_feedback::ButtonFeedback::from_invocation(
                     &invocation,
                 );
-            let request = state.auth.verify_workflow_button(invocation)?;
+            let verified = state.auth.verify_workflow_button(invocation)?;
+            let feedback = feedback.map(|feedback| feedback.with_bot_id(verified.bot_id));
             workflow_runtime(&state)?
-                .create_button_run(request, feedback)
+                .create_button_run(verified.request, feedback)
                 .await?
         }
         "mattermost" => {
