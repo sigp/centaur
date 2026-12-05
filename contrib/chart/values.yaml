@@ -48,7 +48,10 @@ ironProxy:
   # Optional list of host-scoped HTTP header injection grants sourced from
   # api-rs's environment (control_plane_env), e.g. Cloudflare Access service
   # tokens for read-only Grafana MCP endpoints. Each entry:
-  # { id, host, header, valueEnv, formatter? }.
+  # { id, host, header, valueEnv, formatter?, role? }.
+  # When `role` is omitted or "infra", the grant attaches to the default "infra"
+  # role; when set (e.g. "team-internal"), api-rs registers it on a separate
+  # non-default Console role so public principals do not inherit it.
   infraHeaderGrants: []
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
@@ -1153,6 +1156,10 @@ githubbot:
     tag: latest
     pullPolicy: Always
   userName: ""
+  # Optional Kubernetes Secret name supplying GITHUBBOT_TOKEN (defaults to the
+  # shared centaur-infra-env Secret). Set this when syncing the bot PAT directly
+  # from 1Password Connect via External Secrets.
+  tokenSecretName: ""
   # v2 PR self-management (only acts on PRs assigned to the bot account).
   # Auto-merge respects branch protection and is paused per-PR by the hold label
   # / draft status.
@@ -1181,6 +1188,8 @@ githubbot:
   terminationGracePeriodSeconds: 120
   extraEnv: {}
   resources: {}
+  nodeSelector: {}
+  tolerations: []
 
 # Discord chat ingress — mirrors slackbotv2, forwards to the api-rs control plane (:8080) over a
 # persistent Discord Gateway connection. Off by default; needs a Discord app + Message Content

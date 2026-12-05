@@ -34,6 +34,7 @@ const SLACK_DM_KIND: &str = "slack_dm";
 const SLACK_CHANNEL_KIND: &str = "slack_channel";
 const DISCORD_CHANNEL_KIND: &str = "discord_channel";
 const MATTERMOST_CHANNEL_KIND: &str = "mattermost_channel";
+const GITHUB_REPO_KIND: &str = "github_repo";
 const GITHUB_USER_KIND: &str = "github_user";
 const GITHUB_THREAD_PREFIXES: &[&str] = &[
     "github:",
@@ -165,6 +166,24 @@ pub fn derive_principal_with_slack_team(
                 .map(|name| format!("Mattermost Channel ~{name}"))
                 .unwrap_or_else(|| format!("Mattermost Channel {channel_id}")),
             kind: Some(MATTERMOST_CHANNEL_KIND.to_owned()),
+            slack_user_id: None,
+            slack_channel_id: None,
+            slack_team_id: None,
+            labels,
+        });
+    }
+
+    // GitHub sessions key on the repository so every PR, issue, review, and
+    // management thread on one repo shares one principal (mirrors the Slack and
+    // Mattermost channel model and lets preapproved admission approve a repo once).
+    if let Some((owner, repo)) = parse_github_repo(thread_key) {
+        let full_repo = format!("{owner}/{repo}");
+        let mut labels = BTreeMap::new();
+        labels.insert("github_repo".to_owned(), full_repo.clone());
+        return Ok(PrincipalRef {
+            foreign_id: format!("github-repo-{}-{}", slugify(owner), slugify(repo)),
+            name: format!("GitHub Repo {full_repo}"),
+            kind: Some(GITHUB_REPO_KIND.to_owned()),
             slack_user_id: None,
             slack_channel_id: None,
             slack_team_id: None,
@@ -426,6 +445,23 @@ fn parse_discord_segments(thread_key: &str) -> Option<(&str, Option<&str>)> {
     Some((guild, channel))
 }
 
+/// The ``(owner, repo)`` pair from a GitHub thread key across all four
+/// githubbot thread families (``github:``, ``github-issue:``, ``github-manage:``,
+/// ``github-review:``), or ``None`` when the key is not a valid GitHub repo thread.
+fn parse_github_repo(thread_key: &str) -> Option<(&str, &str)> {
+    let rest = GITHUB_THREAD_PREFIXES
+        .iter()
+        .find_map(|prefix| thread_key.strip_prefix(prefix))?;
+    let repo_segment = rest.split(':').next()?.trim();
+    let (owner, repo) = repo_segment.split_once('/')?;
+    let owner = owner.trim();
+    let repo = repo.trim();
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some((owner, repo))
+}
+
 /// The Linear issue id from a ``linear:<issue_id>[:…]`` thread key, or ``None``
 /// when the key is not a Linear thread. The linearbot encodes every agent
 /// session on an issue with the same ``linear:<issue_id>:s:<session_id>`` key,
@@ -614,17 +650,45 @@ mod tests {
             "github-issue:Contoso/app:12",
             "github-manage:Dunder/paper:12",
             "github-review:Tyrell/replicant:12",
-            "cron:T1:D1:ts",
         ] {
             let principal = derive_principal(thread_key, Some("U1"), None);
-            assert_eq!(
-                principal.foreign_id,
-                format!("thread-{}", slugify(thread_key))
-            );
-            assert_eq!(principal.kind, None);
+            assert_eq!(principal.kind.as_deref(), Some("github_repo"));
             assert_eq!(principal.slack_channel_id, None);
             assert_eq!(principal.slack_team_id, None);
         }
+
+        let cron = derive_principal("cron:T1:D1:ts", Some("U1"), None);
+        assert_eq!(cron.foreign_id, "thread-cron-t1-d1-ts");
+        assert_eq!(cron.kind, None);
+        assert_eq!(cron.slack_channel_id, None);
+        assert_eq!(cron.slack_team_id, None);
+    }
+
+    #[test]
+    fn github_threads_key_on_the_repository() {
+        for thread_key in [
+            "github:sigp/lighthouse:10675",
+            "github:sigp/lighthouse:10675:rc:4758824867",
+            "github:sigp/lighthouse:issue:42",
+            "github-issue:sigp/lighthouse:42",
+            "github-manage:sigp/lighthouse:10675",
+            "github-review:sigp/lighthouse:10675",
+        ] {
+            let principal = derive_principal(thread_key, None, None);
+            assert_eq!(principal.foreign_id, "github-repo-sigp-lighthouse");
+            assert_eq!(principal.name, "GitHub Repo sigp/lighthouse");
+            assert_eq!(principal.kind.as_deref(), Some("github_repo"));
+            assert_eq!(
+                principal.labels.get("github_repo").map(String::as_str),
+                Some("sigp/lighthouse")
+            );
+            assert_eq!(principal.slack_channel_id, None);
+            assert_eq!(principal.slack_team_id, None);
+        }
+
+        let malformed = derive_principal("github:not-a-repo", None, None);
+        assert_eq!(malformed.foreign_id, "thread-github-not-a-repo");
+        assert_eq!(malformed.kind, None);
     }
 
     #[test]

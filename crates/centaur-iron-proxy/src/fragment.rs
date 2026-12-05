@@ -321,6 +321,10 @@ pub struct InfraHeaderGrantConfig {
     pub value_env: String,
     #[serde(default)]
     pub formatter: Option<String>,
+    /// Optional Console role foreign_id (e.g. `"team-internal"`). When omitted or
+    /// `"infra"`, the grant registers on the shared default `"infra"` role.
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 fn valid_dns_hostname(host: &str) -> bool {
@@ -386,6 +390,14 @@ pub fn parse_infra_header_grants(raw: &str) -> Result<Vec<InfraHeaderGrantConfig
             return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
                 id: grant.id.clone(),
                 reason: "formatter cannot be blank when provided",
+            });
+        }
+        if let Some(role) = &grant.role
+            && !valid_provider_id(role)
+        {
+            return Err(IronProxyConfigError::InvalidInfraHeaderGrant {
+                id: grant.id.clone(),
+                reason: "role must match [a-z][a-z0-9_-]*",
             });
         }
     }

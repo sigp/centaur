@@ -23,7 +23,7 @@ use centaur_hands::{
 };
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
-    SessionRegistrar, register_role, register_role_and_prune,
+    SessionRegistrar, register_role_and_prune,
 };
 use centaur_iron_proxy::{
     ProxyFragment, SourceKind, SourcePolicy, bedrock_enabled, custom_provider_auth_fragments,
@@ -2214,22 +2214,18 @@ async fn register_role_with_retry(
 ) -> Result<String, RegisterError> {
     let mut backoff = IRON_CONTROL_REGISTER_INITIAL_BACKOFF;
     for attempt in 1..=IRON_CONTROL_REGISTER_MAX_ATTEMPTS {
-        let outcome = if spec.foreign_id == "infra" {
-            register_role_and_prune(client, spec, fragment, policy)
-                .await
-                .map(|(role_id, pruned)| {
-                    if pruned > 0 {
-                        info!(
-                            role = %spec.foreign_id,
-                            pruned,
-                            "pruned stale Centaur-managed static secret grants from infra role"
-                        );
-                    }
-                    role_id
-                })
-        } else {
-            register_role(client, spec, fragment, policy).await
-        };
+        let outcome = register_role_and_prune(client, spec, fragment, policy)
+            .await
+            .map(|(role_id, pruned)| {
+                if pruned > 0 {
+                    info!(
+                        role = %spec.foreign_id,
+                        pruned,
+                        "pruned stale Centaur-managed static secret grants from role"
+                    );
+                }
+                role_id
+            });
         match outcome {
             Ok(role_id) => return Ok(role_id),
             Err(error)
@@ -2814,7 +2810,9 @@ impl IronProxyArgs {
     /// role (see [`SessionRegistrar`]).
     fn roles_to_register(&self) -> Result<Vec<(RoleSpec, ProxyFragment)>, ServerError> {
         let infra = self.infra_fragment()?;
-        Ok(vec![(RoleSpec::infra(), infra)])
+        let mut roles = vec![(RoleSpec::infra(), infra)];
+        roles.extend(self.harness.scoped_header_grant_roles()?);
+        Ok(roles)
     }
 
     /// The full infra fragment: the shared infra secrets plus every available
@@ -3052,19 +3050,76 @@ impl IronProxyHarnessArgs {
         })
     }
 
+    fn parsed_header_grants(
+        &self,
+    ) -> Result<Vec<centaur_iron_proxy::InfraHeaderGrantConfig>, ServerError> {
+        match self.infra_header_grants.as_deref() {
+            Some(raw) => Ok(parse_infra_header_grants(raw)?),
+            None => match env::var("CENTAUR_INFRA_HEADER_GRANTS") {
+                Ok(raw) => Ok(parse_infra_header_grants(&raw)?),
+                Err(_) => Ok(Vec::new()),
+            },
+        }
+    }
+
+    /// Header grants scoped to a non-default Console role (e.g. `"team-internal"`),
+    /// registered separately from `"infra"` so public principals (such as GitHub repo
+    /// sessions) do not automatically inherit internal team credentials.
+    fn scoped_header_grant_roles(&self) -> Result<Vec<(RoleSpec, ProxyFragment)>, ServerError> {
+        let grants = self.parsed_header_grants()?;
+        let mut grouped: BTreeMap<String, Vec<centaur_iron_proxy::InfraHeaderGrantConfig>> =
+            BTreeMap::new();
+        for grant in grants {
+            if let Some(role) = grant.role.as_deref()
+                && role != "infra"
+            {
+                grouped.entry(role.to_owned()).or_default().push(grant);
+            }
+        }
+        let mut roles = Vec::with_capacity(grouped.len());
+        for (role_id, role_grants) in grouped {
+            let mut merged = ProxyFragment::default();
+            for fragment in infra_header_grant_fragments(&role_grants)? {
+                merge_fragment(&mut merged, fragment);
+            }
+            let display_name = role_id
+                .split(['-', '_'])
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut word = first.to_uppercase().to_string();
+                            word.push_str(chars.as_str());
+                            word
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            roles.push((
+                RoleSpec {
+                    foreign_id: role_id,
+                    name: display_name,
+                },
+                merged,
+            ));
+        }
+        Ok(roles)
+    }
+
     /// Every harness auth fragment to register. The configured engine's
     /// fragment is required (startup fails without it, as before); the other
     /// engines' fragments are added when their engine/auth-mode pair has one,
     /// so sessions restarted onto another harness still get working
     /// credentials through the proxy.
     fn fragments(&self) -> Result<Vec<ProxyFragment>, ServerError> {
-        let header_grants = match self.infra_header_grants.as_deref() {
-            Some(raw) => parse_infra_header_grants(raw)?,
-            None => match env::var("CENTAUR_INFRA_HEADER_GRANTS") {
-                Ok(raw) => parse_infra_header_grants(&raw)?,
-                Err(_) => Vec::new(),
-            },
-        };
+        let header_grants: Vec<_> = self
+            .parsed_header_grants()?
+            .into_iter()
+            .filter(|grant| grant.role.is_none() || grant.role.as_deref() == Some("infra"))
+            .collect();
         let header_fragments = infra_header_grant_fragments(&header_grants)?;
         let gateway = match self.llm_gateway_config.as_deref() {
             Some(raw) => parse_llm_gateway_config(raw)?,
@@ -5036,6 +5091,62 @@ mod tests {
                 "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
                 "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
                 "grafana-mcp-project-lighthouse.insigp.io".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn scoped_header_grants_register_on_non_default_role_outside_infra() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let harness = IronProxyHarnessArgs {
+            engine: HarnessType::Omp,
+            auth_mode: None,
+            llm_gateway_config: Some(
+                r#"{"url":"https://llm-gateway.llm-gateway.svc.cluster.local","tokenEnv":"LLM_GATEWAY_TOKEN","disableDirectProviders":true,"providers":[{"id":"anthropic","apiKeyEnv":"ANTHROPIC_API_KEY","header":"X-Api-Key"}]}"#
+                    .to_owned(),
+            ),
+            infra_header_grants: Some(
+                r#"[
+                    {"id":"grafana_mcp_cf_id","host":"grafana-mcp-project-lighthouse.insigp.io","header":"CF-Access-Client-Id","valueEnv":"GRAFANA_MCP_CF_CLIENT_ID","role":"team-internal"},
+                    {"id":"mattermost_auth","host":"chat.sigmapri.me","header":"Authorization","valueEnv":"MATTERMOST_BOT_TOKEN","formatter":"Bearer {{ .Value }}","role":"team-internal"}
+                ]"#
+                    .to_owned(),
+            ),
+        };
+        let infra_hosts: Vec<String> = harness
+            .fragments()
+            .unwrap()
+            .iter()
+            .flat_map(|f| &f.transforms)
+            .flat_map(|t| &t.config.secrets)
+            .flat_map(|s| &s.rules)
+            .filter_map(|r| r.get("host").and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        assert_eq!(
+            infra_hosts,
+            vec![
+                "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
+                "llm-gateway.llm-gateway.svc.cluster.local".to_owned(),
+            ]
+        );
+
+        let scoped = harness.scoped_header_grant_roles().unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].0.foreign_id, "team-internal");
+        assert_eq!(scoped[0].0.name, "Team Internal");
+        let scoped_hosts: Vec<String> = scoped[0]
+            .1
+            .transforms
+            .iter()
+            .flat_map(|t| &t.config.secrets)
+            .flat_map(|s| &s.rules)
+            .filter_map(|r| r.get("host").and_then(|v| v.as_str()).map(str::to_owned))
+            .collect();
+        assert_eq!(
+            scoped_hosts,
+            vec![
+                "grafana-mcp-project-lighthouse.insigp.io".to_owned(),
+                "chat.sigmapri.me".to_owned(),
             ]
         );
     }

@@ -161,8 +161,12 @@ const PERSONA_FLAG_PATTERN = valueFlagPattern("--persona", PERSONA_ID_SOURCE);
 /** Matches a whole persona id, in the shape `--persona` accepts. */
 export const PERSONA_ID_PATTERN = new RegExp(`^${PERSONA_ID_SOURCE}$`);
 
-// Single dash by design: a short per-turn knob (`-rsn high`).
-const REASONING_FLAG_PATTERN = valueFlagPattern("-rsn", String.raw`[A-Za-z-]+`);
+// Short per-turn knob (`-rsn high`), plus long aliases (`--rsn`, `--effort`).
+const REASONING_FLAG_PATTERNS = [
+  valueFlagPattern("-rsn", String.raw`[A-Za-z-]+`),
+  valueFlagPattern("--rsn", String.raw`[A-Za-z-]+`),
+  valueFlagPattern("--effort", String.raw`[A-Za-z-]+`),
+];
 
 // Codex reasoning efforts (turn/start `effort`), plus convenience aliases.
 const REASONING_EFFORTS: Record<string, string> = {
@@ -195,12 +199,14 @@ export function extractMessageOverrides(text: string): MessageOverrides {
     cleaned = stripMatch(cleaned, modelMatch);
   }
 
-  const reasoningMatch = REASONING_FLAG_PATTERN.exec(cleaned);
-  if (reasoningMatch) {
+  for (const pattern of REASONING_FLAG_PATTERNS) {
+    const reasoningMatch = pattern.exec(cleaned);
+    if (!reasoningMatch) continue;
     const normalized = REASONING_EFFORTS[reasoningMatch[1]!.toLowerCase()];
     if (normalized) {
       reasoning = normalized;
       cleaned = stripMatch(cleaned, reasoningMatch);
+      break;
     }
   }
 

@@ -24,6 +24,13 @@ describe("Mattermost chat controls", () => {
       provider: "amazon-bedrock",
       reasoning: "high",
     });
+    expect(
+      extractMessageOverrides("@centaur --model opus --effort high inspect this"),
+    ).toEqual({
+      cleanedText: "@centaur inspect this",
+      model: "claude-opus-5-5",
+      reasoning: "high",
+    });
     expect(extractPersonaOverride("--persona reviewer inspect this")).toEqual({
       cleanedText: "inspect this",
       personaId: "reviewer",

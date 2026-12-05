@@ -390,6 +390,28 @@ fn infra_header_grants_build_host_scoped_inject_fragments_without_placeholders()
 }
 
 #[test]
+fn infra_header_grants_accept_optional_role_and_reject_invalid_role() {
+    let raw = r#"[
+        {
+            "id": "grafana_mcp_lighthouse_cf_id",
+            "host": "grafana-mcp-project-lighthouse.insigp.io",
+            "header": "CF-Access-Client-Id",
+            "valueEnv": "GRAFANA_MCP_LIGHTHOUSE_CF_CLIENT_ID",
+            "role": "team-internal"
+        }
+    ]"#;
+    let grants = parse_infra_header_grants(raw).unwrap();
+    assert_eq!(grants[0].role.as_deref(), Some("team-internal"));
+
+    assert!(
+        parse_infra_header_grants(
+            r#"[{"id":"a","host":"example.com","header":"X-Test","valueEnv":"TEST_KEY","role":"Bad Role!"}]"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn infra_header_grants_reject_duplicate_ids_or_invalid_hosts() {
     assert!(
         parse_infra_header_grants(
