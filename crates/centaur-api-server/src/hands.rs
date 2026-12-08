@@ -7,8 +7,12 @@ use std::{
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{
+        Path, Query, State,
+        ws::{Message as AxumWsMessage, WebSocket as AxumWebSocket, WebSocketUpgrade},
+    },
     http::{HeaderMap, header},
+    response::Response,
 };
 use centaur_codemode_protocol::token::{
     HAND_EXEC_TTL_SECS, HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, ToolPolicy, TurnClaims, TurnGrant,
@@ -18,8 +22,14 @@ use centaur_hands::{HandLease, HandPool, LeaseExpiry, LeaseRequest};
 use centaur_session_core::ThreadKey;
 use centaur_session_runtime::{HandReleaser, SessionRuntimeError};
 use centaur_session_sqlx::SessionStoreError;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::{
+    Message as UpstreamWsMessage,
+    client::IntoClientRequest,
+    http::{HeaderName as WsHeaderName, HeaderValue as WsHeaderValue},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -184,29 +194,32 @@ fn default_exec_args() -> Value {
     json!({})
 }
 
-/// Lease (or reuse) the thread's hand and execute one literal hand tool call
-/// directly without invoking an LLM turn. Protected by `GuardedRoutes`
-/// (`Capability::SessionsSandboxRelease`).
-pub(crate) async fn exec_hand_tool(
-    State(state): State<AppState>,
-    Extension(caller): Extension<AuthenticatedCaller>,
+const PTY_PING_INTERVAL: Duration = Duration::from_secs(25);
+const PTY_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct HandPtyQuery {
+    #[serde(default)]
+    principal: String,
+    #[serde(default)]
+    requester: Option<String>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+async fn resolve_hand_principal(
+    state: &AppState,
     api_client: Option<Extension<ApiClientContext>>,
-    Path(raw_thread_key): Path<String>,
-    Json(body): Json<HandExecRequest>,
-) -> Result<Json<Value>, ApiError> {
-    if !state.hands_enabled() {
-        return Err(ApiError::NotFound("hands are not enabled".to_owned()));
-    }
-    if !matches!(caller.class(), CallerClass::Admin | CallerClass::ApiClient) {
-        return Err(ApiError::Forbidden(
-            "caller is not authorized to execute hand tools".to_owned(),
-        ));
-    }
-    let started = Instant::now();
-    let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let requested_principal = body.principal.trim();
+    thread_key: &ThreadKey,
+    raw_requested_principal: &str,
+) -> Result<String, ApiError> {
+    let requested_principal = raw_requested_principal.trim();
     let existing_principal = if let Ok(runtime) = state.runtime() {
-        match runtime.session(&thread_key).await {
+        match runtime.session(thread_key).await {
             Ok(session) => session
                 .iron_control_principal
                 .map(|p| p.trim().to_owned())
@@ -227,16 +240,98 @@ pub(crate) async fn exec_hand_tool(
         (None, req) if !req.is_empty() => req.to_owned(),
         (None, _) => return Err(ApiError::BadRequest("principal is required".to_owned())),
     };
-    let principal = if let Some(Extension(client)) = api_client {
+    if let Some(Extension(client)) = api_client {
         let attached = client.principals(&state.console_db()?).await?;
         select_principal(
             &attached,
             (!requested_principal.is_empty()).then_some(requested_principal),
             existing_principal.as_deref(),
-        )?
+        )
     } else {
-        principal
+        Ok(principal)
+    }
+}
+
+fn sign_hand_turn_token(
+    hands: &HandsRuntime,
+    thread_key: &ThreadKey,
+    principal: &str,
+    requester: Option<&str>,
+    prefix: &str,
+) -> Result<String, ApiError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let grant = TurnGrant {
+        principal: principal.to_owned(),
+        fallback_principal: None,
+        requester: requester.map(ToOwned::to_owned),
+        thread_key: thread_key.as_str().to_owned(),
+        execution_id: format!("{prefix}-{}", Uuid::new_v4().simple()),
+        tools: ToolPolicy::default(),
     };
+    let (token, _) = hands
+        .signer
+        .sign_for_with_ttl(&grant, now, HAND_UPSTREAM_AUDIENCE, HAND_EXEC_TTL_SECS)
+        .map_err(|error| ApiError::Internal(format!("signing hand turn token: {error}")))?;
+    Ok(token)
+}
+
+fn hand_pty_ws_url(base_url: &str, query: &HandPtyQuery) -> Result<String, ApiError> {
+    let trimmed = base_url.trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else {
+        return Err(ApiError::Internal(format!("unsupported hand url scheme: {trimmed}")));
+    };
+    let mut url = url::Url::parse(&format!("{ws_base}/pty"))
+        .map_err(|error| ApiError::Internal(format!("invalid hand pty url: {error}")))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        if let Some(cols) = query.cols {
+            pairs.append_pair("cols", &cols.to_string());
+        }
+        if let Some(rows) = query.rows {
+            pairs.append_pair("rows", &rows.to_string());
+        }
+        if let Some(cwd) = query.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pairs.append_pair("cwd", cwd);
+        }
+    }
+    Ok(url.into())
+}
+
+fn is_internal_auth_frame(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|v| v.get("type").and_then(Value::as_str).map(|t| t == "auth"))
+        .unwrap_or(false)
+}
+
+/// Lease (or reuse) the thread's hand and execute one literal hand tool call
+/// directly without invoking an LLM turn. Protected by `GuardedRoutes`
+/// (`Capability::SessionsSandboxRelease`).
+pub(crate) async fn exec_hand_tool(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
+    Path(raw_thread_key): Path<String>,
+    Json(body): Json<HandExecRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.hands_enabled() {
+        return Err(ApiError::NotFound("hands are not enabled".to_owned()));
+    }
+    if !matches!(caller.class(), CallerClass::Admin | CallerClass::ApiClient) {
+        return Err(ApiError::Forbidden(
+            "caller is not authorized to execute hand tools".to_owned(),
+        ));
+    }
+    let started = Instant::now();
+    let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let principal = resolve_hand_principal(&state, api_client, &thread_key, &body.principal).await?;
     let tool = body.tool.trim();
     if !ALLOWED_EXEC_TOOLS.contains(&tool) {
         return Err(ApiError::BadRequest(format!(
@@ -252,28 +347,19 @@ pub(crate) async fn exec_hand_tool(
             principal: &principal,
         })
         .await?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
     let requester = body
         .requester
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned);
-    let grant = TurnGrant {
-        principal: principal.clone(),
-        fallback_principal: None,
-        requester: requester.clone(),
-        thread_key: thread_key.as_str().to_owned(),
-        execution_id: format!("hand-exec-{}", Uuid::new_v4().simple()),
-        tools: ToolPolicy::default(),
-    };
-    let (hand_token, _) = hands
-        .signer
-        .sign_for_with_ttl(&grant, now, HAND_UPSTREAM_AUDIENCE, HAND_EXEC_TTL_SECS)
-        .map_err(|error| ApiError::Internal(format!("signing hand turn token: {error}")))?;
+    let hand_token = sign_hand_turn_token(
+        &hands,
+        &thread_key,
+        &principal,
+        requester.as_deref(),
+        "hand-exec",
+    )?;
     let url = format!("{}/tools/{tool}", lease.url.trim_end_matches('/'));
     let response = hands
         .http
@@ -317,6 +403,225 @@ pub(crate) async fn exec_hand_tool(
         "tool": tool,
         "result": payload,
     })))
+}
+
+/// Lease (or reuse) the thread's hand and bridge an interactive WebSocket PTY
+/// session directly to `centaur-hand`'s `/pty` endpoint while renewing the
+/// lease and refreshing the materialized turn token. Protected by `GuardedRoutes`
+/// (`Capability::SessionsSandboxRelease`).
+pub(crate) async fn pty_hand_session(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    api_client: Option<Extension<ApiClientContext>>,
+    Path(raw_thread_key): Path<String>,
+    Query(query): Query<HandPtyQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    if !state.hands_enabled() {
+        return Err(ApiError::NotFound("hands are not enabled".to_owned()));
+    }
+    if !matches!(caller.class(), CallerClass::Admin | CallerClass::ApiClient) {
+        return Err(ApiError::Forbidden(
+            "caller is not authorized to open hand PTY sessions".to_owned(),
+        ));
+    }
+    let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let principal = resolve_hand_principal(&state, api_client, &thread_key, &query.principal).await?;
+    let hands = hands(&state)?;
+    let lease = hands
+        .pool
+        .lease(LeaseRequest {
+            thread_key: thread_key.as_str(),
+            principal: &principal,
+        })
+        .await?;
+    let requester = query
+        .requester
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    let hand_token = sign_hand_turn_token(
+        &hands,
+        &thread_key,
+        &principal,
+        requester.as_deref(),
+        "hand-pty",
+    )?;
+    let ws_url = hand_pty_ws_url(&lease.url, &query)?;
+    let mut upstream_req = ws_url
+        .into_client_request()
+        .map_err(|error| ApiError::Internal(format!("building hand pty request: {error}")))?;
+    let auth_header = WsHeaderValue::from_str(&format!("Bearer {}", lease.token))
+        .map_err(|error| ApiError::Internal(format!("invalid hand bearer token: {error}")))?;
+    let turn_header = WsHeaderValue::from_str(&hand_token)
+        .map_err(|error| ApiError::Internal(format!("invalid hand turn token: {error}")))?;
+    let thread_header = WsHeaderValue::from_str(thread_key.as_str())
+        .map_err(|error| ApiError::Internal(format!("invalid thread header: {error}")))?;
+    upstream_req
+        .headers_mut()
+        .insert(WsHeaderName::from_static("authorization"), auth_header);
+    upstream_req
+        .headers_mut()
+        .insert(WsHeaderName::from_static("x-centaur-turn-token"), turn_header);
+    upstream_req
+        .headers_mut()
+        .insert(WsHeaderName::from_static("x-centaur-thread"), thread_header);
+
+    let (upstream_ws, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async(upstream_req),
+    )
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable("timed out connecting to hand PTY".to_owned()))?
+    .map_err(|error| ApiError::ServiceUnavailable(format!("hand PTY connection failed: {error}")))?;
+
+    Ok(ws.on_upgrade(move |client_ws| async move {
+        proxy_hand_pty(client_ws, upstream_ws, hands, lease, thread_key, principal, requester).await;
+    }))
+}
+
+async fn proxy_hand_pty<S>(
+    client_ws: AxumWebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<S>,
+    hands: HandsRuntime,
+    lease: HandLease,
+    thread_key: ThreadKey,
+    principal: String,
+    requester: Option<String>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    tracing::info!(
+        component = "api_server",
+        event = "hand_pty_opened",
+        thread_key = %thread_key,
+        principal = %principal,
+        requester = requester.as_deref().unwrap_or(""),
+        hand_id = %lease.hand_id,
+        lease_id = %lease.lease_id,
+        "opened direct hand PTY proxy session"
+    );
+
+    let (mut client_tx, mut client_rx) = client_ws.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream_ws.split();
+
+    let mut ping_tick = tokio::time::interval(PTY_PING_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_tick.tick().await;
+
+    let mut refresh_tick = tokio::time::interval(PTY_LEASE_REFRESH_INTERVAL);
+    refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    refresh_tick.tick().await;
+
+    loop {
+        tokio::select! {
+            incoming = client_rx.next() => {
+                match incoming {
+                    Some(Ok(AxumWsMessage::Binary(data))) => {
+                        if upstream_tx.send(UpstreamWsMessage::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Text(text))) => {
+                        if is_internal_auth_frame(&text) {
+                            continue;
+                        }
+                        if upstream_tx.send(UpstreamWsMessage::Text(text.as_str().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Ping(payload))) => {
+                        if client_tx.send(AxumWsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Pong(_))) => {}
+                    Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => {
+                        let _ = upstream_tx.send(UpstreamWsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            outgoing = upstream_rx.next() => {
+                match outgoing {
+                    Some(Ok(UpstreamWsMessage::Binary(data))) => {
+                        if client_tx.send(AxumWsMessage::Binary(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(UpstreamWsMessage::Text(text))) => {
+                        if client_tx.send(AxumWsMessage::Text(text.as_str().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(UpstreamWsMessage::Ping(payload))) => {
+                        if upstream_tx.send(UpstreamWsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(UpstreamWsMessage::Pong(_))) | Some(Ok(UpstreamWsMessage::Frame(_))) => {}
+                    Some(Ok(UpstreamWsMessage::Close(_))) | Some(Err(_)) | None => {
+                        let _ = client_tx.send(AxumWsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            _ = ping_tick.tick() => {
+                if client_tx.send(AxumWsMessage::Ping(Default::default())).await.is_err()
+                    || upstream_tx.send(UpstreamWsMessage::Ping(Default::default())).await.is_err()
+                {
+                    break;
+                }
+            }
+            _ = refresh_tick.tick() => {
+                if let Err(error) = hands.pool.touch(&lease.lease_id, thread_key.as_str(), &principal).await {
+                    tracing::warn!(
+                        component = "api_server",
+                        thread_key = %thread_key,
+                        lease_id = %lease.lease_id,
+                        %error,
+                        "failed to renew hand lease during active PTY session"
+                    );
+                }
+                match sign_hand_turn_token(
+                    &hands,
+                    &thread_key,
+                    &principal,
+                    requester.as_deref(),
+                    "hand-pty",
+                ) {
+                    Ok(fresh) => {
+                        let payload = json!({ "type": "auth", "turn_token": fresh }).to_string();
+                        if upstream_tx.send(UpstreamWsMessage::Text(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            component = "api_server",
+                            thread_key = %thread_key,
+                            ?error,
+                            "failed to refresh hand PTY turn token"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    tracing::info!(
+        component = "api_server",
+        event = "hand_pty_closed",
+        thread_key = %thread_key,
+        principal = %principal,
+        requester = requester.as_deref().unwrap_or(""),
+        hand_id = %lease.hand_id,
+        lease_id = %lease.lease_id,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "closed direct hand PTY proxy session"
+    );
 }
 
 /// The routes exist only when hands are enabled, so a missing runtime means
