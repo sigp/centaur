@@ -264,6 +264,7 @@ pub(crate) async fn exec_hand_tool(
         .map(ToOwned::to_owned);
     let grant = TurnGrant {
         principal: principal.clone(),
+        fallback_principal: None,
         requester: requester.clone(),
         thread_key: thread_key.as_str().to_owned(),
         execution_id: format!("hand-exec-{}", Uuid::new_v4().simple()),

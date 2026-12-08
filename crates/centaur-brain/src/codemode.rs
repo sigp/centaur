@@ -197,6 +197,7 @@ impl CodeMode {
         thread_key: &str,
         log: &Arc<dyn Turns>,
         hands: Option<Arc<crate::hands::ThreadHands>>,
+        tracer: Option<Arc<crate::otel::ThreadTracer>>,
     ) -> Vec<CentaurTool> {
         Kind::ALL
             .into_iter()
@@ -207,6 +208,7 @@ impl CodeMode {
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
                 hands: hands.clone(),
+                tracer: tracer.clone(),
             })
             .collect()
     }
@@ -235,27 +237,7 @@ impl CodeMode {
             return Rendered::error(EXPIRED);
         }
         let started = std::time::Instant::now();
-        let upstream_token = turn
-            .upstream_token
-            .as_ref()
-            .filter(|t| t.expires_at > now_secs())
-            .map(|t| t.token.clone());
-        let hand_upstream_token = turn
-            .hand_upstream_token
-            .as_ref()
-            .filter(|t| t.expires_at > now_secs())
-            .map(|t| t.token.clone());
-        let rendered = self
-            .request(
-                kind,
-                &token.token,
-                call_id,
-                args,
-                turn.hand.clone(),
-                upstream_token,
-                hand_upstream_token,
-            )
-            .await;
+        let rendered = self.request(kind, turn, &token.token, call_id, args).await;
         info!(
             thread_key,
             request_id,
@@ -268,20 +250,18 @@ impl CodeMode {
         rendered
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
         kind: Kind,
+        turn: &Turn,
         token: &str,
         call_id: &str,
         args: Value,
-        hand: Option<HandTarget>,
-        upstream_token: Option<String>,
-        hand_upstream_token: Option<String>,
     ) -> Rendered {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
         };
+        let traceparent = turn.traceparent.as_deref();
         match kind {
             Kind::Search => {
                 let body: SearchRequest = match serde_json::from_value(args) {
@@ -289,7 +269,17 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let url = format!("{}{SEARCH_PATH}", self.endpoints.executor_url);
-                match self.post(&url, token, &body, CATALOG_TIMEOUT).await {
+                match http::post_json(
+                    &self.client,
+                    &SERVICE,
+                    &url,
+                    token,
+                    &body,
+                    CATALOG_TIMEOUT,
+                    traceparent,
+                )
+                .await
+                {
                     Ok(Reply::Ok(body)) => tools::render_search(body),
                     Ok(reply) => reply.failure("search"),
                     Err(message) => Rendered::error(message),
@@ -301,7 +291,17 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let url = format!("{}{LOAD_PATH}", self.endpoints.executor_url);
-                match self.post(&url, token, &body, CATALOG_TIMEOUT).await {
+                match http::post_json(
+                    &self.client,
+                    &SERVICE,
+                    &url,
+                    token,
+                    &body,
+                    CATALOG_TIMEOUT,
+                    traceparent,
+                )
+                .await
+                {
                     Ok(Reply::Ok(reply)) => tools::render_load(&reply),
                     Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
                         tools::render_unknown_tool(&body.tool)
@@ -322,12 +322,30 @@ impl CodeMode {
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
-                    hand,
-                    upstream_token,
-                    hand_upstream_token,
+                    hand: turn.hand.clone(),
+                    upstream_token: turn
+                        .upstream_token
+                        .as_ref()
+                        .filter(|t| t.expires_at > now_secs())
+                        .map(|t| t.token.clone()),
+                    hand_upstream_token: turn
+                        .hand_upstream_token
+                        .as_ref()
+                        .filter(|t| t.expires_at > now_secs())
+                        .map(|t| t.token.clone()),
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
-                match self.post(&url, token, &body, EXEC_TIMEOUT).await {
+                match http::post_json(
+                    &self.client,
+                    &SERVICE,
+                    &url,
+                    token,
+                    &body,
+                    EXEC_TIMEOUT,
+                    traceparent,
+                )
+                .await
+                {
                     Ok(Reply::Ok(body)) => tools::render_exec(body).unwrap_or_else(|error| {
                         Rendered::error(format!(
                             "The executor answered an unreadable cell: {error}"
@@ -338,15 +356,6 @@ impl CodeMode {
                 }
             }
         }
-    }
-    async fn post(
-        &self,
-        url: &str,
-        token: &str,
-        body: &impl Serialize,
-        timeout: Duration,
-    ) -> Result<Reply, String> {
-        http::post_json(&self.client, &SERVICE, url, token, body, timeout).await
     }
 }
 
@@ -401,6 +410,7 @@ pub struct CentaurTool {
     thread_key: String,
     log: Arc<dyn Turns>,
     hands: Option<Arc<crate::hands::ThreadHands>>,
+    tracer: Option<Arc<crate::otel::ThreadTracer>>,
 }
 
 /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
@@ -459,6 +469,7 @@ pub struct Turn {
     pub hand: Option<HandTarget>,
     pub upstream_token: Option<TurnToken>,
     pub hand_upstream_token: Option<TurnToken>,
+    pub traceparent: Option<String>,
 }
 
 /// The thread's running turn, as a tool call sees it.
@@ -577,6 +588,10 @@ impl Tool for CentaurTool {
                         .and_then(|hands| hands.target_for(running.hands_token.as_ref()))
                 })
                 .flatten();
+            let traceparent = self
+                .tracer
+                .as_deref()
+                .and_then(|tracer| tracer.traceparent(&running.request_id));
             let turn = Turn {
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
@@ -584,6 +599,7 @@ impl Tool for CentaurTool {
                 hand,
                 upstream_token: running.upstream_token,
                 hand_upstream_token: running.hand_upstream_token,
+                traceparent,
             };
             let rendered = match args {
                 Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
@@ -678,7 +694,8 @@ pub(crate) mod tests {
             }),
             hand: None,
             upstream_token: None,
-                hand_upstream_token: None,
+            hand_upstream_token: None,
+            traceparent: None,
         }
     }
 
@@ -974,7 +991,7 @@ pub(crate) mod tests {
         hands: Option<Arc<crate::hands::ThreadHands>>,
         code: &str,
     ) -> ToolOutput {
-        let tools = code_mode.tools("thread-1", &turns, hands);
+        let tools = code_mode.tools("thread-1", &turns, hands, None);
         let input =
             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
         let (sender, receiver) = tokio::sync::oneshot::channel();

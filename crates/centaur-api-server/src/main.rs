@@ -161,6 +161,17 @@ async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) 
     }
 }
 
+fn bot_brain_config(bot: centaur_console_db::areas::bots::BotSessionRuntime) -> BotBrainConfig {
+    BotBrainConfig {
+        principal_id: bot
+            .principal_id
+            .map(|id| centaur_console_db::oid("prn", id)),
+        system_prompt: bot.system_prompt,
+        model: bot.model,
+        thinking_level: bot.thinking_level,
+    }
+}
+
 /// The custom system prompt for `nanocode` brain turns: deployment inline
 /// overlay prompt (`overlay.systemPrompt`), any mounted overlay repo
 /// `SYSTEM_PROMPT.md` files (read live so `repo-cache` syncs apply without a
@@ -239,13 +250,20 @@ impl SystemPromptSource for BrainSystemPromptSource {
         };
         centaur_console_db::areas::bots::find_bot_runtime_by_slug(pool, bot_slug)
             .await
-            .map(|bot| {
-                bot.map(|b| BotBrainConfig {
-                    system_prompt: b.system_prompt,
-                    model: b.model,
-                    thinking_level: b.thinking_level,
-                })
-            })
+            .map(|bot| bot.map(bot_brain_config))
+            .map_err(|error| error.to_string())
+    }
+
+    async fn principal_default_bot_config(
+        &self,
+        principal_id: &str,
+    ) -> Result<Option<BotBrainConfig>, String> {
+        let Some(pool) = &self.console_db else {
+            return Ok(None);
+        };
+        centaur_console_db::areas::bots::find_default_bot_for_principal(pool, principal_id)
+            .await
+            .map(|bot| bot.map(bot_brain_config))
             .map_err(|error| error.to_string())
     }
 

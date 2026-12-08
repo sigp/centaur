@@ -1100,14 +1100,14 @@ The `provider` field is validated against the [supported providers](#supported-p
 | `provider`             | required    | The provider strategy. See [supported providers](#supported-providers). |
 | `provider_config`      | conditional | Required for `"custom"` and must be empty (`{}`) otherwise. An object with `authorization_endpoint`, `token_endpoint`, `resource`, and optionally `userinfo_endpoint` and `revocation_endpoint` (RFC 7009, used by Disconnect), each an `https` URL. |
 | `client_id`            | required    | OAuth client id. Not secret; returned in responses. |
-| `client_secret`        | required on create | OAuth client secret. Write-only and encrypted at rest; on update it is only changed when supplied. Never returned. |
+| `client_secret`        | conditional | OAuth client secret. Optional for public clients using PKCE (`token_endpoint_auth_method: none`); required for providers using `client_secret_basic` (such as `zoom`). Write-only and encrypted at rest; omitted or blank values preserve the stored secret on update, and `null` clears it. Never returned. |
 | `allowed_scopes`       | required    | Non-empty array of scope strings the start endpoint requests. A flow's optional `scopes` param must be a subset; omitting it requests all of these. |
 | `enabled`              | optional    | Defaults to `true`. A disabled app rejects new consent flows; existing credentials keep refreshing. |
 | `shared`               | optional    | Defaults to `false`. One admin-connected account with role-granted access. Create-only; changes return `422`. Incompatible with `always_available`. |
 | `always_available`     | optional    | Defaults to `false`. Use the connecting user's credential automatically whenever they ask the bot, not only in their DMs. |
 | `owner_only`           | optional    | Defaults to `false`. Each Console user's connection is keyed by that user (no provider identity is resolved) and its token is delivered only to that user's own principals through a direct grant -- never roles, other principals, or email matching -- and only while live, the app enabled, and the user active. Create-only; changes return `422`. Incompatible with `shared`. |
 
-The `client_secret` is required and write-only: it is accepted on writes but never returned in any response.
+The `client_secret` is write-only: it is accepted on writes but never returned in any response. Omit it when registering a public client with PKCE (`S256`).
 
 ### Create
 
@@ -1264,7 +1264,7 @@ A tampered, expired, or missing flow state or cookie renders an error page with 
 | Slack     | `slack`          |
 | Zoom      | `zoom`           |
 
-The `custom` provider connects an authorization server that needs no provider-specific code, such as a remote MCP server whose client was registered in advance. It runs the authorization-code flow with PKCE (`S256`), authenticates to the token endpoint with `client_secret_post`, and sends `resource` as the RFC 8707 resource indicator on the authorization, token, and refresh requests. The account identity is the `sub` (plus `email` and `name`, when present) returned by `userinfo_endpoint`. Without a `userinfo_endpoint`, the access token must be a JWT, and the identity comes from its claims. The minted token is injected only for requests to the host and path of `resource`, and refreshes keep the granted scopes.
+The `custom` provider connects an authorization server that needs no provider-specific code, such as a remote MCP server whose client was registered in advance. It runs the authorization-code flow with PKCE (`S256`), authenticates to the token endpoint with `client_secret_post` (or `none` when no `client_secret` is set), and sends `resource` as the RFC 8707 resource indicator on the authorization, token, and refresh requests. The account identity is the `sub` (plus `email` and `name`, when present) returned by `userinfo_endpoint`. Without a `userinfo_endpoint`, the access token must be a JWT, and the identity comes from its claims. The minted token is injected only for requests to the host and path of `resource`, and refreshes keep the granted scopes.
 
 Slack OAuth apps may use token rotation or long-lived tokens. When token rotation is enabled, the callback stores the returned refresh token and the broker refresh loop keeps the access token fresh. When Slack returns a long-lived token without a refresh token or expiry, the credential is stored without scheduling broker refresh.
 Slack OAuth apps should use normal Slack API scopes such as `channels:history`, not Sign in with Slack scopes such as `openid`, `email`, or `profile`.
@@ -1559,6 +1559,8 @@ Returns `201`. The plaintext `token` is included **only** in this create respons
 
 Tasks run one agent prompt and deliver the result to Slack. api-rs runs them, on schedule and on demand. A task may have a five-field cron schedule in Pacific Time: each field takes numbers, `*`, ranges (`1-5`), steps on `*` or a range (`*/15`, `9-17/2`), and comma-separated lists, and the month and weekday fields also take three-letter names (`jan`, `mon-fri`). Sunday is `0` or `7`. When both day fields are restricted, a day matching either runs. Seconds, `@daily`-style shortcuts, `L`, `#`, `?`, and wrapping ranges such as `fri-mon` are rejected with `422` on `cron_expression`. Omitting `cron_expression` or sending `null` or an empty string makes it manual-only. Task IDs use the `tsk_` prefix. The `delivery_channel` can be a Slack channel ID available to the task author, or the special value `dm`, which resolves to the linked user's Slack direct message when the task is created or updated.
 
+A task may also set `harness`, `model`, and `reasoning` for its agent turn. `harness` is one of the lowercase `HarnessType` values (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, or `omp`), stored lowercased; when omitted, the task runs on the deployment's default harness. `model` must be a model ID that the selected harness serves, in the shape Slack's `--model` flag accepts: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit (for example `provider/modelId` on OMP and Pi). `reasoning` is one of Slack's canonical `-rsn` levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`, and is stored lowercased. Claude Code, Pi, and OMP run a level they do not support at their default; Codex and Hermes pass the level to the model, which may reject it and fail the run; Amp and Nanocode ignore it. A new task without them runs the deployment defaults. On update, an omitted field keeps its stored value, and `null` or an empty string clears it back to the default. Console checks only the known harness names and the shape of `model`: an unconfigured harness or a model the harness rejects fails the run. The failure is not posted to Slack or recorded in `last_error`; admins can see it on the Workflows page. A persona that pins a harness or model overrides the task's; when the task asked for a different model, its `reasoning` is dropped too, while a task that sets only `reasoning` keeps it.
+
 These endpoints use the sandbox entitlement JWT injected by `iron-proxy`. For most sandboxes, every operation requires an active Console user linked to the sandbox principal and is scoped to tasks owned by that user. A task owned by another user returns `404`.
 
 When the sandbox principal is a Slack channel, the endpoints manage that channel's tasks instead. Any Slack user from a workspace the bot is installed in who requests the current turn may list, create, update, delete, or run them; no Console account is required. A turn without such a requester, such as a scheduled run, receives `403`. Channel tasks run with the channel principal's permissions and always deliver to the channel; omit `data.delivery_channel` or pass the channel's ID, since any other value returns `422`.
@@ -1569,14 +1571,14 @@ To create a task for the requester instead, a Slack channel session sends `data.
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/sandbox/scheduled_tasks` | List the linked user's tasks. |
 | `GET` | `/api/v1/sandbox/scheduled_tasks/:id` | Read one owned task by `tsk_...` OID. |
-| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.enabled`, and `data.owner` (`me`). |
-| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` to `null` or an empty string to make the task manual-only. |
+| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.enabled`, `data.harness`, `data.model`, `data.reasoning`, and `data.owner` (`me`). |
+| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` to `null` or an empty string to make the task manual-only, and `data.harness`, `data.model`, or `data.reasoning` to `null` or an empty string to use the default. |
 | `DELETE` | `/api/v1/sandbox/scheduled_tasks/:id` | Delete an owned task. Returns `204`. |
 | `POST` | `/api/v1/sandbox/scheduled_tasks/:id/run` | Start an immediate run. Returns `202` with the task, `queued: true`, and the workflow `run_id`. Disabled tasks, and tasks whose owner can no longer deliver to the destination, return `422`; `503` means the run could not be started. |
 
 The admin API also exposes `GET /api/v1/scheduled_tasks/:id` for scheduled workflows to read the task's current ID, enabled state, and delivery channel. It requires an active admin API key, returns `404` for deleted tasks, and sets `Cache-Control: no-store`.
 
-Responses include the task's optional cron expression, fixed timezone, human-readable schedule, enabled state, next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit `cron_expression` when creating a manual-only task, or pass `cron_expression: ""` to `update_scheduled_task` to remove an existing recurring schedule.
+Responses include the task's optional cron expression, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit `cron_expression` when creating a manual-only task, or pass `cron_expression: ""` to `update_scheduled_task` to remove an existing recurring schedule.
 
 ## Skills
 
@@ -1835,7 +1837,7 @@ changes. Responses use the same [conventions](#conventions) and
     "acting_admin": true,
     "features": { "api_clients": false, "password_login": true },
     "nav": {
-      "control": true, "principals": true, "roles": true, "secrets": true,
+      "control": true, "principals": true, "bots": true, "roles": true, "secrets": true,
       "credentials": true, "oauth_apps": true, "users": true, "api_clients": false,
       "settings": true, "workflows": true, "integrations": true, "skills": true,
       "scheduled_tasks": true
@@ -2007,15 +2009,15 @@ Console-only actions:
 ```json
 {
   "data": [
-    { "key": "google", "display_name": "Google", "presettable": false, "config_keys": [], "optional_config_keys": [] },
-    { "key": "custom", "display_name": "Custom", "presettable": false,
+    { "key": "google", "display_name": "Google", "presettable": false, "client_secret_required": false, "config_keys": [], "optional_config_keys": [] },
+    { "key": "custom", "display_name": "Custom", "presettable": false, "client_secret_required": false,
       "config_keys": ["authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "resource"],
       "optional_config_keys": ["userinfo_endpoint", "revocation_endpoint"] }
   ]
 }
 ```
 
-`config_keys` lists the `provider_config` keys the provider takes. `presettable` is `true` when the provider can be set up with `POST /api/v1/console/oauth_apps/presets/:provider`.
+`config_keys` lists the `provider_config` keys the provider takes. `presettable` is `true` when the provider can be set up with `POST /api/v1/console/oauth_apps/presets/:provider`. `client_secret_required` is `true` for providers that require a client secret (such as `zoom` with `client_secret_basic`).
 
 #### Integrations
 
@@ -2349,6 +2351,7 @@ Write bodies take `data` with:
 | `schedule_preset` | `manual`, `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
 | `custom_days`, `custom_time` | For `custom`: weekday values `"1"`..`"6"` and `"0"` (Sunday), plus `"HH:MM"`. Missing days or time returns `422` on `cron_expression`. |
 | `delivery_mode` | `dm` delivers to the author's linked Slack DM and ignores `delivery_channel`; `channel` uses `delivery_channel`. A destination the author's Slack permissions do not allow returns `422` on `delivery_channel`. |
+| `harness`, `model`, `reasoning` | Same validation as the sandbox endpoints. `null` or an empty string uses the default; omitted keeps the stored value. |
 
 ```json
 {
@@ -2360,7 +2363,8 @@ Write bodies take `data` with:
     "cron_expression": "0 9 * * *", "timezone": "America/Los_Angeles",
     "schedule_preset": "daily", "schedule_label": "Daily at 9:00 PT",
     "custom_days": ["0", "1", "2", "3", "4", "5", "6"], "custom_time": "09:00",
-    "enabled": true, "next_run_at": "...", "last_enqueued_at": null,
+    "enabled": true, "harness": null, "model": null, "reasoning": "high",
+    "next_run_at": "...", "last_enqueued_at": null,
     "last_run_id": null, "last_run_at": null, "last_error": null,
     "created_at": "...", "updated_at": "..."
   }
