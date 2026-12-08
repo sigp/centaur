@@ -14,11 +14,9 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use time::PrimitiveDateTime;
 
-use super::secrets::SecretKind;
 use crate::{
     FieldErrors, Principal, Result,
     cron::Schedule,
-    invalidate::{self, Scope},
     model::{self, ConsoleModel},
     validation::{ValidateFields, Validation, rules},
     write,
@@ -52,10 +50,26 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
+/// The harness wire values accepted by `ctx.agent_turn`
+/// (`centaur_session_core::HarnessType`).
+const HARNESS_TYPES: [&str; 7] = [
+    "codex",
+    "amp",
+    "claudecode",
+    "nanocode",
+    "hermes",
+    "pi",
+    "omp",
+];
+/// The canonical reasoning levels of Slack's `-rsn` flag
+/// (services/slackbotv2/src/overrides.ts).
+const REASONING_LEVELS: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, next_run_at, last_enqueued_at, last_run_id, \
-     last_run_at, last_error, created_at, updated_at";
+     cron_expression, timezone, enabled, harness, model, reasoning, next_run_at, \
+     last_enqueued_at, last_run_id, last_run_at, last_error, created_at, updated_at";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -69,6 +83,13 @@ pub struct ScheduledTask {
     pub cron_expression: Option<String>,
     pub timezone: Option<String>,
     pub enabled: bool,
+    /// The harness the task's agent turn requests; `None` runs the default.
+    pub harness: Option<String>,
+    /// The model the task's agent turn requests; `None` runs the default.
+    pub model: Option<String>,
+    /// The reasoning level the task's agent turn requests; `None` runs the
+    /// default.
+    pub reasoning: Option<String>,
     pub next_run_at: Option<PrimitiveDateTime>,
     pub last_enqueued_at: Option<PrimitiveDateTime>,
     pub last_run_id: Option<String>,
@@ -84,10 +105,10 @@ pub async fn find_author_task(
     author_id: i64,
     id: i64,
 ) -> Result<Option<ScheduledTask>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} FROM {} WHERE id = $1 AND author_id = $2",
         model::ScheduledTask::TABLE
-    ))
+    )))
     .bind(id)
     .bind(author_id)
     .fetch_optional(pool)
@@ -98,7 +119,7 @@ pub async fn find_author_task(
 pub async fn list_author_tasks(pool: &PgPool, author_id: i64) -> Result<Vec<ScheduledTask>> {
     query_tasks(
         pool,
-        &format!(
+        format!(
             "SELECT {TASK_COLUMNS} FROM {} \
              WHERE author_id = $1 ORDER BY name ASC, id ASC",
             model::ScheduledTask::TABLE
@@ -112,7 +133,7 @@ pub async fn list_author_tasks(pool: &PgPool, author_id: i64) -> Result<Vec<Sche
 pub async fn list_principal_tasks(pool: &PgPool, principal_id: i64) -> Result<Vec<ScheduledTask>> {
     query_tasks(
         pool,
-        &format!(
+        format!(
             "SELECT {TASK_COLUMNS} FROM {} \
              WHERE principal_id = $1 ORDER BY name ASC, id ASC",
             model::ScheduledTask::TABLE
@@ -122,8 +143,11 @@ pub async fn list_principal_tasks(pool: &PgPool, principal_id: i64) -> Result<Ve
     .await
 }
 
-async fn query_tasks(pool: &PgPool, query: &str, owner: i64) -> Result<Vec<ScheduledTask>> {
-    Ok(sqlx::query_as(query).bind(owner).fetch_all(pool).await?)
+async fn query_tasks(pool: &PgPool, query: String, owner: i64) -> Result<Vec<ScheduledTask>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(owner)
+        .fetch_all(pool)
+        .await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +249,9 @@ pub struct ConsoleTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -272,6 +299,9 @@ impl ConsoleTaskPayload {
             custom_days: task.custom_schedule_days(),
             custom_time: task.custom_schedule_time(),
             enabled: task.enabled,
+            harness: task.harness.clone(),
+            model: task.model.clone(),
+            reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -310,6 +340,9 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         custom_days,
         custom_time,
         enabled: true,
+        harness: None,
+        model: None,
+        reasoning: None,
         next_run_at: None,
         last_enqueued_at: None,
         last_run_id: None,
@@ -339,6 +372,9 @@ pub struct NewTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -380,10 +416,10 @@ pub async fn find_principal_task(
     principal_id: i64,
     id: i64,
 ) -> Result<Option<ScheduledTask>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} FROM {} WHERE id = $1 AND principal_id = $2",
         model::ScheduledTask::TABLE
-    ))
+    )))
     .bind(id)
     .bind(principal_id)
     .fetch_optional(pool)
@@ -416,6 +452,9 @@ pub struct SandboxTaskPayload {
     pub timezone: Option<String>,
     pub schedule_label: String,
     pub enabled: bool,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -441,6 +480,9 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             timezone: task.timezone.clone(),
             schedule_label: schedule_label(task.cron_expression.as_deref()),
             enabled: task.enabled,
+            harness: task.harness.clone(),
+            model: task.model.clone(),
+            reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
@@ -675,6 +717,9 @@ pub struct TaskDraft {
     pub enabled: Option<bool>,
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
+    pub harness: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub reasoning: Option<Option<String>>,
 }
 
 /// Who owns the task being written.
@@ -1014,20 +1059,20 @@ pub async fn delete_task(pool: &PgPool, owner: TaskOwner, id: i64) -> Result<boo
     let mut tx = begin_write(pool).await?;
     let deleted = match owner {
         TaskOwner::Author(author_id) => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE id = $1 AND author_id = $2",
                 model::ScheduledTask::TABLE
-            ))
+            )))
             .bind(id)
             .bind(author_id)
             .execute(&mut *tx)
             .await?
         }
         TaskOwner::Channel(principal_id) => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE id = $1 AND principal_id = $2",
                 model::ScheduledTask::TABLE
-            ))
+            )))
             .bind(id)
             .bind(principal_id)
             .execute(&mut *tx)
@@ -1049,22 +1094,22 @@ async fn save_task(
         Some(id) => {
             let row: Option<ScheduledTask> = match owner {
                 TaskOwner::Author(author_id) => {
-                    sqlx::query_as(&format!(
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!(
                         "SELECT {TASK_COLUMNS} FROM {} \
                      WHERE id = $1 AND author_id = $2 FOR UPDATE",
                         model::ScheduledTask::TABLE
-                    ))
+                    )))
                     .bind(id)
                     .bind(author_id)
                     .fetch_optional(&mut *tx)
                     .await?
                 }
                 TaskOwner::Channel(principal_id) => {
-                    sqlx::query_as(&format!(
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!(
                         "SELECT {TASK_COLUMNS} FROM {} \
                      WHERE id = $1 AND principal_id = $2 FOR UPDATE",
                         model::ScheduledTask::TABLE
-                    ))
+                    )))
                     .bind(id)
                     .bind(principal_id)
                     .fetch_optional(&mut *tx)
@@ -1096,6 +1141,22 @@ async fn save_task(
         candidate.cron_expression = cron_expression
             .map(|cron| cron.trim().to_owned())
             .filter(|cron| !cron.is_empty());
+    }
+    // A blank harness, model, or reasoning level clears it, back to the default.
+    if let Some(harness) = draft.harness {
+        candidate.harness = harness
+            .map(|harness| harness.trim().to_ascii_lowercase())
+            .filter(|harness| !harness.is_empty());
+    }
+    if let Some(model) = draft.model {
+        candidate.model = model
+            .map(|model| model.trim().to_owned())
+            .filter(|model| !model.is_empty());
+    }
+    if let Some(reasoning) = draft.reasoning {
+        candidate.reasoning = reasoning
+            .map(|reasoning| reasoning.trim().to_ascii_lowercase())
+            .filter(|reasoning| !reasoning.is_empty());
     }
     // `before_validation :set_channel_delivery, if: :principal`
     if let TaskOwner::Channel(principal_id) = owner {
@@ -1164,6 +1225,9 @@ async fn save_task(
                 || existing.cron_expression != candidate.cron_expression
                 || existing.timezone != candidate.timezone
                 || existing.enabled != candidate.enabled
+                || existing.harness != candidate.harness
+                || existing.model != candidate.model
+                || existing.reasoning != candidate.reasoning
                 || existing.next_run_at != candidate.next_run_at
         }
         None => true,
@@ -1187,17 +1251,23 @@ async fn save_task(
                         "cron_expression",
                         "timezone",
                         "enabled",
+                        "harness",
+                        "model",
+                        "reasoning",
                         "next_run_at",
                     ],
                 )
             );
-            sqlx::query_as::<_, ScheduledTask>(&sql)
+            sqlx::query_as::<_, ScheduledTask>(sqlx::AssertSqlSafe(sql))
                 .bind(&candidate.name)
                 .bind(&candidate.prompt)
                 .bind(&candidate.delivery_channel)
                 .bind(&candidate.cron_expression)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
+                .bind(&candidate.harness)
+                .bind(&candidate.model)
+                .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
                 .bind(existing.id)
                 .fetch_one(&mut *tx)
@@ -1220,11 +1290,14 @@ async fn save_task(
                     "cron_expression",
                     "timezone",
                     "enabled",
+                    "harness",
+                    "model",
+                    "reasoning",
                     "next_run_at",
                 ],
                 TASK_COLUMNS,
             );
-            sqlx::query_as::<_, ScheduledTask>(&sql)
+            sqlx::query_as::<_, ScheduledTask>(sqlx::AssertSqlSafe(sql))
                 .bind(author_id)
                 .bind(principal_id)
                 .bind(&candidate.name)
@@ -1233,6 +1306,9 @@ async fn save_task(
                 .bind(&candidate.cron_expression)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
+                .bind(&candidate.harness)
+                .bind(&candidate.model)
+                .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
                 .fetch_one(&mut *tx)
                 .await?
@@ -1275,6 +1351,16 @@ struct Candidate {
     timezone: Option<String>,
     #[garde(skip)]
     enabled: bool,
+    // One of `HarnessType`'s lowercase wire values.
+    #[garde(custom(task_rules::harness_included))]
+    harness: Option<String>,
+    // The model ID shape Slack's `--model` flag accepts
+    // (services/slackbotv2/src/overrides.ts).
+    #[garde(pattern(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$"))]
+    model: Option<String>,
+    // One of Slack's canonical reasoning levels.
+    #[garde(custom(task_rules::reasoning_included))]
+    reasoning: Option<String>,
     #[garde(skip)]
     next_run_at: Option<PrimitiveDateTime>,
 }
@@ -1289,6 +1375,9 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: task.cron_expression,
                 timezone: task.timezone,
                 enabled: task.enabled,
+                harness: task.harness,
+                model: task.model,
+                reasoning: task.reasoning,
                 next_run_at: task.next_run_at,
             },
             None => Self {
@@ -1298,6 +1387,9 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: None,
                 timezone: None,
                 enabled: true,
+                harness: None,
+                model: None,
+                reasoning: None,
                 next_run_at: None,
             },
         }
@@ -1306,7 +1398,28 @@ impl From<Option<ScheduledTask>> for Candidate {
 
 /// The field rules garde has no built-in for.
 mod task_rules {
-    use super::{SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
+    use super::{HARNESS_TYPES, REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
+    use crate::validation::rules::INCLUSION_MESSAGE;
+
+    /// The harness is one of [`HARNESS_TYPES`].
+    pub(super) fn harness_included(value: &Option<String>, _: &()) -> garde::Result {
+        match value.as_deref() {
+            Some(harness) if !HARNESS_TYPES.contains(&harness) => {
+                Err(garde::Error::new(INCLUSION_MESSAGE))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The reasoning level is one of [`REASONING_LEVELS`].
+    pub(super) fn reasoning_included(value: &Option<String>, _: &()) -> garde::Result {
+        match value.as_deref() {
+            Some(level) if !REASONING_LEVELS.contains(&level) => {
+                Err(garde::Error::new(INCLUSION_MESSAGE))
+            }
+            _ => Ok(()),
+        }
+    }
 
     /// The timezone must be an IANA identifier.
     pub(super) fn timezone_included(value: &Option<String>, _: &()) -> garde::Result {
@@ -1619,9 +1732,9 @@ pub async fn workflow_database_available(pool: &PgPool) -> Result<bool> {
 
 /// `CentaurWorkflowRun.workflow_count`.
 pub async fn workflow_count(pool: &PgPool) -> Result<i64> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM (SELECT DISTINCT {WORKFLOW_KEY_SQL} FROM {WORKFLOW_RUNS_VIEW}) keys"
-    ))
+    )))
     .fetch_one(pool)
     .await
     .map_err(Into::into)
@@ -1633,7 +1746,7 @@ pub async fn latest_per_workflow(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<WorkflowRunRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {RUN_COLUMNS} FROM (
              SELECT DISTINCT ON ({WORKFLOW_KEY_SQL}) *
              FROM {WORKFLOW_RUNS_VIEW}
@@ -1641,7 +1754,7 @@ pub async fn latest_per_workflow(
          ) latest
          ORDER BY {RECENCY_SQL} DESC, task_id DESC
          LIMIT $1 OFFSET $2"
-    ))
+    )))
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)
@@ -1658,13 +1771,13 @@ pub async fn latest_per_queue(
     if keys.is_empty() {
         return Ok(groups);
     }
-    let rows: Vec<WorkflowRunRow> = sqlx::query_as(&format!(
+    let rows: Vec<WorkflowRunRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT ON ({WORKFLOW_KEY_SQL}, queue_name) {RUN_COLUMNS}, \
              COUNT(*) OVER (PARTITION BY {WORKFLOW_KEY_SQL}, queue_name) AS queue_run_count
          FROM {WORKFLOW_RUNS_VIEW}
          WHERE {WORKFLOW_KEY_SQL} = ANY($1)
          ORDER BY {WORKFLOW_KEY_SQL}, queue_name, {RECENCY_SQL} DESC, task_id DESC"
-    ))
+    )))
     .bind(keys)
     .fetch_all(pool)
     .await?;
@@ -1699,7 +1812,8 @@ pub async fn workflow_runs(
         " ORDER BY {RECENCY_SQL} DESC, task_id DESC LIMIT ${limit_param} OFFSET ${}",
         limit_param + 1
     ));
-    let mut query = sqlx::query_as::<_, WorkflowRunRow>(&sql).bind(workflow_name);
+    let mut query =
+        sqlx::query_as::<_, WorkflowRunRow>(sqlx::AssertSqlSafe(sql)).bind(workflow_name);
     if let Some(status) = status {
         query = query.bind(status);
     }
@@ -1721,7 +1835,7 @@ pub async fn workflow_run_count(
         "SELECT COUNT(*) FROM {WORKFLOW_RUNS_VIEW} WHERE {}",
         workflow_scope(status, queue)
     );
-    let mut query = sqlx::query_scalar(&sql).bind(workflow_name);
+    let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(workflow_name);
     if let Some(status) = status {
         query = query.bind(status);
     }
@@ -1736,12 +1850,12 @@ pub async fn workflow_status_counts(
     pool: &PgPool,
     workflow_name: &str,
 ) -> Result<BTreeMap<String, i64>> {
-    let rows: Vec<(Option<String>, i64)> = sqlx::query_as(&format!(
+    let rows: Vec<(Option<String>, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {DISPLAY_STATUS_SQL} AS status, COUNT(*) AS count \
          FROM {WORKFLOW_RUNS_VIEW} WHERE workflow_name = $1 \
              OR ((workflow_name IS NULL OR workflow_name = '') AND task_name = $1) \
          GROUP BY {DISPLAY_STATUS_SQL}"
-    ))
+    )))
     .bind(workflow_name)
     .fetch_all(pool)
     .await?;
@@ -1754,11 +1868,11 @@ pub async fn workflow_status_counts(
 
 /// `CentaurWorkflowRun.queue_names`.
 pub async fn workflow_queue_names(pool: &PgPool, workflow_name: &str) -> Result<Vec<String>> {
-    let rows: Vec<Option<String>> = sqlx::query_scalar(&format!(
+    let rows: Vec<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT queue_name FROM {WORKFLOW_RUNS_VIEW} WHERE workflow_name = $1 \
              OR ((workflow_name IS NULL OR workflow_name = '') AND task_name = $1) \
          ORDER BY queue_name"
-    ))
+    )))
     .bind(workflow_name)
     .fetch_all(pool)
     .await?;
@@ -1935,21 +2049,21 @@ pub async fn list_skills(
     match query.map(str::trim).filter(|query| !query.is_empty()) {
         Some(query) => {
             let search = SKILL_SEARCH_QUERY.replace('?', "$1");
-            Ok(sqlx::query_as(&format!(
+            Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
                  WHERE {scope} AND skills.search_vector @@ {search} \
                  ORDER BY lower(skills.name) = lower($1) DESC, \
                      ts_rank(skills.search_vector, {search}) DESC, \
                      skills.updated_at DESC, skills.id ASC"
-            ))
+            )))
             .bind(query)
             .fetch_all(pool)
             .await?)
         }
-        None => Ok(sqlx::query_as(&format!(
+        None => Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
                  WHERE {scope} ORDER BY skills.updated_at DESC, skills.id ASC"
-        ))
+        )))
         .fetch_all(pool)
         .await?),
     }
@@ -1970,13 +2084,13 @@ pub struct PromptSkill {
 pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
     // Without an active linked user, `users.id` is NULL and the catalog scope
     // keeps only the shared skills.
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT skills.name, skills.description FROM principals \
          LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
          JOIN skills ON {} AND skills.listed_in_prompt \
          WHERE principals.id = $1 ORDER BY skills.name ASC",
         catalog_scope("users.id")
-    ))
+    )))
     .bind(principal_id)
     .fetch_all(pool)
     .await?)
@@ -2000,11 +2114,11 @@ pub async fn catalog_skill_by_name(
     viewer_id: Option<i64>,
     name: &str,
 ) -> Result<Option<Skill>> {
-    let rows: Vec<Skill> = sqlx::query_as(&format!(
+    let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
          WHERE {} AND skills.name = $1",
         catalog_scope_for(viewer_id)
-    ))
+    )))
     .bind(name)
     .fetch_all(pool)
     .await?;
@@ -2052,10 +2166,10 @@ pub async fn owned_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result
 }
 
 async fn find_skill(pool: &PgPool, scope: &str, id: i64) -> Result<Option<Skill>> {
-    let rows: Vec<Skill> = sqlx::query_as(&format!(
+    let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
          WHERE {scope} AND skills.id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_all(pool)
     .await?;
@@ -2097,12 +2211,12 @@ pub async fn skill_readers(pool: &PgPool, skill_id: i64) -> Result<Vec<SkillUser
 
 async fn skill_users(pool: &PgPool, access: SkillAccess, skill_id: i64) -> Result<Vec<SkillUser>> {
     let table = access.table();
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT users.id, users.email, users.name, users.status \
          FROM {table} JOIN users ON users.id = {table}.user_id \
          WHERE {table}.skill_id = $1 AND users.status = 'active' \
          ORDER BY users.email ASC"
-    ))
+    )))
     .bind(skill_id)
     .fetch_all(pool)
     .await?)
@@ -2458,7 +2572,7 @@ pub async fn create_skill(
             write::insert_sql(access.table(), &["skill_id", "user_id"])
         );
         for user in users {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(user.id)
                 .execute(&mut *tx)
@@ -2589,9 +2703,9 @@ async fn replace_skill_users(
 ) -> Result<()> {
     let table = access.table();
     let ids: Vec<i64> = users.iter().map(|user| user.id).collect();
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {table} WHERE skill_id = $1 AND NOT (user_id = ANY($2))"
-    ))
+    )))
     .bind(skill_id)
     .bind(&ids)
     .execute(&mut *executor)
@@ -2601,7 +2715,7 @@ async fn replace_skill_users(
          VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING"
     );
     for user in users {
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(skill_id)
             .bind(user.id)
             .execute(&mut *executor)
@@ -2667,11 +2781,11 @@ async fn add_skill_user(
     user_id: i64,
 ) -> Result<()> {
     let mut tx = begin_write(pool).await?;
-    let inserted = sqlx::query(&format!(
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {} (skill_id, user_id, created_at, updated_at) \
          VALUES ($1, $2, now(), now()) ON CONFLICT DO NOTHING",
         access.table()
-    ))
+    )))
     .bind(skill_id)
     .bind(user_id)
     .execute(&mut *tx)
@@ -2700,10 +2814,10 @@ async fn remove_skill_user(
     user_id: i64,
 ) -> Result<bool> {
     let mut tx = begin_write(pool).await?;
-    let deleted = sqlx::query(&format!(
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE skill_id = $1 AND user_id = $2",
         access.table()
-    ))
+    )))
     .bind(skill_id)
     .bind(user_id)
     .execute(&mut *tx)
@@ -2823,9 +2937,9 @@ const SSH_KEY_COLUMNS: &str = "k.id, k.name, k.public_key, \
 
 /// The caller's personal SSH key.
 pub async fn personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<Option<PersonalSshKey>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SSH_KEY_COLUMNS} FROM ssh_key_secrets k WHERE k.owner_id = $1"
-    ))
+    )))
     .bind(owner_id)
     .fetch_optional(pool)
     .await?)
@@ -3021,25 +3135,7 @@ pub async fn save_personal_ssh_key(
         }
         None => false,
     };
-    // `SecretSource` invalidates the principals granted its owner whenever one of
-    // its own attributes changes, and a re-submitted plaintext is not a change.
-    // A new key has no grants yet, so only replacing an existing value bumps.
-    let source_changed = match (&existing, private_key) {
-        (Some((id, _, _)), Some((value, _))) => {
-            let stored: Option<String> = sqlx::query_scalar(
-                "SELECT secret FROM secret_sources WHERE ssh_key_secret_id = $1",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            stored
-                .map(|secret| encryption.decrypt(&secret))
-                .transpose()?
-                .as_deref()
-                != Some(value)
-        }
-        _ => false,
-    };
+
     // A submitted key that failed to parse still created (or replaced) a source,
     // so it is the source's own error rather than the blank one, and it
     // suppresses the public-key rule.
@@ -3084,18 +3180,6 @@ pub async fn save_personal_ssh_key(
                 .execute(&mut *tx)
                 .await?;
             }
-            if source_changed {
-                // The source belongs to the key, so it invalidates every union of
-                // principals reached by the key's direct and role grants.
-                invalidate::invalidate(
-                    &mut tx,
-                    Scope::Secret {
-                        kind: SecretKind::SshKey,
-                        id: *id,
-                    },
-                )
-                .await?;
-            }
         }
         None => {
             let id: i64 = sqlx::query_scalar(
@@ -3134,23 +3218,10 @@ pub async fn delete_personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<()>
             .fetch_all(&mut *tx)
             .await?;
     for id in ids {
-        // Each destroyed grant invalidates its grantee.
-        let grants: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
-            "DELETE FROM grants WHERE ssh_key_secret_id = $1 RETURNING principal_id, role_id",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (principal_id, role_id) in grants {
-            invalidate::invalidate(
-                &mut tx,
-                Scope::Grantee {
-                    principal_id,
-                    role_id,
-                },
-            )
+        sqlx::query("DELETE FROM grants WHERE ssh_key_secret_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
-        }
         sqlx::query("DELETE FROM secret_sources WHERE ssh_key_secret_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -3215,16 +3286,6 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() > 0 {
-            // `Grant`'s sync-config invalidation bumps its grantee; grants are
-            // owned by the principals area, so reuse its invalidation.
-            invalidate::invalidate(
-                &mut tx,
-                Scope::Grantee {
-                    principal_id: Some(principal_id),
-                    role_id: None,
-                },
-            )
-            .await?;
             granted += 1;
         }
     }
@@ -3580,6 +3641,9 @@ mod tests {
             cron_expression: Some("0 9 * * *".to_owned()),
             timezone: Some(DEFAULT_TIMEZONE.to_owned()),
             enabled: true,
+            harness: None,
+            model: None,
+            reasoning: None,
             next_run_at: None,
         }
     }
@@ -3590,11 +3654,23 @@ mod tests {
         let mut without_schedule = candidate();
         without_schedule.cron_expression = None;
         assert!(without_schedule.validate_fields().is_ok());
+        for harness in HARNESS_TYPES {
+            let mut with_harness = candidate();
+            with_harness.harness = Some(harness.to_owned());
+            assert!(with_harness.validate_fields().is_ok(), "{harness}");
+        }
+        for level in REASONING_LEVELS {
+            let mut with_overrides = candidate();
+            with_overrides.harness = Some("omp".to_owned());
+            with_overrides.model = Some("openai/gpt-5.2".to_owned());
+            with_overrides.reasoning = Some(level.to_owned());
+            assert!(with_overrides.validate_fields().is_ok(), "{level}");
+        }
     }
 
     #[test]
     fn invalid_task_candidates_are_rejected() {
-        let cases: [fn(&mut Candidate); 9] = [
+        let cases: [fn(&mut Candidate); 13] = [
             |candidate| candidate.name = Some(String::new()),
             |candidate| candidate.name = None,
             |candidate| candidate.prompt = String::new(),
@@ -3604,6 +3680,10 @@ mod tests {
             |candidate| candidate.cron_expression = Some("every day".to_owned()),
             |candidate| candidate.name = Some("n".repeat(101)),
             |candidate| candidate.prompt = "p".repeat(65537),
+            |candidate| candidate.harness = Some("unknown".to_owned()),
+            |candidate| candidate.model = Some("gpt 5".to_owned()),
+            |candidate| candidate.model = Some("-gpt-5".to_owned()),
+            |candidate| candidate.reasoning = Some("extreme".to_owned()),
         ];
         for invalidate in cases {
             let mut candidate = candidate();

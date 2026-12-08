@@ -354,13 +354,7 @@ spec:
   policyTypes:
     - Egress
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" .Values.networkPolicy.otlpEgress.namespace | quote }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.networkPolicy.otlpEgress.port }}
+    {{- include "centaur.otlpEgress" . | nindent 4 }}
 ---
 {{- end }}
 apiVersion: networking.k8s.io/v1
@@ -554,6 +548,11 @@ spec:
         - protocol: {{ default "TCP" $port.protocol }}
           port: {{ required (printf "networkPolicy.brainEgress[%d].ports[%d].port is required" $index $portIndex) $port.port }}
 {{- end }}
+{{- end }}
+{{- if .Values.networkPolicy.otlpEgress.enabled }}
+    # Export turn/model/tool spans to the in-cluster OTLP collector without
+    # granting broader observabilityEgress.
+    {{- include "centaur.otlpEgress" . | nindent 4 }}
 {{- end }}
 {{- if .Values.brain.allowDirectHttps }}
     # Direct HTTPS to model providers until model egress moves behind a dedicated

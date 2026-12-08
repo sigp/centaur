@@ -91,11 +91,13 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   connectors can chain within one cell without persisting or sharing files
   across cells or principals.
 - When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
-  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each call
-  POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
+  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each tool
+  call POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
   (bypassing the egress iron-proxy, because each hand pod has its own sidecar)
-  and returns the hand's `{success, output}`. Without `hand`, `tools.hand` does
-  not exist.
+  and returns the hand's `{success, output}`. `tools.hand.pull_file({hand_path, path})`
+  and `tools.hand.push_file({path, hand_path})` stream files directly between
+  the hand's `/files` endpoint and the cell's ephemeral `ctx.files` directory
+  without entering QuickJS. Without `hand`, `tools.hand` does not exist.
 
 ## Packaging
 
@@ -295,8 +297,10 @@ ends, so cell spans sit beside the harness's spans for that execution. Without
 the file, a `TRACEPARENT` environment variable is used. `serve` takes the
 `traceparent` header api-rs sends with the MCP tool call. With no parent,
 nothing is exported. `exec` waits up to 3 s (or `OTEL_EXPORTER_OTLP_TIMEOUT`)
-for the export before it exits. Spans never carry code, arguments, results,
-logs or query strings.
+for the export before it exits. By default spans never carry code, arguments,
+results, logs or query strings; setting `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES`
+to a truthy value (`1`, `true`, `yes`, `on`) includes bounded tool arguments on
+`codemode.tool.*` spans.
 
 ## Environment
 
@@ -312,6 +316,7 @@ environment variable.
 | `CENTAUR_CONSOLE_URL` | | none | Console base URL; `serve` uses it for the calling context when there is no context file. |
 | `CENTAUR_CODEMODE_FILES_DIR` | `--files-dir` | none | Turns on the files capability, rooted here. |
 | `CENTAUR_TURN_TRACE_FILE` | | `~/.centaur/turn-trace.json` | Turn trace file `exec` parents its spans on. |
+| `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` | | `false` | Include bounded tool call arguments on `codemode.tool.*` spans. |
 
 ## Limits (hard-coded)
 
