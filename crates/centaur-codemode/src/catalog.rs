@@ -75,6 +75,10 @@ pub struct Connector {
     pub description: String,
     #[serde(skip)]
     pub dir: PathBuf,
+    /// The git directory of the checkout holding `dir`, such as an overlay
+    /// repo-cache syncs, so each call can report the commit it runs from.
+    #[serde(skip)]
+    pub git_dir: Option<PathBuf>,
     /// QuickJS bytecode for the compiled ES module, built once per load and
     /// loaded into a fresh runtime for every call.
     #[serde(skip)]
@@ -414,11 +418,53 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
         name,
         description: manifest.description.trim().to_owned(),
         dir: dir.to_owned(),
+        git_dir: git_dir(dir),
         bytecode: Arc::from([]),
         functions: compiled.functions,
         declarations: compiled.declarations,
     };
     Ok((connector, compiled.imports, compiled.js))
+}
+
+/// The git directory of the checkout holding `dir`: the nearest ancestor's
+/// `.git` directory, or the one its `.git` file points to.
+fn git_dir(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find_map(|ancestor| {
+        let dot_git = ancestor.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        let pointer = std::fs::read_to_string(&dot_git).ok()?;
+        Some(ancestor.join(pointer.trim().strip_prefix("gitdir:")?.trim()))
+    })
+}
+
+/// The commit checked out in `git_dir`, read from its files so runners need no
+/// git binary. Repo-cache checkouts have a detached HEAD; a branch resolves
+/// through its loose ref or `packed-refs` in the main git directory.
+pub fn checkout_commit(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let commit = match head.trim().strip_prefix("ref:") {
+        None => head.trim().to_owned(),
+        Some(reference) => {
+            let reference = reference.trim();
+            // A linked worktree keeps its refs in the main git directory.
+            let common = std::fs::read_to_string(git_dir.join("commondir"))
+                .map_or_else(|_| git_dir.to_owned(), |path| git_dir.join(path.trim()));
+            match std::fs::read_to_string(common.join(reference)) {
+                Ok(loose) => loose.trim().to_owned(),
+                Err(_) => std::fs::read_to_string(common.join("packed-refs"))
+                    .ok()?
+                    .lines()
+                    .find_map(|line| {
+                        let (id, name) = line.split_once(' ')?;
+                        (name == reference).then(|| id.to_owned())
+                    })?,
+            }
+        }
+    };
+    (matches!(commit.len(), 40 | 64) && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(commit)
 }
 
 /// Compile a module to QuickJS bytecode, in its own runtime so each shared
@@ -1137,5 +1183,41 @@ export async function echo(args: { text: string }, ctx: Ctx): Promise<{ text: st
         );
         assert!(!policy(Some(&["google-docs"]), &[]).allows("google_docs"));
         assert!(!policy(Some(&["Slack"]), &[]).allows("slack"));
+    }
+
+    #[test]
+    fn checkout_commit_follows_branches_packed_refs_and_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        let loose = "1111111111111111111111111111111111111111";
+        let packed = "2222222222222222222222222222222222222222";
+        std::fs::create_dir_all(git.join("refs/heads")).unwrap();
+        std::fs::write(git.join("refs/heads/main"), format!("{loose}\n")).unwrap();
+        std::fs::write(
+            git.join("packed-refs"),
+            format!("# pack-refs with: peeled\n{packed} refs/heads/old\n"),
+        )
+        .unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(checkout_commit(&git).as_deref(), Some(loose));
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/old\n").unwrap();
+        assert_eq!(checkout_commit(&git).as_deref(), Some(packed));
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/gone\n").unwrap();
+        assert_eq!(checkout_commit(&git), None);
+
+        // A linked worktree's `.git` is a file; its HEAD is its own, its refs shared.
+        let worktree = dir.path().join("wt");
+        let worktree_git = git.join("worktrees/wt");
+        std::fs::create_dir_all(worktree.join("connectors/demo")).unwrap();
+        std::fs::create_dir_all(&worktree_git).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+        std::fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(worktree_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let found = git_dir(&worktree.join("connectors/demo")).unwrap();
+        assert_eq!(checkout_commit(&found).as_deref(), Some(loose));
     }
 }
