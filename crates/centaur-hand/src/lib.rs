@@ -13,6 +13,8 @@
 //! Workspace process state (`exec_command` sessions polled by `write_stdin`)
 //! lives in this daemon and persists across calls and turns.
 
+mod pty;
+
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -25,7 +27,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context as TaskContext, Poll},
     time::Duration,
@@ -107,7 +109,7 @@ struct TurnAuthState {
     last_thread: Option<String>,
 }
 
-struct TurnAuthGuard {
+pub(crate) struct TurnAuthGuard {
     state: Arc<AppState>,
     held: bool,
 }
@@ -135,7 +137,7 @@ impl Drop for TurnAuthGuard {
     }
 }
 
-struct AppState {
+pub(crate) struct AppState {
     token: String,
     workspace_given: PathBuf,
     workspace_root: PathBuf,
@@ -148,6 +150,8 @@ struct AppState {
     /// which require a `nanocode_executor` runtime.
     nanocode: nanocode_executor::Runtime,
     calls: AtomicU64,
+    workspace: PathBuf,
+    active_ptys: Arc<AtomicUsize>,
     /// Directory where per-turn credentials/session metadata are materialized
     /// (`$HOME/.centaur`, i.e., `<workspace>/../.centaur`).
     centaur_dir: PathBuf,
@@ -256,6 +260,8 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         tools,
         nanocode,
         calls: AtomicU64::new(0),
+        workspace: config.workspace.clone(),
+        active_ptys: Arc::new(AtomicUsize::new(0)),
         centaur_dir,
         turn_auth: Mutex::new(TurnAuthState {
             active_calls: 0,
@@ -305,6 +311,7 @@ fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/tools/{name}", post(call_tool))
         .route("/files", get(get_file).put(put_file))
+        .route("/pty", get(pty::open_pty))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state)
 }
@@ -342,7 +349,7 @@ fn bearer(value: &str) -> Option<&str> {
 /// and thread key (`X-Centaur-Thread`) into `<centaur_dir>` (`0600`) for the
 /// duration of this tool call, returning an RAII guard that removes
 /// `turn-token` as soon as no tool call is in flight.
-fn acquire_turn_auth(state: &Arc<AppState>, headers: &HeaderMap) -> TurnAuthGuard {
+pub(crate) fn acquire_turn_auth(state: &Arc<AppState>, headers: &HeaderMap) -> TurnAuthGuard {
     let turn_token = headers
         .get("x-centaur-turn-token")
         .and_then(|v| v.to_str().ok())
@@ -385,6 +392,26 @@ fn acquire_turn_auth(state: &Arc<AppState>, headers: &HeaderMap) -> TurnAuthGuar
     TurnAuthGuard {
         state: Arc::clone(state),
         held: true,
+    }
+}
+
+/// Atomically replace `~/.centaur/turn-token` while an interactive PTY holds an active `TurnAuthGuard`.
+pub(crate) fn refresh_turn_token(state: &Arc<AppState>, raw_token: &str) {
+    let token = raw_token.trim();
+    if token.is_empty() {
+        return;
+    }
+    let mut guard = state
+        .turn_auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.active_calls == 0 || guard.last_token.as_deref() == Some(token) {
+        return;
+    }
+    if let Err(error) = write_secret_file(&state.centaur_dir, "turn-token", token) {
+        warn!(%error, "failed to refresh hand turn-token");
+    } else {
+        guard.last_token = Some(token.to_owned());
     }
 }
 
