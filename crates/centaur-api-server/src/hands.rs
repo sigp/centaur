@@ -270,6 +270,7 @@ fn sign_hand_turn_token(
         thread_key: thread_key.as_str().to_owned(),
         execution_id: format!("{prefix}-{}", Uuid::new_v4().simple()),
         tools: ToolPolicy::default(),
+        as_of: None,
     };
     let (token, _) = hands
         .signer

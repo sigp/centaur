@@ -1204,6 +1204,7 @@ impl SessionRuntime {
             on_harness_conflict,
             None,
             SessionPrincipalAdmission::Automatic,
+            None,
         )
         .await
     }
@@ -1219,6 +1220,26 @@ impl SessionRuntime {
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
+        self.create_or_get_admitted_session_with_as_of(
+            thread_key,
+            harness,
+            persona_id,
+            metadata,
+            on_harness_conflict,
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_or_get_admitted_session_with_as_of(
+        &self,
+        thread_key: &ThreadKey,
+        harness: impl Into<HarnessSelection>,
+        persona_id: Option<&str>,
+        metadata: Option<Value>,
+        on_harness_conflict: HarnessConflictPolicy,
+        as_of: Option<&str>,
+    ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
             harness.into(),
@@ -1227,6 +1248,7 @@ impl SessionRuntime {
             on_harness_conflict,
             None,
             self.session_principal_admission,
+            as_of,
         )
         .await
     }
@@ -1243,6 +1265,29 @@ impl SessionRuntime {
         on_harness_conflict: HarnessConflictPolicy,
         principal_foreign_id: Option<&str>,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
+        self.create_or_get_session_with_principal_and_as_of(
+            thread_key,
+            harness,
+            persona_id,
+            metadata,
+            on_harness_conflict,
+            principal_foreign_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_or_get_session_with_principal_and_as_of(
+        &self,
+        thread_key: &ThreadKey,
+        harness: impl Into<HarnessSelection>,
+        persona_id: Option<&str>,
+        metadata: Option<Value>,
+        on_harness_conflict: HarnessConflictPolicy,
+        principal_foreign_id: Option<&str>,
+        as_of: Option<&str>,
+    ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
             harness.into(),
@@ -1251,6 +1296,7 @@ impl SessionRuntime {
             on_harness_conflict,
             principal_foreign_id,
             SessionPrincipalAdmission::Automatic,
+            as_of,
         )
         .await
     }
@@ -1265,6 +1311,7 @@ impl SessionRuntime {
         on_harness_conflict: HarnessConflictPolicy,
         principal_foreign_id: Option<&str>,
         admission: SessionPrincipalAdmission,
+        as_of: Option<&str>,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         let principal_foreign_id = match principal_foreign_id {
             Some(foreign_id) if foreign_id.trim().is_empty() => {
@@ -1317,12 +1364,13 @@ impl SessionRuntime {
             // flags cannot change or invalidate an existing thread. Its
             // context is resolved once from the post-create session below.
             let existing = match self.store.get_session(thread_key).await {
-                Ok(session) => Some((session.persona_id, session.harness_type)),
+                Ok(session) => Some((session.persona_id, session.harness_type, session.as_of)),
                 Err(SessionStoreError::NotFound { .. }) => None,
                 Err(error) => return Err(error.into()),
             };
-            let existing_harness = existing.as_ref().map(|(_, harness)| harness.clone());
-            let persona_resolution = match existing.map(|(persona_id, _)| persona_id) {
+            let existing_harness = existing.as_ref().map(|(_, harness, _)| harness.clone());
+            let existing_as_of = existing.as_ref().and_then(|(_, _, as_of)| as_of.clone());
+            let persona_resolution = match existing.map(|(persona_id, _, _)| persona_id) {
                 Some(persona_id) => PersonaResolution {
                     context: None,
                     persona_id,
@@ -1351,6 +1399,13 @@ impl SessionRuntime {
             );
             // A persona default or fallback harness can also select nanocode.
             self.admit_harness(harness_type)?;
+            if (as_of.is_some() || existing_as_of.is_some())
+                && *harness_type != HarnessType::Nanocode
+            {
+                return Err(SessionRuntimeError::BadRequest(
+                    "as_of is only supported for nanocode sessions".to_owned(),
+                ));
+            }
             if existing_harness.is_none()
                 && pinned_harness == Some(harness_type)
                 && harness_type != requested_harness
@@ -1366,12 +1421,13 @@ impl SessionRuntime {
             }
             match self
                 .store
-                .create_or_get_session(
+                .create_or_get_session_with_as_of(
                     thread_key,
                     harness_type,
                     persona_resolution.persona_id.as_deref(),
                     session_metadata.clone(),
                     proxy_labels.clone(),
+                    as_of,
                 )
                 .await
             {
@@ -2040,6 +2096,11 @@ impl SessionRuntime {
                     )
                     .await;
             }
+            if session.as_of.is_some() {
+                return Err(SessionRuntimeError::BadRequest(
+                    "as_of is only supported for nanocode sessions".to_owned(),
+                ));
+            }
             let requester_metadata = metadata.clone();
             let persona_model = self.persona_model(&session);
             let input_lines = match persona_model {
@@ -2343,6 +2404,11 @@ impl SessionRuntime {
                 .submit_brain_turn(&brain, thread_key, &session, input)
                 .await;
         }
+        if session.as_of.is_some() {
+            return Err(SessionRuntimeError::BadRequest(
+                "as_of is only supported for nanocode sessions".to_owned(),
+            ));
+        }
         let _admission = self.execution_admission.read().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SessionRuntimeError::ShuttingDown);
@@ -2467,9 +2533,16 @@ impl SessionRuntime {
                 &request_id,
                 input.metadata.as_ref(),
                 fallback_principal,
+                session.as_of.as_deref(),
             )
             .await;
-        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+        // Time-bounded sessions do not lease hands: a hand has shell and
+        // network access outside the Code Mode cutoff boundary.
+        let hands_token = if session.as_of.is_some() {
+            None
+        } else {
+            self.brain_hands_token(thread_key, session, &request_id)
+        };
         let llm_token =
             self.brain_llm_token(thread_key, session, &request_id, input.metadata.as_ref());
         let upstream_token =
@@ -2669,6 +2742,7 @@ impl SessionRuntime {
         execution_id: &str,
         metadata: Option<&Value>,
         fallback_principal: Option<&str>,
+        as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2704,6 +2778,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: codemode_tool_policy(policy.tool_filter()),
+            as_of: as_of.map(ToOwned::to_owned),
         };
         match signer.sign(&grant, unix_now_secs()) {
             Ok((token, _)) => Some((token, grant)),
@@ -2750,6 +2825,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for(&grant, unix_now_secs(), HANDS_AUDIENCE) {
             Ok((token, _)) => Some(token),
@@ -2791,6 +2867,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for(&grant, unix_now_secs(), LLM_AUDIENCE) {
             Ok((token, _)) => Some(token),
@@ -2830,6 +2907,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for(&grant, unix_now_secs(), UPSTREAM_AUDIENCE) {
             Ok((token, _)) => Some(token),
@@ -2873,6 +2951,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for(&grant, unix_now_secs(), HAND_UPSTREAM_AUDIENCE) {
             Ok((token, _)) => Some(token),
@@ -2910,6 +2989,7 @@ impl SessionRuntime {
             thread_key: format!("workflow:{workflow_name}:{task_id}"),
             execution_id: run_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for_with_ttl(
             &grant,
@@ -3077,9 +3157,15 @@ impl SessionRuntime {
                     &request_id,
                     steer_metadata,
                     fallback_principal.as_deref(),
+                    session.as_of.as_deref(),
                 )
                 .await;
-            let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+            // Time-bounded sessions lease no hands, as in `submit_brain_turn`.
+            let hands_token = if session.as_of.is_some() {
+                None
+            } else {
+                self.brain_hands_token(thread_key, session, &request_id)
+            };
             let llm_token = self.brain_llm_token(thread_key, session, &request_id, steer_metadata);
             let upstream_token =
                 self.brain_upstream_token(thread_key, session, &request_id, steer_metadata);
@@ -8607,6 +8693,7 @@ mod tests {
             status: SessionStatus::Active,
             iron_control_principal: Some("prn_test".to_owned()),
             proxy_labels: BTreeMap::new(),
+            as_of: None,
             sandbox_last_active_at: None,
             created_at: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
@@ -11317,6 +11404,7 @@ mod tests {
             status: SessionStatus::Idle,
             iron_control_principal: None,
             proxy_labels: BTreeMap::new(),
+            as_of: None,
             sandbox_last_active_at: Some(now),
             created_at: now,
             updated_at: now,
