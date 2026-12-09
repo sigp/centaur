@@ -45,7 +45,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Semaphore;
 
 use crate::{
-    catalog::{Catalog, Policy, lib_name},
+    catalog::{self, Catalog, Policy, lib_name},
     files::{FileInfo, Files, MAX_FILE_BYTES},
     telemetry::{self, CallTrace, CellTrace, RequestTrace, TraceParent},
     websocket::{self, Sockets},
@@ -1102,10 +1102,12 @@ impl Cell {
         let started = Instant::now();
         let deadline = Deadline::new(self.deadline.get().min(started + TOOL_TIMEOUT));
         let sockets = Arc::new(Sockets::default());
-        let connector_env = match self.upstream_token.as_deref() {
-            Some(token) => environment_with_turn_token(token),
-            None => environment().to_owned(),
-        };
+        let commit = connector
+            .git_dir
+            .as_deref()
+            .and_then(catalog::checkout_commit);
+        let connector_env =
+            connector_environment(self.upstream_token.as_deref(), commit.as_deref());
         let realm = Realm {
             host: HostKind::Connector {
                 call: id,
@@ -1666,12 +1668,22 @@ fn environment() -> &'static str {
     })
 }
 
-/// Connector-only `ctx.env` with `CENTAUR_TURN_TOKEN` merged in for the
-/// current turn. Never exposed to the cell realm.
-fn environment_with_turn_token(token: &str) -> String {
+/// Connector-only `ctx.env`: the process environment, plus for this call
+/// `CENTAUR_TURN_TOKEN` (the turn's upstream token) and
+/// `CENTAUR_CONNECTOR_COMMIT` (the commit checked out where the connector was
+/// loaded from). Never exposed to the cell realm.
+fn connector_environment(turn_token: Option<&str>, commit: Option<&str>) -> String {
+    if turn_token.is_none() && commit.is_none() {
+        return environment().to_owned();
+    }
     let mut vars: BTreeMap<String, String> =
         serde_json::from_str(environment()).unwrap_or_default();
-    vars.insert("CENTAUR_TURN_TOKEN".to_owned(), token.to_owned());
+    if let Some(token) = turn_token {
+        vars.insert("CENTAUR_TURN_TOKEN".to_owned(), token.to_owned());
+    }
+    if let Some(commit) = commit {
+        vars.insert("CENTAUR_CONNECTOR_COMMIT".to_owned(), commit.to_owned());
+    }
     serde_json::to_string(&vars).expect("environment serializes")
 }
 
@@ -2567,6 +2579,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         engine_with(false, false)
     }
 
+    const CHECKOUT_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     fn engine_with(files: bool, write_context: bool) -> (tempfile::TempDir, Engine) {
         let dir = tempfile::tempdir().unwrap();
         let connector = dir.path().join("connectors").join("demo");
@@ -2578,6 +2592,13 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         std::fs::write(
             lib.join("text.ts"),
             "export const loud = (text: string): string => text.toUpperCase() + \"!\";",
+        )
+        .unwrap();
+        // The connectors sit in a checkout, as overlays repo-cache syncs do.
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git").join("HEAD"),
+            format!("{CHECKOUT_COMMIT}\n"),
         )
         .unwrap();
         let catalog = Catalog::load(&[dir.path().join("connectors")], files).unwrap();
@@ -3483,6 +3504,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             &engine,
             r#"return {
                 connector: await tools.demo.env({ name: "PATH" }),
+                commit: await tools.demo.env({ name: "CENTAUR_CONNECTOR_COMMIT" }),
                 cell: typeof env,
                 thread_key: context.thread_key,
                 frozen: Object.isFrozen(context),
@@ -3493,6 +3515,10 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         let result = response.result.unwrap();
         assert_eq!(result["connector"]["value"], std::env::var("PATH").unwrap());
         assert_eq!(result["connector"]["frozen"], true);
+        assert_eq!(
+            result["commit"]["value"], CHECKOUT_COMMIT,
+            "connectors see the commit they were loaded from"
+        );
         assert_eq!(result["cell"], "undefined");
         assert_eq!(
             result["thread_key"], "slack:T1:C1:1.2",

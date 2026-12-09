@@ -58,7 +58,10 @@ background (60 s after a success, 5 s after a failure); a cell only reads the
 latest snapshot, a failed refresh keeps the last good one, and until the first
 success the context is `sandbox: null` with a `sandbox_error`.
 Connectors read configuration from the
-environment as `ctx.env` (`CENTAUR_API_URL`, ...). Behind iron-proxy,
+environment as `ctx.env` (`CENTAUR_API_URL`, ...). A connector loaded from a git
+checkout, such as an overlay that repo-cache syncs, also gets
+`CENTAUR_CONNECTOR_COMMIT`: the commit checked out there when it is called.
+Behind iron-proxy,
 credentials are injected on the wire; for local testing only, a connector may
 read a real key from the environment (`CRUNCHBASE_API_KEY`, `SLACK_BOT_TOKEN`).
 `HTTPS_PROXY` is honored; `--ca-file` adds the proxy CA.
