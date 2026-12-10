@@ -53,8 +53,8 @@ env:
   RUST_BUILD_PROFILE: release
 
 jobs:
-  # Builds api-rs, brain, and codemode from the shared multi-target Dockerfile.rust
-  # in one runner so the shared Cargo workspace (`rust-builder`) compiles once.
+  # Builds api-rs, brain, codemode, proxy-sync and hand from the shared multi-target
+  # Dockerfile.rust in one runner so the shared Cargo workspace (`rust-builder`) compiles once.
   rust-services:
     if: github.repository == 'sigp/centaur'
     runs-on: ubuntu-24.04
@@ -116,6 +116,23 @@ jobs:
           docker buildx build . \
             --file Dockerfile.rust \
             --target codemode \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --build-arg "RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" \
+            --cache-from "type=registry,ref=$cache" \
+            --tag "$image:$GITHUB_SHA" \
+            --push
+
+      # Mattermost channel permissions live in proxy-sync's sandbox tokens, so the
+      # fork builds it instead of mirroring upstream's image.
+      - name: Build and push centaur-proxy-sync
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$NAMESPACE/centaur-proxy-sync"
+          cache="$REGISTRY/$NAMESPACE/centaur-rust-workspace:buildcache"
+          docker buildx build . \
+            --file Dockerfile.rust \
+            --target proxy-sync \
             --platform linux/amd64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --build-arg "RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" \
@@ -337,7 +354,7 @@ jobs:
 
           while read -r image; do
             case "$image" in
-              centaur-api-rs|centaur-brain|centaur-codemode|centaur-hand|centaur-mattermostbot|centaur-agent|centaur-iron-proxy)
+              centaur-api-rs|centaur-brain|centaur-codemode|centaur-proxy-sync|centaur-hand|centaur-mattermostbot|centaur-agent|centaur-iron-proxy)
                 continue
                 ;;
             esac
