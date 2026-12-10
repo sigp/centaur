@@ -205,6 +205,31 @@ kubectl -n centaur logs -l app.kubernetes.io/component=mattermostbot --tail=50
 The deployment has exactly one replica and uses `Recreate`. Two pods using the
 same Mattermost bot token would each receive every websocket event.
 
+## Direct messages
+
+Set `MATTERMOSTBOT_DIRECT_MESSAGES: "true"` (see the values overlay above) to
+let people message the bot directly. Each DM channel is its own Centaur
+principal, named `mattermost-channel-<channelId>`, and it needs the same admin
+approval as any other principal: with the default `automatic` admission
+api-rs creates it on the first message, and with `preapproved` admission an
+administrator must add it first. Group messages stay denied.
+
+On each DM turn the bot reads the sender's Mattermost profile
+(`GET /api/v4/users/{id}`). When Mattermost reports `email_verified` as true
+and returns an address, the bot sends it with the session, and api-rs stores it
+as the DM principal's `email` label. Console then grants the principal the
+connected accounts whose account email matches. The bot never sends an email
+for public, private or group channels, and an unverified or hidden address
+is left out, so that DM links no accounts. The bot account needs permission to
+see email addresses: a server that hides them from other users returns an empty
+address.
+
+api-rs writes the label whenever a DM turn carries a verified email. Under
+`preapproved` admission it still never creates a principal; for a DM principal
+an administrator already added, it updates only the `email` label, and only
+when the value differs. Roles and other fields are left alone.
+The bot caches each profile for five minutes.
+
 ## Stop a turn and choose a harness
 
 Mention the bot and send a stop request to interrupt the active execution:
@@ -354,6 +379,6 @@ The first Mattermost integration deliberately has a narrow surface:
 - Channel posts and thread replies in allowlisted teams are supported.
 - Centaur uses the channel ID (and, for a thread, the root post ID) as the
   thread identity, so replies stay in the originating Mattermost thread.
-- Direct messages and group-message channels are denied, even if the bot is
-  added to them.
+- Group-message channels are denied, even if the bot is added to them. Direct
+  messages are denied unless `MATTERMOSTBOT_DIRECT_MESSAGES` is `true`.
 - There is one bot replica by design. Do not add an HPA or a second pod.

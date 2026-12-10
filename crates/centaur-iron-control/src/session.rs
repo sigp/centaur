@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use centaur_session_core::{ChatDestination, ThreadKey};
 use serde_json::Value;
 
 use crate::IronControlClient;
@@ -24,6 +25,8 @@ struct SessionPrincipalMetadata<'a> {
     actor_user_id: Option<&'a str>,
     slack_team_id: Option<&'a str>,
     slack_user_email: Option<&'a str>,
+    mattermost_channel_type: Option<&'a str>,
+    mattermost_user_email: Option<&'a str>,
     conversation_name: Option<&'a str>,
 }
 
@@ -40,6 +43,12 @@ impl<'a> SessionPrincipalMetadata<'a> {
                 .and_then(Value::as_str),
             slack_team_id: metadata.get("slack_team_id").and_then(Value::as_str),
             slack_user_email: metadata.get("slack_user_email").and_then(Value::as_str),
+            mattermost_channel_type: metadata
+                .get("mattermost_channel_type")
+                .and_then(Value::as_str),
+            mattermost_user_email: metadata
+                .get("mattermost_user_email")
+                .and_then(Value::as_str),
             conversation_name: metadata
                 .get("slack_conversation_name")
                 .or_else(|| metadata.get("discord_conversation_name"))
@@ -100,10 +109,19 @@ impl SessionRegistrar {
         )?;
         let mut input = principal.to_principal_input();
         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
+        let mattermost_email = apply_mattermost_dm_email(
+            thread_key,
+            metadata.mattermost_channel_type,
+            metadata.mattermost_user_email,
+            &mut input,
+        );
         let existing = self.merge_existing_labels(&mut input).await?;
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
-            PrincipalWrite::UseExisting(record) => record,
+            PrincipalWrite::UseExisting(record) => {
+                self.refresh_mattermost_dm_email(record, mattermost_email.as_deref())
+                    .await?
+            }
             PrincipalWrite::Upsert => self.client.upsert_principal(&input).await?,
             PrincipalWrite::Reject => {
                 return Err(IronControlError::SessionPrincipalNotPreapproved {
@@ -176,6 +194,39 @@ impl SessionRegistrar {
 
     pub async fn get_principal(&self, principal: &str) -> Result<Principal> {
         self.client.get_principal(principal).await
+    }
+
+    /// Preapproved admission reuses an existing principal without a
+    /// create-capable upsert, which would leave a Mattermost DM principal an
+    /// admin created without its owner's verified email. Write just that one
+    /// label through an update by principal ID, which cannot create a
+    /// principal, and skip the write when the label already matches. Roles
+    /// and every other field are untouched.
+    async fn refresh_mattermost_dm_email(
+        &self,
+        record: Principal,
+        email: Option<&str>,
+    ) -> Result<Principal> {
+        let Some(email) = email else {
+            return Ok(record);
+        };
+        if record.labels.get(PRINCIPAL_EMAIL_LABEL).map(String::as_str) == Some(email) {
+            return Ok(record);
+        }
+        let mut labels = record.labels.clone();
+        labels.insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.to_owned());
+        match self
+            .client
+            .update_principal_labels(&record.id, &labels)
+            .await
+        {
+            Err(error) if error.is_not_found() => {
+                Err(IronControlError::SessionPrincipalNotPreapproved {
+                    foreign_id: record.foreign_id.unwrap_or(record.id),
+                })
+            }
+            result => result,
+        }
     }
 
     /// Fold an existing principal's labels under the freshly derived ones so
@@ -328,6 +379,58 @@ fn apply_slack_dm_email(
     }
 }
 
+/// Label Console's reconciliation reads a principal's email from (the first of
+/// its `EMAIL_LABELS`).
+const PRINCIPAL_EMAIL_LABEL: &str = "email";
+
+/// Mattermost's channel type for a one-to-one direct message.
+const MATTERMOST_DIRECT_CHANNEL_TYPE: &str = "D";
+
+/// Stamp the Mattermost author's verified email on a Mattermost DM channel
+/// principal. The ingress sends `mattermost_user_email` only for a verified
+/// address and marks the DM with `mattermost_channel_type`; the thread key
+/// alone cannot tell a DM channel from any other. Both must hold on a
+/// Mattermost thread, so the email is ignored on every other thread kind and
+/// on public, private and group channels. Like Slack's DM email, a blank
+/// value leaves the principal untouched and a fresh value replaces the label.
+/// Returns the email it stamped.
+fn apply_mattermost_dm_email(
+    thread_key: &str,
+    channel_type: Option<&str>,
+    user_email: Option<&str>,
+    input: &mut PrincipalInput,
+) -> Option<String> {
+    let email = mattermost_dm_email(thread_key, channel_type, user_email)?;
+    input
+        .labels
+        .insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.clone());
+    Some(email)
+}
+
+/// The trimmed email to stamp, only for a Mattermost DM thread.
+fn mattermost_dm_email(
+    thread_key: &str,
+    channel_type: Option<&str>,
+    user_email: Option<&str>,
+) -> Option<String> {
+    if channel_type.map(str::trim) != Some(MATTERMOST_DIRECT_CHANNEL_TYPE) {
+        return None;
+    }
+    let is_mattermost = matches!(
+        ThreadKey::parse(thread_key.to_owned())
+            .ok()
+            .and_then(|key| key.chat_destination()),
+        Some(ChatDestination::Mattermost { .. })
+    );
+    if !is_mattermost {
+        return None;
+    }
+    user_email
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned)
+}
+
 /// Stamp ``slack_email`` on a user principal, skipping blank emails. Shared by
 /// the DM session path and the channel requester path so a user carries the
 /// same identity either way.
@@ -452,6 +555,117 @@ mod tests {
             &mut channel_input,
         );
         assert_eq!(channel_input.slack_email, None);
+    }
+
+    fn mattermost_key(channel_id: &str) -> String {
+        use base64::Engine;
+        format!(
+            "mattermost:{}:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(channel_id),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("0123456789abcdefghijklmn"),
+        )
+    }
+
+    fn mattermost_input(thread_key: &str) -> PrincipalInput {
+        derive_principal(thread_key, Some("mattermost-user"), None)
+            .expect("principal should be derivable")
+            .to_principal_input()
+    }
+
+    #[test]
+    fn session_principal_metadata_carries_mattermost_dm_fields() {
+        let raw = json!({
+            "mattermost_channel_type": "D",
+            "mattermost_user_email": "ada@example.com"
+        });
+        let metadata = SessionPrincipalMetadata::from_session_metadata(Some(&raw));
+        assert_eq!(metadata.mattermost_channel_type, Some("D"));
+        assert_eq!(metadata.mattermost_user_email, Some("ada@example.com"));
+    }
+
+    #[test]
+    fn mattermost_dm_email_is_stamped_on_the_email_label() {
+        let key = mattermost_key("abcdefghijklmnopqrstuvwx12");
+        let mut input = mattermost_input(&key);
+        apply_mattermost_dm_email(&key, Some("D"), Some(" ada@example.com "), &mut input);
+        assert_eq!(
+            input.labels.get("email").map(String::as_str),
+            Some("ada@example.com")
+        );
+        assert_eq!(
+            input
+                .labels
+                .get("mattermost_channel_id")
+                .map(String::as_str),
+            Some("abcdefghijklmnopqrstuvwx12"),
+            "derived labels stay"
+        );
+    }
+
+    #[test]
+    fn mattermost_dm_email_needs_a_non_blank_email() {
+        let key = mattermost_key("abcdefghijklmnopqrstuvwx12");
+        for email in [None, Some(""), Some("   ")] {
+            let mut input = mattermost_input(&key);
+            apply_mattermost_dm_email(&key, Some("D"), email, &mut input);
+            assert!(!input.labels.contains_key("email"), "{email:?}");
+        }
+    }
+
+    #[test]
+    fn mattermost_email_is_ignored_unless_the_channel_is_a_dm() {
+        let key = mattermost_key("abcdefghijklmnopqrstuvwx12");
+        for channel_type in [None, Some("O"), Some("P"), Some("G"), Some("d"), Some("")] {
+            let mut input = mattermost_input(&key);
+            apply_mattermost_dm_email(&key, channel_type, Some("ada@example.com"), &mut input);
+            assert!(!input.labels.contains_key("email"), "{channel_type:?}");
+        }
+    }
+
+    #[test]
+    fn mattermost_email_is_ignored_on_other_thread_kinds() {
+        let slack_dm = "slack:T123:D123:1773364194.179929";
+        let mut input = derive_principal(slack_dm, Some("U123"), None)
+            .expect("DM principal should be derivable")
+            .to_principal_input();
+        apply_mattermost_dm_email(slack_dm, Some("D"), Some("ada@example.com"), &mut input);
+        assert!(!input.labels.contains_key("email"));
+        assert_eq!(input.slack_email, None);
+
+        let slack_channel = "slack:T123:C123:1773364194.179929";
+        let mut input = derive_principal(slack_channel, Some("U123"), None)
+            .expect("channel principal should be derivable")
+            .to_principal_input();
+        apply_mattermost_dm_email(
+            slack_channel,
+            Some("D"),
+            Some("ada@example.com"),
+            &mut input,
+        );
+        assert!(!input.labels.contains_key("email"));
+
+        let malformed = "mattermost:not-base64!";
+        let mut input = mattermost_input(malformed);
+        apply_mattermost_dm_email(malformed, Some("D"), Some("ada@example.com"), &mut input);
+        assert!(!input.labels.contains_key("email"));
+    }
+
+    #[test]
+    fn slack_dm_email_ignores_mattermost_metadata() {
+        let mut input = derive_principal("slack:T123:D123:ts", Some("U123"), None)
+            .expect("DM principal should be derivable")
+            .to_principal_input();
+        let raw = json!({
+            "mattermost_channel_type": "D",
+            "mattermost_user_email": "mallory@example.com"
+        });
+        let metadata = SessionPrincipalMetadata::from_session_metadata(Some(&raw));
+        apply_slack_dm_email(
+            "slack:T123:D123:1773364194.179929",
+            metadata.slack_user_email,
+            &mut input,
+        );
+        assert_eq!(input.slack_email, None);
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ import {
   isMattermostTeamRecordAllowed,
   resolveMattermostChannelType,
   resolveMattermostConversationName,
+  resolveMattermostDirectMessageIdentity,
   resolveMattermostTeamAllowlist,
 } from "./mattermost-allowlist";
 import { resolveChannelDefault } from "./channel-defaults";
@@ -1579,10 +1580,16 @@ async function syncThreadMessageToSession(
       options,
       thread.id,
     );
+    const directMessage = await resolveMattermostDirectMessageIdentity(
+      options,
+      thread.id,
+      message.author,
+    );
     let lastEventId = state.lastEventId ?? 0;
     const forwardInput: ForwardSessionInput = {
       afterEventId: lastEventId,
       conversationName,
+      directMessage,
       executeContextMessages:
         shouldStartExecution && includeContext ? messages : undefined,
       executeMessage: shouldStartExecution ? serialized : undefined,
