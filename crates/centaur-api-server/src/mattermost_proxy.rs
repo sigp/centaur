@@ -481,6 +481,110 @@ fn ensure_upload_size(len: u64, max: u64) -> Result<(), ApiError> {
 }
 
 // ---------------------------------------------------------------------------
+// Permalink previews
+// ---------------------------------------------------------------------------
+
+/// The channels of the permalink previews in `post`, nested previews included.
+fn permalink_channels(post: &Value, out: &mut BTreeSet<String>) {
+    let embeds = post.pointer("/metadata/embeds").and_then(Value::as_array);
+    for embed in embeds.into_iter().flatten() {
+        if str_field(embed, "type") != Some("permalink") {
+            continue;
+        }
+        if let Some(channel_id) = embed
+            .pointer("/data/channel_id")
+            .and_then(Value::as_str)
+            .filter(|id| is_valid_id(id))
+        {
+            out.insert(channel_id.to_owned());
+        }
+        if let Some(inner) = embed.pointer("/data/post") {
+            permalink_channels(inner, out);
+        }
+    }
+}
+
+/// Removes the permalink previews of `post` whose channel is not in `readable`.
+/// Mattermost renders a preview from the bot's view, so it can carry text from
+/// a channel the token was not granted.
+fn strip_permalinks(post: &mut Value, readable: &BTreeSet<String>) {
+    let Some(embeds) = post
+        .pointer_mut("/metadata/embeds")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    embeds.retain(|embed| {
+        str_field(embed, "type") != Some("permalink")
+            || embed
+                .pointer("/data/channel_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| readable.contains(id))
+    });
+    for embed in embeds.iter_mut() {
+        if let Some(inner) = embed.pointer_mut("/data/post") {
+            strip_permalinks(inner, readable);
+        }
+    }
+}
+
+/// The posts in a Mattermost answer: the post itself, or the `posts` map of a
+/// list, thread or search result.
+fn answer_posts(answer: &mut Value) -> Vec<&mut Value> {
+    if answer.get("posts").is_some_and(Value::is_object) {
+        return match answer.get_mut("posts") {
+            Some(Value::Object(posts)) => posts.values_mut().collect(),
+            _ => Vec::new(),
+        };
+    }
+    if answer.get("channel_id").is_some() {
+        return vec![answer];
+    }
+    Vec::new()
+}
+
+/// The channels in `channels` that the token may read history from.
+async fn readable_channels(
+    config: &MattermostProxyConfig,
+    claims: &SandboxMattermostClaims,
+    channels: BTreeSet<String>,
+) -> Result<BTreeSet<String>, ApiError> {
+    let verdicts: Vec<(String, bool)> = stream::iter(channels)
+        .map(|channel_id| async move {
+            let allowed = may_access(config, claims, &channel_id, Permission::History).await;
+            allowed.map(|allowed| (channel_id, allowed))
+        })
+        .buffer_unordered(SEARCH_CHECK_CONCURRENCY)
+        .try_collect()
+        .await?;
+    Ok(verdicts
+        .into_iter()
+        .filter_map(|(id, allowed)| allowed.then_some(id))
+        .collect())
+}
+
+/// Drops the permalink previews in `answer` that point into channels the token
+/// may not read. Run on every answer that carries posts before it is returned.
+async fn scrub_permalinks(
+    config: &MattermostProxyConfig,
+    claims: &SandboxMattermostClaims,
+    answer: &mut Value,
+) -> Result<(), ApiError> {
+    let mut channels = BTreeSet::new();
+    for post in answer_posts(answer) {
+        permalink_channels(post, &mut channels);
+    }
+    if channels.is_empty() {
+        return Ok(());
+    }
+    let readable = readable_channels(config, claims, channels).await?;
+    for post in answer_posts(answer) {
+        strip_permalinks(post, &readable);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Users and teams
 // ---------------------------------------------------------------------------
 
@@ -798,9 +902,11 @@ async fn get_channel_posts_impl(
         }
     }
     ensure_allowed(config, claims, channel_id, Permission::History).await?;
-    config
+    let mut answer = config
         .get(&format!("/channels/{channel_id}/posts"), &upstream)
-        .await
+        .await?;
+    scrub_permalinks(config, claims, &mut answer).await?;
+    Ok(answer)
 }
 
 async fn get_post(
@@ -819,8 +925,9 @@ async fn get_post_impl(
     post_id: &str,
 ) -> Result<Value, ApiError> {
     validate_id("post", post_id)?;
-    let post = config.get(&format!("/posts/{post_id}"), &[]).await?;
+    let mut post = config.get(&format!("/posts/{post_id}"), &[]).await?;
     ensure_allowed(config, claims, post_channel_id(&post)?, Permission::History).await?;
+    scrub_permalinks(config, claims, &mut post).await?;
     Ok(post)
 }
 
@@ -862,9 +969,11 @@ async fn get_thread_impl(
     // channel decides before any thread content is fetched.
     let post = config.get(&format!("/posts/{post_id}"), &[]).await?;
     ensure_allowed(config, claims, post_channel_id(&post)?, Permission::History).await?;
-    config
+    let mut answer = config
         .get(&format!("/posts/{post_id}/thread"), &upstream)
-        .await
+        .await?;
+    scrub_permalinks(config, claims, &mut answer).await?;
+    Ok(answer)
 }
 
 async fn search_posts(
@@ -911,18 +1020,7 @@ async fn search_posts_impl(
         .filter(|id| is_valid_id(id))
         .map(str::to_owned)
         .collect();
-    let verdicts: Vec<(String, bool)> = stream::iter(channels)
-        .map(|channel_id| async move {
-            let allowed = may_access(config, claims, &channel_id, Permission::History).await;
-            allowed.map(|allowed| (channel_id, allowed))
-        })
-        .buffer_unordered(SEARCH_CHECK_CONCURRENCY)
-        .try_collect()
-        .await?;
-    let readable: BTreeSet<String> = verdicts
-        .into_iter()
-        .filter_map(|(id, allowed)| allowed.then_some(id))
-        .collect();
+    let readable = readable_channels(config, claims, channels).await?;
 
     let kept: Map<String, Value> = posts
         .into_iter()
@@ -937,6 +1035,7 @@ async fn search_posts_impl(
     if object.contains_key("posts") {
         object.insert("posts".to_owned(), Value::Object(kept));
     }
+    scrub_permalinks(config, claims, &mut result).await?;
     Ok(result)
 }
 
@@ -1016,7 +1115,9 @@ async fn create_post_impl(
     if !file_ids.is_empty() {
         post.insert("file_ids".to_owned(), json!(file_ids));
     }
-    config.post_json("/posts", &Value::Object(post)).await
+    let mut created = config.post_json("/posts", &Value::Object(post)).await?;
+    scrub_permalinks(config, claims, &mut created).await?;
+    Ok(created)
 }
 
 // ---------------------------------------------------------------------------

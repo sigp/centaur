@@ -103,6 +103,29 @@ fn file_for(id: &str) -> Option<Value> {
     }
 }
 
+/// A post whose previews quote a forbidden channel, an allowed one, a link
+/// preview, and a nested quote of the forbidden channel inside the allowed one.
+fn post_with_previews(id: &str, channel_id: &str) -> Value {
+    let permalink = |target: String, nested: Option<Value>| {
+        let mut inner =
+            json!({"id": mid("quoted"), "channel_id": target, "message": "quoted text"});
+        if let Some(nested) = nested {
+            inner["metadata"] = json!({"embeds": [nested]});
+        }
+        json!({"type": "permalink", "url": "u",
+               "data": {"post_id": mid("quoted"), "channel_id": target, "post": inner}})
+    };
+    let forbidden = permalink(private_other(), None);
+    let nested = permalink(public_member(), Some(forbidden.clone()));
+    json!({"id": id, "channel_id": channel_id, "message": "m",
+    "metadata": {"embeds": [
+        forbidden,
+        nested,
+        {"type": "opengraph", "url": "https://example.com"},
+        {"type": "permalink", "data": {"channel_id": "not-an-id"}},
+    ]}})
+}
+
 fn json_response(status: StatusCode, body: Value) -> Response {
     (status, axum::Json(body)).into_response()
 }
@@ -161,10 +184,14 @@ async fn fake_handler(
                 not_found()
             }
         }
-        ("GET", ["channels", id, "posts"]) => json_response(
-            StatusCode::OK,
-            json!({"order": [], "posts": {}, "channel": id, "query": uri.query()}),
-        ),
+        ("GET", ["channels", id, "posts"]) => {
+            let post_id = mid("withpreviews");
+            json_response(
+                StatusCode::OK,
+                json!({"order": [post_id], "posts": {post_id.clone(): post_with_previews(&post_id, id)},
+                       "channel": id, "query": uri.query()}),
+            )
+        }
         ("GET", ["teams", _, "channels", "name", name]) => match channel_for(&mid(name)) {
             Some(channel) => json_response(StatusCode::OK, channel),
             None => not_found(),
@@ -178,8 +205,13 @@ async fn fake_handler(
             json!({"order": [id], "posts": {*id: post_for(id).unwrap()}}),
         ),
         ("POST", ["posts"]) => {
-            *fake.created.lock().unwrap() = Some(json_body());
-            json_response(StatusCode::CREATED, json!({"id": mid("created")}))
+            let sent = json_body();
+            *fake.created.lock().unwrap() = Some(sent.clone());
+            let channel_id = sent["channel_id"].as_str().unwrap_or_default().to_owned();
+            json_response(
+                StatusCode::CREATED,
+                post_with_previews(&mid("created"), &channel_id),
+            )
         }
         ("POST", ["teams", _, "posts", "search"]) => {
             let ids = [
@@ -813,4 +845,86 @@ async fn upstream_errors_keep_their_meaning_without_leaking_the_token() {
         Err(ApiError::NotFound(_))
     ));
     server.abort();
+}
+
+/// The preview types and target channels left in a post.
+fn previews(post: &Value) -> Vec<(String, String)> {
+    post["metadata"]["embeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|embed| {
+            (
+                embed["type"].as_str().unwrap().to_owned(),
+                embed["data"]["channel_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn permalink_previews_into_forbidden_channels_are_removed() {
+    let (config, fake, server) = spawn_fake().await;
+    let reader = grants(
+        &[private_listed(), public_member()],
+        &[private_listed()],
+        &[],
+    );
+
+    // The channel posts keep the preview of the readable channel and the link
+    // preview, and lose the forbidden and malformed permalinks.
+    let answer =
+        get_channel_posts_impl(&config, &reader, &private_listed(), &PostsQuery::default())
+            .await
+            .unwrap();
+    let post = &answer["posts"][mid("withpreviews")];
+    assert_eq!(
+        previews(post),
+        [
+            ("permalink".to_owned(), public_member()),
+            ("opengraph".to_owned(), String::new()),
+        ]
+    );
+    // A forbidden preview nested in an allowed one goes too.
+    assert_eq!(
+        post["metadata"]["embeds"][0]["data"]["post"]["metadata"]["embeds"],
+        json!([])
+    );
+    assert!(!answer.to_string().contains(&private_other()));
+
+    // The same for a created post.
+    let created = create_post_impl(
+        &config,
+        &reader,
+        json!({"channel_id": private_listed(), "message": "hi"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        previews(&created),
+        [
+            ("permalink".to_owned(), public_member()),
+            ("opengraph".to_owned(), String::new()),
+        ]
+    );
+    assert!(!created.to_string().contains(&private_other()));
+
+    assert!(fake.called("/posts"));
+    server.abort();
+}
+
+#[test]
+fn a_single_post_and_a_post_map_are_both_scrubbed() {
+    let mut single = post_with_previews(&mid("a"), &private_listed());
+    assert_eq!(answer_posts(&mut single).len(), 1);
+    let mut list = json!({"posts": {mid("a"): single, mid("b"): {"id": mid("b")}}});
+    assert_eq!(answer_posts(&mut list).len(), 2);
+    let mut channels = BTreeSet::new();
+    for post in answer_posts(&mut list) {
+        permalink_channels(post, &mut channels);
+    }
+    assert_eq!(channels, BTreeSet::from([private_other(), public_member()]));
 }
