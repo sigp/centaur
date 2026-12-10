@@ -78,6 +78,32 @@ impl IronControlClient {
         principal_from_row(view.row)
     }
 
+    /// Replace the labels of an existing principal, addressed by OID
+    /// (``prn_…``). Unlike [`Self::upsert_principal`] it never creates a
+    /// principal (a missing one is a not-found error) and leaves every field
+    /// except labels as stored. Callers pass the full label set.
+    pub async fn update_principal_labels(
+        &self,
+        principal_id: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<Principal> {
+        if decode_oid(PRINCIPAL_OID_PREFIX, principal_id).is_none() {
+            return Err(not_found("principal", principal_id));
+        }
+        let operator = self.operator_id().await?;
+        let write = PrincipalWrite {
+            labels: Some(string_map(labels)),
+            ..PrincipalWrite::default()
+        };
+        let (view, _) = db_upsert_principal(&self.pool, principal_id, &write, operator)
+            .await
+            .map_err(|error| match error {
+                PrincipalError::NotFound(_) => not_found("principal", principal_id),
+                error => principal_error("update principal labels", error),
+            })?;
+        principal_from_row(view.row)
+    }
+
     /// Upsert a role by ``foreign_id``.
     pub async fn upsert_role(&self, input: &IdentityInput) -> Result<Role> {
         let operator = self.operator_id().await?;

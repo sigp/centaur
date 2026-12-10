@@ -224,9 +224,10 @@ is left out, so that DM links no accounts. The bot account needs permission to
 see email addresses: a server that hides them from other users returns an empty
 address.
 
-api-rs writes the label when it creates or refreshes the principal. Under
-`preapproved` admission it does not rewrite a principal that already exists,
-so add an `email` label to an administrator-created DM principal in Console.
+api-rs writes the label whenever a DM turn carries a verified email. Under
+`preapproved` admission it still never creates a principal; for a DM principal
+an administrator already added, it updates only the `email` label, and only
+when the value differs. Roles and other fields are left alone.
 The bot caches each profile for five minutes.
 
 ## Stop a turn and choose a harness

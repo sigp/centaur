@@ -565,3 +565,215 @@ async fn mattermost_dm_session_carries_the_verified_email_label() {
         .expect("channel principal exists");
     assert!(labels.get("email").is_none());
 }
+
+/// A Mattermost channel principal as an admin would have pre-created it.
+async fn preapproved_mattermost_principal(
+    client: &IronControlClient,
+    channel_id: &str,
+) -> centaur_iron_control::Principal {
+    client
+        .upsert_principal(&PrincipalInput {
+            foreign_id: format!("mattermost-channel-{channel_id}"),
+            name: "Admin approved".to_owned(),
+            labels: BTreeMap::from([
+                ("mattermost_channel_id".to_owned(), channel_id.to_owned()),
+                ("team".to_owned(), "finance".to_owned()),
+            ]),
+            kind: Some("mattermost_channel".to_owned()),
+            slack_user_id: None,
+            slack_channel_id: None,
+            slack_team_id: None,
+            slack_email: None,
+        })
+        .await
+        .expect("create the approved principal")
+}
+
+fn mattermost_thread_key(channel_id: &str) -> String {
+    use base64::Engine;
+    let encode = |id: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id);
+    format!(
+        "mattermost:{}:{}",
+        encode(channel_id),
+        encode("0123456789abcdefghijklmn")
+    )
+}
+
+/// Everything about a principal row except its labels, plus its role count.
+async fn principal_fingerprint(pool: &PgPool, foreign_id: &str) -> (String, String, String, i64) {
+    sqlx::query_as(
+        "SELECT p.name, p.kind, p.updated_at::text, \
+         (SELECT count(*) FROM principal_roles r WHERE r.principal_id = p.id) \
+         FROM principals p WHERE p.foreign_id = $1",
+    )
+    .bind(foreign_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn preapproved_mattermost_dm_principal_gains_the_email_label_only() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, client, _) = registrar(&pool).await;
+    let channel = unique()[..26].to_owned();
+    let foreign_id = format!("mattermost-channel-{channel}");
+    let existing = preapproved_mattermost_principal(&client, &channel).await;
+    let before = principal_fingerprint(&pool, &foreign_id).await;
+    let metadata = json!({
+        "mattermost_channel_type": "D",
+        "mattermost_user_email": " ada@example.com "
+    });
+
+    let record = registrar
+        .resolve_session(&mattermost_thread_key(&channel), Some(&metadata), false)
+        .await
+        .expect("an approved DM principal resolves");
+
+    assert_eq!(record.id, existing.id);
+    assert_eq!(record.labels["email"], "ada@example.com");
+    let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+    assert_eq!(labels["email"], "ada@example.com");
+    assert_eq!(labels["team"], "finance", "other labels survive");
+    assert_eq!(labels["mattermost_channel_id"], channel);
+    let after = principal_fingerprint(&pool, &foreign_id).await;
+    assert_eq!(
+        (&after.0, &after.1, after.3),
+        (&before.0, &before.1, before.3)
+    );
+
+    // An unchanged label is not rewritten.
+    registrar
+        .resolve_session(&mattermost_thread_key(&channel), Some(&metadata), false)
+        .await
+        .expect("resolve again");
+    assert_eq!(principal_fingerprint(&pool, &foreign_id).await, after);
+
+    // A changed verified email replaces the label.
+    registrar
+        .resolve_session(
+            &mattermost_thread_key(&channel),
+            Some(&json!({
+                "mattermost_channel_type": "D",
+                "mattermost_user_email": "ada@new.example.com"
+            })),
+            false,
+        )
+        .await
+        .expect("resolve with a new email");
+    let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+    assert_eq!(labels["email"], "ada@new.example.com");
+
+    // No email in the metadata leaves the label alone.
+    registrar
+        .resolve_session(
+            &mattermost_thread_key(&channel),
+            Some(&json!({ "mattermost_channel_type": "D" })),
+            false,
+        )
+        .await
+        .expect("resolve without an email");
+    let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+    assert_eq!(labels["email"], "ada@new.example.com");
+}
+
+#[tokio::test]
+async fn preapproved_mattermost_dm_does_not_create_a_missing_principal() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, _, _) = registrar(&pool).await;
+    let channel = unique()[..26].to_owned();
+    let foreign_id = format!("mattermost-channel-{channel}");
+
+    let error = registrar
+        .resolve_session(
+            &mattermost_thread_key(&channel),
+            Some(&json!({
+                "mattermost_channel_type": "D",
+                "mattermost_user_email": "ada@example.com"
+            })),
+            false,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        IronControlError::SessionPrincipalNotPreapproved { foreign_id: ref missing }
+            if *missing == foreign_id
+    ));
+    assert!(principal_row(&pool, &foreign_id).await.is_none());
+}
+
+#[tokio::test]
+async fn preapproved_mattermost_non_dm_principal_is_not_changed() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, client, _) = registrar(&pool).await;
+    for channel_type in [Some("O"), Some("P"), Some("G"), None] {
+        let channel = unique()[..26].to_owned();
+        let foreign_id = format!("mattermost-channel-{channel}");
+        preapproved_mattermost_principal(&client, &channel).await;
+        let before = principal_fingerprint(&pool, &foreign_id).await;
+        let mut metadata = json!({ "mattermost_user_email": "ada@example.com" });
+        if let Some(channel_type) = channel_type {
+            metadata["mattermost_channel_type"] = json!(channel_type);
+        }
+
+        registrar
+            .resolve_session(&mattermost_thread_key(&channel), Some(&metadata), false)
+            .await
+            .expect("an approved channel principal resolves");
+
+        let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+        assert!(labels.get("email").is_none(), "{channel_type:?}");
+        assert_eq!(principal_fingerprint(&pool, &foreign_id).await, before);
+    }
+}
+
+#[tokio::test]
+async fn preapproved_slack_principal_ignores_mattermost_email_metadata() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, client, [team, user, channel]) = registrar(&pool).await;
+    let foreign_id = format!(
+        "slack-channel-{}-{}",
+        team.to_lowercase(),
+        channel.to_lowercase()
+    );
+    client
+        .upsert_principal(&PrincipalInput {
+            foreign_id: foreign_id.clone(),
+            name: "Approved channel".to_owned(),
+            labels: BTreeMap::new(),
+            kind: Some("slack_channel".to_owned()),
+            slack_user_id: None,
+            slack_channel_id: Some(channel.clone()),
+            slack_team_id: Some(team.clone()),
+            slack_email: None,
+        })
+        .await
+        .expect("create the approved principal");
+
+    registrar
+        .resolve_session(
+            &format!("slack:{team}:{channel}:1773364194.179929"),
+            Some(&json!({
+                "slack_user_id": user,
+                "slack_team_id": team,
+                "mattermost_channel_type": "D",
+                "mattermost_user_email": "ada@example.com"
+            })),
+            false,
+        )
+        .await
+        .expect("an approved Slack channel resolves");
+
+    let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+    assert!(labels.get("email").is_none());
+}

@@ -109,7 +109,7 @@ impl SessionRegistrar {
         )?;
         let mut input = principal.to_principal_input();
         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
-        apply_mattermost_dm_email(
+        let mattermost_email = apply_mattermost_dm_email(
             thread_key,
             metadata.mattermost_channel_type,
             metadata.mattermost_user_email,
@@ -118,7 +118,10 @@ impl SessionRegistrar {
         let existing = self.merge_existing_labels(&mut input).await?;
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
-            PrincipalWrite::UseExisting(record) => record,
+            PrincipalWrite::UseExisting(record) => {
+                self.refresh_mattermost_dm_email(record, mattermost_email.as_deref())
+                    .await?
+            }
             PrincipalWrite::Upsert => self.client.upsert_principal(&input).await?,
             PrincipalWrite::Reject => {
                 return Err(IronControlError::SessionPrincipalNotPreapproved {
@@ -191,6 +194,39 @@ impl SessionRegistrar {
 
     pub async fn get_principal(&self, principal: &str) -> Result<Principal> {
         self.client.get_principal(principal).await
+    }
+
+    /// Preapproved admission reuses an existing principal without a
+    /// create-capable upsert, which would leave a Mattermost DM principal an
+    /// admin created without its owner's verified email. Write just that one
+    /// label through an update by principal ID, which cannot create a
+    /// principal, and skip the write when the label already matches. Roles
+    /// and every other field are untouched.
+    async fn refresh_mattermost_dm_email(
+        &self,
+        record: Principal,
+        email: Option<&str>,
+    ) -> Result<Principal> {
+        let Some(email) = email else {
+            return Ok(record);
+        };
+        if record.labels.get(PRINCIPAL_EMAIL_LABEL).map(String::as_str) == Some(email) {
+            return Ok(record);
+        }
+        let mut labels = record.labels.clone();
+        labels.insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.to_owned());
+        match self
+            .client
+            .update_principal_labels(&record.id, &labels)
+            .await
+        {
+            Err(error) if error.is_not_found() => {
+                Err(IronControlError::SessionPrincipalNotPreapproved {
+                    foreign_id: record.foreign_id.unwrap_or(record.id),
+                })
+            }
+            result => result,
+        }
     }
 
     /// Fold an existing principal's labels under the freshly derived ones so
@@ -357,14 +393,28 @@ const MATTERMOST_DIRECT_CHANNEL_TYPE: &str = "D";
 /// Mattermost thread, so the email is ignored on every other thread kind and
 /// on public, private and group channels. Like Slack's DM email, a blank
 /// value leaves the principal untouched and a fresh value replaces the label.
+/// Returns the email it stamped.
 fn apply_mattermost_dm_email(
     thread_key: &str,
     channel_type: Option<&str>,
     user_email: Option<&str>,
     input: &mut PrincipalInput,
-) {
+) -> Option<String> {
+    let email = mattermost_dm_email(thread_key, channel_type, user_email)?;
+    input
+        .labels
+        .insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.clone());
+    Some(email)
+}
+
+/// The trimmed email to stamp, only for a Mattermost DM thread.
+fn mattermost_dm_email(
+    thread_key: &str,
+    channel_type: Option<&str>,
+    user_email: Option<&str>,
+) -> Option<String> {
     if channel_type.map(str::trim) != Some(MATTERMOST_DIRECT_CHANNEL_TYPE) {
-        return;
+        return None;
     }
     let is_mattermost = matches!(
         ThreadKey::parse(thread_key.to_owned())
@@ -373,14 +423,12 @@ fn apply_mattermost_dm_email(
         Some(ChatDestination::Mattermost { .. })
     );
     if !is_mattermost {
-        return;
+        return None;
     }
-    let Some(email) = user_email.map(str::trim).filter(|email| !email.is_empty()) else {
-        return;
-    };
-    input
-        .labels
-        .insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.to_owned());
+    user_email
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned)
 }
 
 /// Stamp ``slack_email`` on a user principal, skipping blank emails. Shared by
