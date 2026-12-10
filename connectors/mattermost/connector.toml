@@ -1,0 +1,5 @@
+description = "Mattermost: read channels, threads and files, search, post and upload, within the channel permissions granted in the Console"
+
+# No declared secrets. Every call goes through Centaur's api-rs /api/mattermost/*
+# proxy, which holds the bot token and enforces the Upload, Download and History
+# channel permissions granted to the calling principal.
