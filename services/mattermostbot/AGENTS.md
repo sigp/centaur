@@ -10,9 +10,11 @@ Mattermostbot is Centaur's Mattermost chat ingress. It connects to the Mattermos
 - A DM turn (channel type `D`, author a non-bot member of the channel) looks up
   the author with `GET /api/v4/users/{id}` (cached five minutes) and sends
   `mattermost_channel_type: "D"` in the create-session metadata, plus
-  `mattermost_user_email` only when `email_verified === true` and the address is
-  non-empty. Never look up or send an email for `O`, `P` or `G` channels:
-  iron-control stamps it as the principal's `email` label only for Mattermost DMs.
+  `mattermost_user_email` only for a non-empty address that counts as verified:
+  `email_verified === true`, or the field absent (Mattermost strips it for
+  non-admin callers) while `GET /api/v4/config/client?format=old` reports
+  `RequireEmailVerification` as `"true"`. An explicit `false` is never verified.
+  Never look up or send an email for `O`, `P` or `G` channels: iron-control stamps it as the principal's `email` label only for Mattermost DMs.
 - The service ignores its own posts and ignores other bot/webhook posts unless the author ID is in `MATTERMOSTBOT_TRIGGER_BOT_ALLOWLIST`.
 - `/health` is 200 only while the adapter's websocket is open. REST/API failures do not make the service appear healthy.
 - Mattermost uses background post-and-edit streaming. The handler only performs
