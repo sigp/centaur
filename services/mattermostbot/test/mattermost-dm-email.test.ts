@@ -22,11 +22,20 @@ type FakeUser = Record<string, unknown>;
 function fakeMattermost(input: {
   channel: Record<string, unknown>;
   users?: Record<string, FakeUser>;
+  /** Client config body; `"fail"` makes the call return 500. */
+  config?: Record<string, unknown> | "fail";
 }) {
   const requested: string[] = [];
   const fetch = (async (request: RequestInfo | URL) => {
     const url = new URL(typeof request === "string" ? request : String(request));
     requested.push(url.pathname);
+    if (url.pathname === "/api/v4/config/client") {
+      if (url.searchParams.get("format") !== "old") {
+        return new Response("bad format", { status: 400 });
+      }
+      if (input.config === "fail") return new Response("no", { status: 500 });
+      return Response.json(input.config ?? {});
+    }
     if (url.pathname === `/api/v4/channels/${CHANNEL_ID}`) {
       return Response.json({ id: CHANNEL_ID, ...input.channel });
     }
@@ -41,9 +50,11 @@ function fakeMattermost(input: {
     botToken: "token",
     fetch,
   } as MattermostbotOptions;
+  const configLookups = () =>
+    requested.filter((path) => path === "/api/v4/config/client").length;
   const userLookups = () =>
     requested.filter((path) => path.startsWith("/api/v4/users/")).length;
-  return { options, requested, userLookups };
+  return { options, requested, userLookups, configLookups };
 }
 
 const dmChannel = { type: "D", name: `${BOT_ID}__${USER_ID}` };
@@ -86,6 +97,80 @@ describe("Mattermost DM identity lookup", () => {
         await resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author),
       ).toEqual({});
     }
+  });
+
+  describe("when Mattermost omits email_verified", () => {
+    const hidden = { id: USER_ID, email: "ada@example.com" };
+    const identity = (config: Record<string, unknown> | "fail" | undefined, user: FakeUser = hidden) => {
+      const mm = fakeMattermost({
+        channel: dmChannel,
+        users: { [USER_ID]: user },
+        config,
+      });
+      return resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author);
+    };
+
+    it("trusts the address when the server requires verification", async () => {
+      expect(await identity({ RequireEmailVerification: "true" })).toEqual({
+        email: "ada@example.com",
+      });
+    });
+
+    it("does not trust it when verification is not required", async () => {
+      expect(await identity({ RequireEmailVerification: "false" })).toEqual({});
+      expect(await identity({})).toEqual({});
+    });
+
+    it("does not trust it when the config call fails", async () => {
+      expect(await identity("fail")).toEqual({});
+    });
+
+    it("keeps an explicit true verified without reading the config", async () => {
+      const mm = fakeMattermost({
+        channel: dmChannel,
+        users: { [USER_ID]: verifiedUser },
+        config: "fail",
+      });
+      expect(
+        await resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author),
+      ).toEqual({ email: "ada@example.com" });
+      expect(mm.configLookups()).toBe(0);
+    });
+
+    it("keeps an explicit false unverified even when the server requires verification", async () => {
+      const mm = fakeMattermost({
+        channel: dmChannel,
+        users: { [USER_ID]: { ...hidden, email_verified: false } },
+        config: { RequireEmailVerification: "true" },
+      });
+      expect(
+        await resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author),
+      ).toEqual({});
+      expect(mm.configLookups()).toBe(0);
+    });
+
+    it("caches the setting", async () => {
+      const mm = fakeMattermost({
+        channel: dmChannel,
+        users: { [USER_ID]: hidden },
+        config: { RequireEmailVerification: "true" },
+      });
+      await resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author);
+      await resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author);
+      expect(mm.configLookups()).toBe(1);
+    });
+
+    it("does not read the config for non-DM channels or non-members", async () => {
+      const mm = fakeMattermost({
+        channel: { type: "O", name: "ops" },
+        users: { [USER_ID]: hidden },
+        config: { RequireEmailVerification: "true" },
+      });
+      expect(
+        await resolveMattermostDirectMessageIdentity(mm.options, THREAD_KEY, author),
+      ).toBeUndefined();
+      expect(mm.configLookups()).toBe(0);
+    });
   });
 
   it("still marks the DM when the user lookup fails", async () => {

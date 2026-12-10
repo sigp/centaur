@@ -46,6 +46,11 @@ type UserCacheEntry = {
   expiresAt: number;
 };
 const userCache = new Map<string, UserCacheEntry>();
+type VerificationCacheEntry = {
+  required?: boolean;
+  expiresAt: number;
+};
+const verificationCache = new Map<string, VerificationCacheEntry>();
 type TeamCacheEntry = {
   team?: MattermostTeamRecord;
   expiresAt: number;
@@ -267,8 +272,11 @@ export async function resolveMattermostChannelType(
  * `undefined` for every channel that is not a one-to-one DM (public, private,
  * group), so no user lookup ever happens there. In a DM the email is returned
  * only when the author is one of the two members named by the DM channel,
- * is not a bot, and Mattermost reports `email_verified === true` with a
- * non-empty address. Any lookup failure yields a DM without an email.
+ * is not a bot, and the address counts as verified. Mattermost removes
+ * `email_verified` from user records it returns to non-admin callers, so an
+ * absent field counts as verified only when the server requires email
+ * verification (a user who can post then has a verified address). An explicit
+ * `false` is never verified. Any lookup failure yields a DM without an email.
  */
 export async function resolveMattermostDirectMessageIdentity(
   options: MattermostbotOptions,
@@ -290,9 +298,60 @@ export async function resolveMattermostDirectMessageIdentity(
   const user = await fetchMattermostUser(options, userId).catch(
     () => undefined,
   );
-  if (!user || user.id !== userId || user.email_verified !== true) return {};
+  if (!user || user.id !== userId) return {};
+  if (!(await isMattermostEmailVerified(options, user))) return {};
   const email = typeof user.email === "string" ? user.email.trim() : "";
   return email ? { email } : {};
+}
+
+async function isMattermostEmailVerified(
+  options: MattermostbotOptions,
+  user: MattermostUserRecord,
+): Promise<boolean> {
+  if (user.email_verified === true) return true;
+  if (user.email_verified !== undefined && user.email_verified !== null) {
+    return false;
+  }
+  return fetchMattermostRequiresEmailVerification(options).catch(() => false);
+}
+
+/**
+ * Whether the server only lets users with a verified email sign in
+ * (`RequireEmailVerification` in the client config).
+ */
+export async function fetchMattermostRequiresEmailVerification(
+  options: MattermostbotOptions,
+): Promise<boolean> {
+  const base = options.baseUrl.replace(/\/$/, "");
+  const cached = verificationCache.get(base);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (cached.required === undefined) {
+      throw new Error("Mattermost config lookup unavailable");
+    }
+    return cached.required;
+  }
+
+  const fetchFn = options.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchFn(`${base}/api/v4/config/client?format=old`, {
+      headers: { authorization: `Bearer ${options.botToken}` },
+    });
+  } catch (error) {
+    verificationCache.set(base, { expiresAt: Date.now() + CHANNEL_MISS_TTL_MS });
+    throw error;
+  }
+  if (!response.ok) {
+    verificationCache.set(base, { expiresAt: Date.now() + CHANNEL_MISS_TTL_MS });
+    throw new Error(`Mattermost config lookup failed: ${response.status}`);
+  }
+  const config = (await response.json()) as Record<string, unknown>;
+  const required = config.RequireEmailVerification === "true";
+  verificationCache.set(base, {
+    required,
+    expiresAt: Date.now() + USER_CACHE_TTL_MS,
+  });
+  return required;
 }
 
 export async function fetchMattermostUser(
@@ -412,6 +471,7 @@ export function clearMattermostChannelCacheForTests(): void {
   channelCache.clear();
   teamCache.clear();
   userCache.clear();
+  verificationCache.clear();
 }
 
 
