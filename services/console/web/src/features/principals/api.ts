@@ -1,5 +1,6 @@
 import { keepPreviousData, useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 
+import type { MattermostChannelPermissionRow } from "@/components/mattermost-channel-permissions-editor";
 import type { SlackChannelPermissionRow } from "@/components/slack-channel-permissions-editor";
 import { api, type DataEnvelope, type ListEnvelope } from "@/lib/api";
 import { createQueryKeys, sharedKeys } from "@/lib/query-keys";
@@ -29,6 +30,8 @@ export interface Principal {
   slack_channel_permissions: SlackChannelPermissionRow[];
   inherited_slack_channel_permissions: SlackChannelPermissionRow[];
   effective_slack_channel_permissions: SlackChannelPermissionRow[];
+  mattermost_channel_permissions: MattermostChannelPermissionRow[];
+  inherited_mattermost_channel_permissions: MattermostChannelPermissionRow[];
   sandbox_repo_cache: SandboxRepoCache;
   sandbox_observability_enabled: boolean;
   sandbox_sessions_read_enabled: boolean;
@@ -211,6 +214,20 @@ export async function replacePrincipalSlackPermissions(queryClient: QueryClient,
 
 export async function deletePrincipalSlackPermission(queryClient: QueryClient, id: string, channelId: string) {
   await api.delete(`${base}/${id}/slack_channel_permissions/${encodeURIComponent(channelId)}`);
+  await refreshPrincipal(queryClient, id);
+}
+
+export async function replacePrincipalMattermostPermissions(
+  queryClient: QueryClient,
+  id: string,
+  rows: MattermostChannelPermissionRow[],
+) {
+  await api.put(`${base}/${id}/mattermost_channel_permissions`, { data: { mattermost_channel_permissions: rows } });
+  await refreshPrincipal(queryClient, id);
+}
+
+export async function deletePrincipalMattermostPermission(queryClient: QueryClient, id: string, channelId: string) {
+  await api.delete(`${base}/${id}/mattermost_channel_permissions/${encodeURIComponent(channelId)}`);
   await refreshPrincipal(queryClient, id);
 }
 

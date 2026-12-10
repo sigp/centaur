@@ -2,6 +2,7 @@
 // inherited Slack permissions, and effective grants.
 import { keepPreviousData, useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 
+import type { MattermostChannelPermissionRow } from "@/components/mattermost-channel-permissions-editor";
 import type { SlackChannelPermissionRow } from "@/components/slack-channel-permissions-editor";
 import { api, type DataEnvelope, type ListEnvelope } from "@/lib/api";
 import { createQueryKeys, sharedKeys } from "@/lib/query-keys";
@@ -21,6 +22,7 @@ export interface Role {
   name: string | null;
   labels: Record<string, string>;
   slack_channel_permissions: SlackChannelPermissionRow[];
+  mattermost_channel_permissions: MattermostChannelPermissionRow[];
   created_at: string;
   updated_at: string;
 }
@@ -111,6 +113,20 @@ export async function replaceRoleSlackPermissions(queryClient: QueryClient, id: 
 
 export async function deleteRoleSlackPermission(queryClient: QueryClient, id: string, channelId: string) {
   await api.delete(`${base}/${id}/slack_channel_permissions/${encodeURIComponent(channelId)}`);
+  await refreshRole(queryClient, id);
+}
+
+export async function replaceRoleMattermostPermissions(
+  queryClient: QueryClient,
+  id: string,
+  rows: MattermostChannelPermissionRow[],
+) {
+  await api.put(`${base}/${id}/mattermost_channel_permissions`, { data: { mattermost_channel_permissions: rows } });
+  await refreshRole(queryClient, id);
+}
+
+export async function deleteRoleMattermostPermission(queryClient: QueryClient, id: string, channelId: string) {
+  await api.delete(`${base}/${id}/mattermost_channel_permissions/${encodeURIComponent(channelId)}`);
   await refreshRole(queryClient, id);
 }
 

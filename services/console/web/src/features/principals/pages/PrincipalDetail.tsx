@@ -17,6 +17,7 @@ import { DirectGrantsSection } from "../sections/DirectGrantsSection";
 import { EffectiveGrantsSection } from "../sections/EffectiveGrantsSection";
 import { RolesSection } from "../sections/RolesSection";
 import { SandboxAccessSection } from "../sections/SandboxAccessSection";
+import { MattermostPermissionsSection } from "../sections/MattermostPermissionsSection";
 import { SlackPermissionsSection } from "../sections/SlackPermissionsSection";
 
 export default function PrincipalDetailPage() {
@@ -82,6 +83,7 @@ function PrincipalDetail() {
 
       <DefaultBotSection key={principal.default_bot_id ?? "none"} principal={principal} />
       <SlackPermissionsSection principal={principal} />
+      <MattermostPermissionsSection principal={principal} />
       <SandboxAccessSection principal={principal} />
       <RolesSection principal={principal} />
       <DirectGrantsSection principal={principal} />

@@ -18,4 +18,5 @@ export const sharedKeys = {
   me: ["me"] as const,
   secrets: (params: Record<string, unknown> = {}) => ["secrets", "list", params] as const,
   slackChannels: (params: Record<string, unknown> = {}) => ["slack-channels", params] as const,
+  mattermostChannels: (params: Record<string, unknown> = {}) => ["mattermost-channels", params] as const,
 };

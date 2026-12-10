@@ -9,6 +9,7 @@ import { displayLabel } from "@/lib/format";
 
 import { useRole } from "../api";
 import { RoleGrantsSection } from "../sections/RoleGrantsSection";
+import { RoleMattermostPermissionsSection } from "../sections/RoleMattermostPermissionsSection";
 import { RoleSlackPermissionsSection } from "../sections/RoleSlackPermissionsSection";
 
 export default function RoleDetailPage() {
@@ -54,6 +55,7 @@ function RoleDetail() {
       </div>
 
       <RoleSlackPermissionsSection role={role} />
+      <RoleMattermostPermissionsSection role={role} />
       <RoleGrantsSection role={role} />
     </>
   );

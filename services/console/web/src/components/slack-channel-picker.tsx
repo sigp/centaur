@@ -81,6 +81,10 @@ interface SlackChannelPickerProps {
   onValidityChange?: (valid: boolean) => void;
   /** Manual-entry id format; defaults to channel, DM, group, or user ids. */
   pattern?: RegExp;
+  /** Keep typed ids as entered instead of upper-casing them (Mattermost ids are lowercase). */
+  preserveCase?: boolean;
+  /** Product name used in status messages; defaults to "Slack". */
+  providerName?: string;
   id?: string;
   placeholder?: string;
   disabled?: boolean;
@@ -94,6 +98,8 @@ export function SlackChannelPicker({
   onChange,
   onValidityChange,
   pattern = SLACK_DESTINATION_PATTERN,
+  preserveCase = false,
+  providerName = "Slack",
   id,
   placeholder = "Search channels or enter an ID",
   disabled,
@@ -132,11 +138,11 @@ export function SlackChannelPicker({
       setOptions(result.options);
       setActive(-1);
       if (result.error) setStatus({ message: result.error, error: false });
-      else if (!preserving) setStatus({ message: resultStatus(result.options.length, query), error: false });
+      else if (!preserving) setStatus({ message: resultStatus(result.options.length, query, providerName), error: false });
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setOptions([]);
-      setStatus({ message: error instanceof Error ? error.message : "Could not load Slack channels.", error: true });
+      setStatus({ message: error instanceof Error ? error.message : `Could not load ${providerName} channels.`, error: true });
     }
   };
 
@@ -155,8 +161,8 @@ export function SlackChannelPicker({
     setText(next);
     setSelectedDisplay(null);
     setOpen(true);
-    const upper = next.trim().toUpperCase();
-    const manual = pattern.test(upper) ? upper : "";
+    const typed = preserveCase ? next.trim() : next.trim().toUpperCase();
+    const manual = pattern.test(typed) ? typed : "";
     onChange(manual);
     onValidityChange?.(next.trim() === "" || manual !== "");
     if (timerRef.current) clearTimeout(timerRef.current);
@@ -251,8 +257,8 @@ export function SlackChannelPicker({
   );
 }
 
-function resultStatus(count: number, query: string): string {
-  if (count === 0) return "No matching Slack destinations.";
+function resultStatus(count: number, query: string, providerName: string): string {
+  if (count === 0) return `No matching ${providerName} destinations.`;
   if (count === MAX_RESULTS) {
     return query === ""
       ? "Showing the first 20 channels. Type to search all channels."

@@ -1,5 +1,5 @@
 import { Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 
 import { WarningAlert } from "@/components/alerts";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -43,6 +43,18 @@ export interface SlackChannelPermissionsEditorProps {
    */
   directMessageOwnerName?: string;
   loadOptions: SlackChannelLoader;
+  /** Product name in headings and messages; defaults to "Slack". */
+  providerName?: string;
+  /** Prefix for channel names, e.g. "#" (default) or "~". */
+  labelPrefix?: string;
+  /** Manual-entry channel id format for the picker; defaults to the Slack picker's. */
+  idPattern?: RegExp;
+  /** Keep typed channel ids as entered instead of upper-casing them. */
+  preserveCase?: boolean;
+  /** Prefix of the add-channel input id; defaults to "slack". */
+  idPrefix?: string;
+  /** Text shown under the table, e.g. a note about always-allowed channels. */
+  note?: ReactNode;
   /**
    * Persist the full replacement set (excluding API-managed DM rows, which the
    * server preserves). Resolve on success; throw to keep the draft.
@@ -60,6 +72,12 @@ export function SlackChannelPermissionsEditor({
   catalogError,
   directMessageOwnerName,
   loadOptions,
+  providerName = "Slack",
+  labelPrefix = "#",
+  idPattern,
+  preserveCase,
+  idPrefix = "slack",
+  note,
   onSave,
   onDelete,
 }: SlackChannelPermissionsEditorProps) {
@@ -89,7 +107,7 @@ export function SlackChannelPermissionsEditor({
     const rows = draft.filter((row) => !(managesDms && isDirectMessage(row.channel_id)));
     if (newChannel) {
       if (existingIds.has(newChannel)) {
-        setError("Each Slack channel can only be selected once.");
+        setError(`Each ${providerName} channel can only be selected once.`);
         return;
       }
       rows.push({ channel_id: newChannel, ...newFlags });
@@ -101,7 +119,7 @@ export function SlackChannelPermissionsEditor({
       setNewFlags(DEFAULT_FLAGS);
       setPickerKey((key) => key + 1);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not save Slack channel permissions.");
+      setError(e instanceof Error ? e.message : `Could not save ${providerName} channel permissions.`);
     } finally {
       setSaving(false);
     }
@@ -109,13 +127,13 @@ export function SlackChannelPermissionsEditor({
 
   const channelLabel = (channelId: string) => {
     const name = channelNames[channelId];
-    return name ? `#${name}` : channelId;
+    return name ? `${labelPrefix}${name}` : channelId;
   };
 
   return (
     <section className="mb-8">
       <div className="mb-3">
-        <SectionHeading>Slack Channel Permissions</SectionHeading>
+        <SectionHeading>{providerName} Channel Permissions</SectionHeading>
       </div>
       <Card className="gap-0 overflow-hidden py-0">
         {catalogError && (
@@ -170,7 +188,7 @@ export function SlackChannelPermissionsEditor({
                       ) : (
                         <ConfirmDialog
                           title={`Delete ${channelLabel(row.channel_id)}?`}
-                          description="The owner loses these Slack permissions for this channel."
+                          description={`The owner loses these ${providerName} permissions for this channel.`}
                           confirmLabel="Delete"
                           onConfirm={() => onDelete(row.channel_id)}
                           trigger={
@@ -195,22 +213,25 @@ export function SlackChannelPermissionsEditor({
           </Table>
         ) : (
           <div className="p-4">
-            <EmptyState className="py-6">No Slack channels selected.</EmptyState>
+            <EmptyState className="py-6">No {providerName} channels selected.</EmptyState>
           </div>
         )}
 
         <div className="grid gap-4 border-t p-5 lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-end">
           <div>
-            <Label className="mb-2 block" htmlFor="slack-channel-add">
+            <Label className="mb-2 block" htmlFor={`${idPrefix}-channel-add`}>
               Add Channel
             </Label>
             <SlackChannelPicker
               key={pickerKey}
-              id="slack-channel-add"
+              id={`${idPrefix}-channel-add`}
               loadOptions={loadOptions}
               value={newChannel}
               onChange={setNewChannel}
               onValidityChange={setPickerValid}
+              pattern={idPattern}
+              preserveCase={preserveCase}
+              providerName={providerName}
             />
           </div>
           <div className="flex flex-wrap gap-x-5 gap-y-3 lg:contents">
@@ -226,6 +247,7 @@ export function SlackChannelPermissionsEditor({
             ))}
           </div>
         </div>
+        {note && <p className="px-5 pb-3 text-xs text-muted-foreground">{note}</p>}
         {error && (
           <p role="alert" className="px-5 pb-3 text-sm text-destructive">
             {error}
@@ -233,7 +255,7 @@ export function SlackChannelPermissionsEditor({
         )}
         <div className="px-5 pb-5">
           <Button type="button" disabled={!pickerValid || saving} onClick={() => void save()}>
-            Save Slack channel permissions
+            Save {providerName} channel permissions
           </Button>
         </div>
       </Card>
