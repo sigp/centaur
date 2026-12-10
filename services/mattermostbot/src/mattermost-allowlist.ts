@@ -10,6 +10,18 @@ export type MattermostChannelRecord = {
   team_id?: string;
 };
 
+export type MattermostUserRecord = {
+  id: string;
+  email?: string;
+  email_verified?: boolean;
+};
+
+/** Identity the bot vouches for on a one-to-one Mattermost DM turn. */
+export type MattermostDirectMessageIdentity = {
+  /** Verified email of the DM's human author, when Mattermost vouches for it. */
+  email?: string;
+};
+
 export type MattermostTeamRecord = {
   id: string;
   name?: string;
@@ -28,6 +40,12 @@ type ChannelCacheEntry = {
   expiresAt: number;
 };
 const channelCache = new Map<string, ChannelCacheEntry>();
+const USER_CACHE_TTL_MS = 5 * 60 * 1000;
+type UserCacheEntry = {
+  user?: MattermostUserRecord;
+  expiresAt: number;
+};
+const userCache = new Map<string, UserCacheEntry>();
 type TeamCacheEntry = {
   team?: MattermostTeamRecord;
   expiresAt: number;
@@ -244,6 +262,71 @@ export async function resolveMattermostChannelType(
   return channel?.type;
 }
 
+/**
+ * Resolves the identity api-rs may attach to a DM session principal. Returns
+ * `undefined` for every channel that is not a one-to-one DM (public, private,
+ * group), so no user lookup ever happens there. In a DM the email is returned
+ * only when the author is one of the two members named by the DM channel,
+ * is not a bot, and Mattermost reports `email_verified === true` with a
+ * non-empty address. Any lookup failure yields a DM without an email.
+ */
+export async function resolveMattermostDirectMessageIdentity(
+  options: MattermostbotOptions,
+  threadKey: string,
+  author: { userId?: string; isBot?: boolean | "unknown"; isMe?: boolean },
+): Promise<MattermostDirectMessageIdentity | undefined> {
+  const channelId = parseMattermostThreadKey(threadKey).channelId;
+  if (!channelId) return undefined;
+  const channel = await fetchMattermostChannel(options, channelId).catch(
+    () => undefined,
+  );
+  if (channel?.type !== "D") return undefined;
+
+  const userId = author.userId?.trim();
+  if (!userId || author.isBot === true || author.isMe === true) return {};
+  // A DM channel's name is `<userId>__<userId>`; only its members may speak
+  // for the principal.
+  if (!channel.name?.split("__").includes(userId)) return {};
+  const user = await fetchMattermostUser(options, userId).catch(
+    () => undefined,
+  );
+  if (!user || user.id !== userId || user.email_verified !== true) return {};
+  const email = typeof user.email === "string" ? user.email.trim() : "";
+  return email ? { email } : {};
+}
+
+export async function fetchMattermostUser(
+  options: MattermostbotOptions,
+  userId: string,
+): Promise<MattermostUserRecord> {
+  const base = options.baseUrl.replace(/\/$/, "");
+  const cacheKey = `${base}\0${userId}`;
+  const cached = userCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    if (!cached.user) throw new Error("Mattermost user lookup unavailable");
+    return cached.user;
+  }
+
+  const fetchFn = options.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchFn(
+      `${base}/api/v4/users/${encodeURIComponent(userId)}`,
+      { headers: { authorization: `Bearer ${options.botToken}` } },
+    );
+  } catch (error) {
+    userCache.set(cacheKey, { expiresAt: Date.now() + CHANNEL_MISS_TTL_MS });
+    throw error;
+  }
+  if (!response.ok) {
+    userCache.set(cacheKey, { expiresAt: Date.now() + CHANNEL_MISS_TTL_MS });
+    throw new Error(`Mattermost user lookup failed: ${response.status}`);
+  }
+  const user = (await response.json()) as MattermostUserRecord;
+  userCache.set(cacheKey, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
+  return user;
+}
+
 export async function resolveMattermostConversationName(
   options: MattermostbotOptions,
   threadKey: string,
@@ -328,6 +411,7 @@ export async function fetchMattermostTeam(
 export function clearMattermostChannelCacheForTests(): void {
   channelCache.clear();
   teamCache.clear();
+  userCache.clear();
 }
 
 

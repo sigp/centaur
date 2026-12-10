@@ -243,6 +243,7 @@ export async function forwardToSessionApi(
         input.harnessType,
         input.personaId,
         input.conversationName,
+        input.directMessage,
       ),
   );
   if (created.harnessType) input.metadataHarnessType = created.harnessType;
@@ -565,6 +566,7 @@ async function createSession(
   harnessType?: string,
   personaId?: string,
   conversationName?: string,
+  directMessage?: ForwardSessionInput["directMessage"],
 ): Promise<CreateSessionOutcome> {
   const defaultHarness = options.defaultHarnessType ?? "codex";
   const requested = harnessType ?? defaultHarness;
@@ -581,6 +583,7 @@ async function createSession(
     defaultHarness,
     personaId,
     conversationName,
+    directMessage,
     harnessType ? "restart" : undefined,
   );
   if (response.ok) return sessionOutcomeFromResponse(response);
@@ -599,6 +602,7 @@ async function createSession(
       undefined,
       personaId,
       conversationName,
+      directMessage,
       existingEnabled ? undefined : "restart",
     );
     await ensureApiOk(retry, "create session", options);
@@ -620,6 +624,7 @@ async function postCreateSession(
   defaultHarnessType: string | undefined,
   personaId?: string,
   conversationName?: string,
+  directMessage?: ForwardSessionInput["directMessage"],
   onHarnessConflict?: "reject" | "restart",
 ): Promise<Response> {
   const fetchFn = options.fetch ?? fetch;
@@ -631,6 +636,14 @@ async function postCreateSession(
       platform: "mattermost",
       thread_id: threadId,
       ...(name ? { mattermost_conversation_name: name } : {}),
+      ...(directMessage
+        ? {
+            mattermost_channel_type: "D",
+            ...(directMessage.email
+              ? { mattermost_user_email: directMessage.email }
+              : {}),
+          }
+        : {}),
     },
     ...(personaId ? { persona_id: personaId } : {}),
     ...(onHarnessConflict ? { on_harness_conflict: onHarnessConflict } : {}),

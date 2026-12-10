@@ -515,3 +515,53 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");
 }
+
+#[tokio::test]
+async fn mattermost_dm_session_carries_the_verified_email_label() {
+    use base64::Engine;
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, _, _) = registrar(&pool).await;
+    let thread_key = |channel_id: &str| {
+        let encode = |id: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(id);
+        format!(
+            "mattermost:{}:{}",
+            encode(channel_id),
+            encode("0123456789abcdefghijklmn")
+        )
+    };
+    let dm_channel = unique()[..26].to_owned();
+    let group_channel = unique()[..26].to_owned();
+
+    registrar
+        .register_session(
+            &thread_key(&dm_channel),
+            Some(&json!({
+                "mattermost_channel_type": "D",
+                "mattermost_user_email": " ada@example.com "
+            })),
+        )
+        .await
+        .expect("register Mattermost DM session");
+    let (_, _, labels) = principal_row(&pool, &format!("mattermost-channel-{dm_channel}"))
+        .await
+        .expect("DM principal exists");
+    assert_eq!(labels["email"], "ada@example.com");
+    assert_eq!(labels["mattermost_channel_id"], dm_channel);
+
+    registrar
+        .register_session(
+            &thread_key(&group_channel),
+            Some(&json!({
+                "mattermost_channel_type": "P",
+                "mattermost_user_email": "ada@example.com"
+            })),
+        )
+        .await
+        .expect("register Mattermost channel session");
+    let (_, _, labels) = principal_row(&pool, &format!("mattermost-channel-{group_channel}"))
+        .await
+        .expect("channel principal exists");
+    assert!(labels.get("email").is_none());
+}

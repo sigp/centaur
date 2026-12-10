@@ -7,6 +7,12 @@ Mattermostbot is Centaur's Mattermost chat ingress. It connects to the Mattermos
 - Run exactly one replica per bot token. Multiple websocket consumers receive the same events and execute turns twice; deploy with `replicas: 1` and `Recreate`.
 - The team allowlist is fail-closed. An empty or unset `MATTERMOSTBOT_TEAM_ALLOWLIST` leaves the bot inert. Entries may be Mattermost team names or IDs. Direct-message (`D`) channels are allowed only when `MATTERMOSTBOT_DIRECT_MESSAGES=true`; group-message (`G`) channels are always denied.
 - When api-rs rejects a session for an unapproved Mattermost principal, post exactly one short admission notice and do not retry the turn.
+- A DM turn (channel type `D`, author a non-bot member of the channel) looks up
+  the author with `GET /api/v4/users/{id}` (cached five minutes) and sends
+  `mattermost_channel_type: "D"` in the create-session metadata, plus
+  `mattermost_user_email` only when `email_verified === true` and the address is
+  non-empty. Never look up or send an email for `O`, `P` or `G` channels:
+  iron-control stamps it as the principal's `email` label only for Mattermost DMs.
 - The service ignores its own posts and ignores other bot/webhook posts unless the author ID is in `MATTERMOSTBOT_TRIGGER_BOT_ALLOWLIST`.
 - `/health` is 200 only while the adapter's websocket is open. REST/API failures do not make the service appear healthy.
 - Mattermost uses background post-and-edit streaming. The handler only performs

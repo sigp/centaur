@@ -305,6 +305,13 @@ export type ForwardSessionInput = {
    * display name.
    */
   conversationName?: string;
+  /**
+   * Set on a one-to-one DM turn. Sent as `mattermost_channel_type: "D"`, with
+   * the author's Mattermost-verified email as `mattermost_user_email` when
+   * there is one; api-rs stamps that email on the DM principal. Never set for
+   * public, private or group channels.
+   */
+  directMessage?: { email?: string };
   /** Explicit/sticky execution controls forwarded to api-rs. */
   harnessType?: string;
   metadataHarnessType?: string;
