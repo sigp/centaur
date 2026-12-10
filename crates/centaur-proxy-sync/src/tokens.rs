@@ -22,7 +22,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use centaur_console_db::{models::Config, oid, slack_channels};
+use centaur_console_db::{mattermost_channels, models::Config, oid, slack_channels};
 
 use crate::{
     ApiError,
@@ -43,8 +43,9 @@ pub(crate) const CODEMODE_TOKEN_LIFETIME: i64 = 900;
 pub(crate) const CODEMODE_TOKEN_WINDOW: i64 = 600;
 /// Capability names are shared with `centaur-api-server`; the token claim is
 /// the wire contract between the two processes.
-const SANDBOX_API_CAPABILITIES: [&str; 5] = [
+const SANDBOX_API_CAPABILITIES: [&str; 6] = [
     "slack.proxy",
+    "mattermost.proxy",
     "sandbox.permissions",
     "sandbox.skills",
     "sandbox.tasks",
@@ -66,11 +67,19 @@ struct SandboxTokenClaims {
     binding: Option<&'static str>,
     capabilities: Vec<&'static str>,
     slack: SlackChannels,
+    mattermost: MattermostChannelClaims,
     console_delegate: bool,
 }
 
 #[derive(Serialize)]
 struct SlackChannels {
+    upload_channels: Vec<String>,
+    download_channels: Vec<String>,
+    history_channels: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct MattermostChannelClaims {
     upload_channels: Vec<String>,
     download_channels: Vec<String>,
     history_channels: Vec<String>,
@@ -162,6 +171,8 @@ async fn sandbox_secret(
         return Ok(None);
     }
     let channels = slack_channels(&state.pool, principal_id, proxy.fallback_principal_id).await?;
+    let mattermost =
+        mattermost_channels(&state.pool, principal_id, proxy.fallback_principal_id).await?;
     let principal_oid = oid("prn", principal_id);
 
     let mut capabilities = Vec::new();
@@ -205,6 +216,11 @@ async fn sandbox_secret(
             upload_channels: channels.upload,
             download_channels: channels.download,
             history_channels: channels.history,
+        },
+        mattermost: MattermostChannelClaims {
+            upload_channels: mattermost.upload,
+            download_channels: mattermost.download,
+            history_channels: mattermost.history,
         },
         console_delegate: proxy.console_delegate(),
     };
@@ -295,6 +311,7 @@ mod tests {
     fn the_token_carries_every_sandbox_api_capability() {
         for capability in [
             "slack.proxy",
+            "mattermost.proxy",
             "sandbox.permissions",
             "sandbox.skills",
             "sandbox.tasks",

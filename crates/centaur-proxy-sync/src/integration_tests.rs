@@ -403,6 +403,27 @@ impl Fixture {
         .unwrap();
     }
 
+    async fn mattermost_permission(
+        &self,
+        column: &str,
+        owner: i64,
+        channel: &str,
+        upload: bool,
+        history: bool,
+    ) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO mattermost_channel_permissions ({column}, channel_id, upload_enabled, history_enabled, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, (now() AT TIME ZONE 'UTC'), (now() AT TIME ZONE 'UTC'))"
+        )))
+        .bind(owner)
+        .bind(channel)
+        .bind(upload)
+        .bind(history)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     /// Registers a proxy and returns its bearer token.
     async fn proxy(&self, principal: Option<i64>, requester: Option<i64>, labels: Value) -> String {
         let token = format!("iprx_{:032x}{:032x}", rand_suffix(), rand_suffix());
@@ -920,6 +941,52 @@ async fn sandbox_token_carries_direct_and_role_slack_permissions() {
 }
 
 #[tokio::test]
+async fn sandbox_token_carries_direct_role_and_own_channel_mattermost_permissions() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let principal = f.principal("principal").await;
+    let own = "ownchannel0123456789abcdef";
+    assert_eq!(own.len(), 26);
+    sqlx::query("UPDATE principals SET foreign_id = $1, kind = 'mattermost_channel' WHERE id = $2")
+        .bind(format!("mattermost-channel-{own}"))
+        .bind(principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let role = f.role("role", principal).await;
+    let direct = "directchan0123456789abcdef";
+    let shared = "sharedchan0123456789abcdef";
+    let unused = "unusedchan0123456789abcdef";
+    f.mattermost_permission("principal_id", principal, direct, true, false)
+        .await;
+    f.mattermost_permission("principal_id", principal, shared, true, false)
+        .await;
+    f.mattermost_permission("role_id", role, shared, false, true)
+        .await;
+    f.mattermost_permission("role_id", role, unused, false, false)
+        .await;
+    let token = f.proxy(Some(principal), None, json!({})).await;
+
+    let body = f.sync(&token).await;
+    let claims = decode_sandbox_token(&body["secrets"].as_array().unwrap()[0]);
+    assert_eq!(
+        claims["mattermost"],
+        json!({
+            "upload_channels": [direct, own, shared],
+            "download_channels": [own],
+            "history_channels": [own, shared]
+        })
+    );
+    assert!(
+        claims["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mattermost.proxy"))
+    );
+}
+
+#[tokio::test]
 async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
     let Some(mut f) = Fixture::with_jwt(true).await else {
         return;
@@ -943,6 +1010,7 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
         claims["capabilities"],
         json!([
             "slack.proxy",
+            "mattermost.proxy",
             "sandbox.permissions",
             "sandbox.skills",
             "sandbox.tasks",

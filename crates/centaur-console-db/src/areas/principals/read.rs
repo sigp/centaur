@@ -9,6 +9,7 @@ use super::{
     PERMISSION_COLUMNS, PrincipalRow, ROLE_COLUMNS, Result, RoleRow, like_pattern,
     merge_permissions, role_summary,
 };
+use crate::areas::secrets::Grantee;
 use crate::model::{self, ConsoleModel};
 
 /// A principal with the permissions and roles every payload needs.
@@ -19,6 +20,10 @@ pub struct PrincipalView {
     /// Role permissions of every assigned role, ordered by permission id.
     pub role_permissions: Vec<super::PermissionRow>,
     pub roles: Vec<RoleRow>,
+    /// Mattermost permissions set directly on the principal.
+    pub mattermost_direct_permissions: Vec<super::PermissionRow>,
+    /// Mattermost permissions of every assigned role.
+    pub mattermost_role_permissions: Vec<super::PermissionRow>,
 }
 
 /// A role with its direct Slack channel permissions.
@@ -26,6 +31,7 @@ pub struct PrincipalView {
 pub struct RoleView {
     pub row: RoleRow,
     pub permissions: Vec<super::PermissionRow>,
+    pub mattermost_permissions: Vec<super::PermissionRow>,
 }
 
 /// One row in the console's Slack channel picker.
@@ -96,11 +102,17 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
         .fetch_all(pool)
         .await?
     };
+    let mattermost_direct_permissions =
+        super::mattermost::direct_permissions(pool, Grantee::Principal(row.id)).await?;
+    let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
+    let mattermost_role_permissions = super::mattermost::role_permissions(pool, &role_ids).await?;
     Ok(PrincipalView {
         row,
         direct_permissions,
         role_permissions,
         roles,
+        mattermost_direct_permissions,
+        mattermost_role_permissions,
     })
 }
 
@@ -112,7 +124,13 @@ async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
     .bind(row.id)
     .fetch_all(pool)
     .await?;
-    Ok(RoleView { row, permissions })
+    let mattermost_permissions =
+        super::mattermost::direct_permissions(pool, Grantee::Role(row.id)).await?;
+    Ok(RoleView {
+        row,
+        permissions,
+        mattermost_permissions,
+    })
 }
 
 pub(crate) async fn direct_permissions(
@@ -170,6 +188,7 @@ pub struct PrincipalPayload {
     pub labels: Value,
     pub slack_channel_permissions: Vec<super::PermissionPayload>,
     pub effective_slack_channel_permissions: Vec<super::PermissionPayload>,
+    pub mattermost_channel_permissions: Vec<super::PermissionPayload>,
     pub sandbox_repo_cache: String,
     pub sandbox_observability_enabled: bool,
     pub sandbox_sessions_read_enabled: bool,
@@ -193,6 +212,10 @@ impl From<&PrincipalView> for PrincipalPayload {
             labels: labels_with_cache(&view.row),
             slack_channel_permissions: permissions_payload(&view.direct_permissions, false),
             effective_slack_channel_permissions: permissions_payload(&effective, true),
+            mattermost_channel_permissions: permissions_payload(
+                &view.mattermost_direct_permissions,
+                false,
+            ),
             sandbox_repo_cache: view.row.sandbox_repo_cache.clone(),
             sandbox_observability_enabled: view.row.sandbox_observability_enabled,
             sandbox_sessions_read_enabled: view.row.sandbox_sessions_read_enabled,
@@ -218,6 +241,7 @@ pub struct ConsolePrincipalPayload {
     pub slack_user_id: Option<String>,
     pub roles: Vec<super::RoleSummaryPayload>,
     pub inherited_slack_channel_permissions: Vec<super::PermissionPayload>,
+    pub inherited_mattermost_channel_permissions: Vec<super::PermissionPayload>,
 }
 
 pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayload {
@@ -227,6 +251,9 @@ pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayloa
         slack_user_id: view.row.slack_user_id.clone(),
         roles: view.roles.iter().map(role_summary).collect(),
         inherited_slack_channel_permissions: permissions_payload(&view.role_permissions, true),
+        inherited_mattermost_channel_permissions: super::mattermost::merge_permissions(
+            &view.mattermost_role_permissions,
+        ),
     }
 }
 
@@ -238,6 +265,7 @@ pub struct RolePayload {
     pub name: Option<String>,
     pub labels: Value,
     pub slack_channel_permissions: Vec<super::PermissionPayload>,
+    pub mattermost_channel_permissions: Vec<super::PermissionPayload>,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: PrimitiveDateTime,
     #[serde(with = "crate::timestamp::primitive")]
@@ -251,6 +279,7 @@ pub fn role_payload(view: &RoleView) -> RolePayload {
         name: view.row.name.clone(),
         labels: view.row.labels.clone(),
         slack_channel_permissions: permissions_payload(&view.permissions, false),
+        mattermost_channel_permissions: permissions_payload(&view.mattermost_permissions, false),
         created_at: view.row.created_at,
         updated_at: view.row.updated_at,
     }

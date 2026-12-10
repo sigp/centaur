@@ -2067,10 +2067,14 @@ Console-only actions:
 | `GET` | `/api/v1/console/principals/:principal_id/grants` | [Direct grants](#list-by-grantee), with `grantable`. |
 | `PUT` | `/api/v1/console/principals/:id/slack_channel_permissions` | Replace the direct Slack channel permissions with `data.slack_channel_permissions`. DM rows (`D…`) are API-managed: stored DM rows are kept and submitted DM rows ignored. An unchanged submission writes nothing. Returns the stored rows. |
 | `DELETE` | `/api/v1/console/principals/:id/slack_channel_permissions/:channel_id` | Delete one direct Slack channel permission. `204`; `404` if absent. |
+| `PUT` | `/api/v1/console/principals/:id/mattermost_channel_permissions` | Replace the direct Mattermost channel permissions with `data.mattermost_channel_permissions`. Returns the stored rows. |
+| `DELETE` | `/api/v1/console/principals/:id/mattermost_channel_permissions/:channel_id` | Delete one direct Mattermost channel permission. `204`; `404` if absent. |
 
 The console principal payload is the bearer payload plus `kind`,
 `slack_user_id`, `roles` (`[{ id, foreign_id, name }]`), and
-`inherited_slack_channel_permissions` (merged from assigned roles).
+`inherited_slack_channel_permissions` (merged from assigned roles). Principal
+payloads also carry `mattermost_channel_permissions` (direct rows), and the console
+payload adds `inherited_mattermost_channel_permissions`.
 
 `GET /api/v1/console/principals/:id/effective_grants` returns:
 
@@ -2103,6 +2107,8 @@ The console principal payload is the bearer payload plus `kind`,
 | `GET` | `/api/v1/console/roles/:role_id/grants` | [Grants](#list-by-grantee) attached to the role, with `grantable`. |
 | `PUT` | `/api/v1/console/roles/:id/slack_channel_permissions` | Replace the role's Slack channel permissions with `data.slack_channel_permissions`. Rows are keyed by `channel_id`. An unchanged submission writes nothing; a change bumps the sync config of every principal holding the role. Returns the stored rows. `422` if a row has no permission enabled. |
 | `DELETE` | `/api/v1/console/roles/:id/slack_channel_permissions/:channel_id` | Delete one role Slack channel permission. `204`; `404` if absent. |
+| `PUT` | `/api/v1/console/roles/:id/mattermost_channel_permissions` | Replace the role's Mattermost channel permissions with `data.mattermost_channel_permissions`. Returns the stored rows. `422` if a row has no permission enabled. Role payloads carry `mattermost_channel_permissions`. |
+| `DELETE` | `/api/v1/console/roles/:id/mattermost_channel_permissions/:channel_id` | Delete one role Mattermost channel permission. `204`; `404` if absent. |
 
 ### Secrets (all kinds)
 
@@ -2175,6 +2181,29 @@ A grant object (a role is `{ id, foreign_id, name }`):
   "role": { "id": "role_...", "foreign_id": "infra", "name": "Infra" },
   "grantable": { "kind": "static", "kind_label": "Static", "id": "ssr_...", "foreign_id": "github-token", "name": "GitHub token" },
   "priority": 0, "created_at": "...", "updated_at": "..."
+}
+```
+
+### Mattermost channels
+
+Mattermost channel permission rows have the shape `{ channel_id, upload_enabled,
+download_enabled, history_enabled }`. `channel_id` is a 26-character lowercase
+alphanumeric Mattermost id (case is kept), and at least one flag must be enabled,
+else `422`. The conversation's own channel is always allowed and needs no row.
+
+`GET /api/v1/console/mattermost_channels` searches the Mattermost channel catalog
+(admin-only, `Cache-Control: no-store`, at most 20 active channels). It takes the same
+`q`, `exclude_owner` and `ids[]` parameters as the Slack route.
+
+```json
+{
+  "data": [
+    { "channel_id": "abcdefghij0123456789abcdef", "name": "town-square",
+      "display_name": "Town Square", "team_name": "main", "private": false,
+      "label": "~town-square",
+      "description": "main · abcdefghij0123456789abcdef · Public" }
+  ],
+  "meta": { "catalog_error": null }
 }
 ```
 

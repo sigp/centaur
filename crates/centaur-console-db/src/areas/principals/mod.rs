@@ -10,6 +10,7 @@
 //! [`crate::timestamp`], and validation collects into [`crate::FieldErrors`].
 
 mod grant;
+mod mattermost;
 mod read;
 mod request;
 mod rules;
@@ -20,6 +21,10 @@ pub use grant::{
     EffectiveGrantPayload, GrantPayload, GrantableSummary, GrantableSummaryPayload,
     console_grant_payload, console_show_grant, create_grant, destroy_grant, effective_grants,
     grant_payload, list_grants, show_grant,
+};
+pub use mattermost::{
+    MattermostPermissionSetWrite, destroy_mattermost_channel_permission,
+    mattermost_permission_channel_ids, replace_mattermost_channel_permissions,
 };
 pub use read::{
     ConsolePrincipalPayload, PrincipalPayload, PrincipalView, RolePayload, RoleView,

@@ -19,20 +19,21 @@ use centaur_console_db::{
     ConsoleUser,
     areas::principals::{
         AssignRole, ConsolePrincipalPayload, EffectiveGrantPayload, GRANT_COLUMNS, GrantPayload,
-        GrantWrite, Grantee, PRINCIPAL_COLUMNS, PermissionSetWrite, PermissionWrite,
-        PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite, ROLE_COLUMNS, RolePayload,
-        RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload, assign_role,
-        console_grant_payload, console_principal_payload,
+        GrantWrite, Grantee, MattermostPermissionSetWrite, PRINCIPAL_COLUMNS, PermissionSetWrite,
+        PermissionWrite, PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite,
+        ROLE_COLUMNS, RolePayload, RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload,
+        assign_role, console_grant_payload, console_principal_payload,
         console_show_grant as console_grant_by_oid, create_grant, create_principal, create_role,
-        delete_principal, delete_role, destroy_grant, destroy_slack_channel_permission,
-        effective_grants, find_principal_by_foreign_id, find_principal_by_oid,
-        find_role_by_foreign_id, find_role_by_oid, grant_payload, like_pattern,
-        load_principal_view, load_role_view, permission_channel_ids, principal_payload,
-        principal_roles_payload, replace_slack_channel_permissions, role_payload, show_grant,
-        slack_catalog_error, slack_channel_option, slack_channels, upsert_principal, upsert_role,
-        upsert_slack_channel_permission,
+        delete_principal, delete_role, destroy_grant, destroy_mattermost_channel_permission,
+        destroy_slack_channel_permission, effective_grants, find_principal_by_foreign_id,
+        find_principal_by_oid, find_role_by_foreign_id, find_role_by_oid, grant_payload,
+        like_pattern, load_principal_view, load_role_view, mattermost_permission_channel_ids,
+        permission_channel_ids, principal_payload, principal_roles_payload,
+        replace_mattermost_channel_permissions, replace_slack_channel_permissions, role_payload,
+        show_grant, slack_catalog_error, slack_channel_option, slack_channels, upsert_principal,
+        upsert_role, upsert_slack_channel_permission,
     },
-    effective_config,
+    effective_config, mattermost_channels,
     model::{self, ConsoleModel},
 };
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,43 @@ struct SlackCatalogMeta {
     catalog_error: Option<&'static str>,
 }
 
+/// One Mattermost channel option, as the console's picker renders it.
+#[derive(Serialize)]
+struct MattermostChannelOptionPayload {
+    channel_id: String,
+    name: String,
+    display_name: String,
+    team_name: String,
+    private: bool,
+    label: String,
+    description: String,
+}
+
+#[derive(Serialize)]
+struct MattermostChannelsPayload {
+    data: Vec<MattermostChannelOptionPayload>,
+    meta: SlackCatalogMeta,
+}
+
+impl From<&mattermost_channels::MattermostChannelOption> for MattermostChannelOptionPayload {
+    fn from(row: &mattermost_channels::MattermostChannelOption) -> Self {
+        Self {
+            channel_id: row.channel_id.clone(),
+            name: row.name.clone(),
+            display_name: row.display_name.clone(),
+            team_name: row.team_name.clone(),
+            private: row.private,
+            label: format!("~{}", row.name),
+            description: format!(
+                "{} · {} · {}",
+                row.team_name,
+                row.channel_id,
+                if row.private { "Private" } else { "Public" }
+            ),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct EffectiveConfigPayload {
     id: String,
@@ -193,6 +231,23 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
             "/principals/{id}/slack_channel_permissions/{channel_id}",
             delete(console_destroy_principal_permission),
         )
+        .console_admin(
+            "/principals/{id}/mattermost_channel_permissions",
+            put(console_replace_principal_mattermost_permissions),
+        )
+        .console_admin(
+            "/principals/{id}/mattermost_channel_permissions/{channel_id}",
+            delete(console_destroy_principal_mattermost_permission),
+        )
+        .console_admin(
+            "/roles/{id}/mattermost_channel_permissions",
+            put(console_replace_role_mattermost_permissions),
+        )
+        .console_admin(
+            "/roles/{id}/mattermost_channel_permissions/{channel_id}",
+            delete(console_destroy_role_mattermost_permission),
+        )
+        .console_admin("/mattermost_channels", get(console_mattermost_channels))
         .console_admin("/roles", get(console_list_roles).post(console_create_role))
         .console_admin(
             "/roles/{id}",
@@ -491,6 +546,21 @@ async fn console_destroy_principal_permission(
     destroy_permission_response(&state, GranteeKind::Principal, &id, &channel_id).await
 }
 
+async fn console_replace_principal_mattermost_permissions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    ConsoleData(write): ConsoleData<MattermostPermissionSetWrite>,
+) -> Result<Response, ConsoleError> {
+    replace_mattermost_permissions_response(&state, GranteeKind::Principal, &id, &write).await
+}
+
+async fn console_destroy_principal_mattermost_permission(
+    State(state): State<AppState>,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    destroy_mattermost_permission_response(&state, GranteeKind::Principal, &id, &channel_id).await
+}
+
 // --- console roles ---------------------------------------------------------
 
 async fn console_list_roles(
@@ -577,6 +647,54 @@ async fn console_destroy_role_permission(
     Path((id, channel_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     destroy_permission_response(&state, GranteeKind::Role, &id, &channel_id).await
+}
+
+async fn console_replace_role_mattermost_permissions(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    ConsoleData(write): ConsoleData<MattermostPermissionSetWrite>,
+) -> Result<Response, ConsoleError> {
+    replace_mattermost_permissions_response(&state, GranteeKind::Role, &id, &write).await
+}
+
+async fn console_destroy_role_mattermost_permission(
+    State(state): State<AppState>,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    destroy_mattermost_permission_response(&state, GranteeKind::Role, &id, &channel_id).await
+}
+
+async fn console_mattermost_channels(
+    State(state): State<AppState>,
+    ConsoleQuery(query): ConsoleQuery<SlackChannelsQuery>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let ids: Vec<String> =
+        url::form_urlencoded::parse(raw.as_deref().unwrap_or_default().as_bytes())
+            .filter(|(key, _)| key == "ids[]")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+    let mut exclude = Vec::new();
+    if let Some(owner) = exclude_owner(&pool, query.exclude_owner.as_deref()).await? {
+        exclude =
+            mattermost_permission_channel_ids(&pool, owner.principal_id(), owner.role_id()).await?;
+    }
+    let rows =
+        mattermost_channels::channel_options(&pool, &ids, query.q.as_deref(), &exclude).await?;
+    let catalog_error = mattermost_channels::catalog_error(&pool).await?;
+    let payload = MattermostChannelsPayload {
+        data: rows
+            .iter()
+            .map(MattermostChannelOptionPayload::from)
+            .collect(),
+        meta: SlackCatalogMeta { catalog_error },
+    };
+    let mut response = Json(payload).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 // --- console grants and Slack catalog -------------------------------------
@@ -1092,6 +1210,30 @@ async fn replace_permissions_response(
     let owner = permission_owner(&pool, owner, id).await?;
     let payload = replace_slack_channel_permissions(&pool, owner, write.rows()).await?;
     Ok(json_data(payload))
+}
+
+async fn replace_mattermost_permissions_response(
+    state: &AppState,
+    owner: GranteeKind,
+    id: &str,
+    write: &MattermostPermissionSetWrite,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(state)?;
+    let owner = permission_owner(&pool, owner, id).await?;
+    let payload = replace_mattermost_channel_permissions(&pool, owner, write.rows()).await?;
+    Ok(json_data(payload))
+}
+
+async fn destroy_mattermost_permission_response(
+    state: &AppState,
+    owner: GranteeKind,
+    id: &str,
+    channel_id: &str,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(state)?;
+    let owner = permission_owner(&pool, owner, id).await?;
+    destroy_mattermost_channel_permission(&pool, owner, channel_id).await?;
+    Ok(no_content())
 }
 
 async fn upsert_permission_response(
