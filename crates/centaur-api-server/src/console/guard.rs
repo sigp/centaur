@@ -723,6 +723,7 @@ mod tests {
             Capability::WorkflowsEvents,
             Capability::WorkflowsActions,
             Capability::SlackProxy,
+            Capability::MattermostProxy,
             Capability::SlackExternalTeamsRead,
             Capability::SlackExternalTeamsWrite,
             Capability::ConsoleRead,
@@ -757,6 +758,7 @@ mod tests {
         }
         assert!(!Capability::API_RS.contains(&Capability::OperatorApi));
         assert!(!Capability::API_RS.contains(&Capability::SlackProxy));
+        assert!(!Capability::API_RS.contains(&Capability::MattermostProxy));
     }
 
     #[test]

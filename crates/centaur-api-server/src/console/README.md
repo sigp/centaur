@@ -102,6 +102,7 @@ when no `Authorization` header is present) the Console session cookie.
 | `sandboxes.drain` | sandbox drain and session pause | api-rs |
 | `workflows.read` / `workflows.write` / `workflows.events` / `workflows.actions` | the workflow, scheduled-task, and Slack-button routes | api-rs |
 | `slack.proxy` | `/api/slack/*`, scoped by the sandbox token's channel lists | api-rs |
+| `mattermost.proxy` | `/api/mattermost/*`, scoped by the sandbox token's Mattermost channel lists | api-rs |
 | `slack_external_teams.read` / `.write` | the Slack Connect allowlist | api-rs |
 | `console.read` | any enabled Console account | Console |
 | `console.pending` | `/me` and `/session`, including pending accounts | Console |

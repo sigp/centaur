@@ -6,6 +6,7 @@ mod console;
 mod console_session;
 mod error;
 mod hands;
+mod mattermost_proxy;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
@@ -20,6 +21,7 @@ pub use console::validate_boolean_settings;
 pub use console_session::{ConsoleSessionConfig, ConsoleSessionConfigError};
 pub use error::ApiError;
 pub use hands::HandsRuntime;
+pub use mattermost_proxy::spawn_mattermost_channel_catalog_refresh;
 pub use mcp::mcp_enabled;
 pub use routes::{
     AppState, build_router_with_app_state, build_router_with_runtime,
@@ -819,6 +821,89 @@ mod tests {
                 (Some(principal.clone()), Some(StatusCode::UNAUTHORIZED)),
             ] {
                 let mut request = Request::builder().method(&method).uri(uri);
+                if let Some(token) = &authorization {
+                    request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let response =
+                    build_router_with_app_state(AppState::unready(test_auth_with_slack()))
+                        .oneshot(request.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap();
+                let status = response.status();
+                match expected {
+                    Some(expected) => assert_eq!(status, expected, "{method} {uri}"),
+                    None => {
+                        assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+                        assert_ne!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+                        assert_ne!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+                        assert_ne!(status, StatusCode::METHOD_NOT_ALLOWED, "{method} {uri}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mattermost_proxy_routes_require_the_sandbox_token() {
+        let channel = "abcdefghijklmnopqrstuvwxyz";
+        let routes = [
+            (Method::GET, "/api/mattermost/users/me".to_owned()),
+            (Method::GET, "/api/mattermost/teams".to_owned()),
+            (
+                Method::GET,
+                "/api/mattermost/channels?history_only=true".to_owned(),
+            ),
+            (Method::GET, format!("/api/mattermost/channels/{channel}")),
+            (
+                Method::GET,
+                format!("/api/mattermost/channels/{channel}/posts"),
+            ),
+            (Method::GET, format!("/api/mattermost/posts/{channel}")),
+            (
+                Method::GET,
+                format!("/api/mattermost/posts/{channel}/thread"),
+            ),
+            (
+                Method::POST,
+                format!("/api/mattermost/teams/{channel}/posts/search"),
+            ),
+            (Method::POST, "/api/mattermost/posts".to_owned()),
+            (
+                Method::POST,
+                "/api/mattermost/files?channel_id=x&filename=y".to_owned(),
+            ),
+            (Method::GET, format!("/api/mattermost/files/{channel}/info")),
+            (Method::GET, format!("/api/mattermost/files/{channel}")),
+            (Method::POST, "/api/mattermost/users/ids".to_owned()),
+            (Method::GET, format!("/api/mattermost/users/{channel}")),
+        ];
+        let forged = encode(
+            &Header::new(Algorithm::HS256),
+            &json!({
+                "iss": "centaur-console",
+                "sub": "prn_sandbox",
+                "aud": "centaur-api",
+                "iat": 1_700_000_000i64,
+                "exp": 4_102_444_800i64,
+            }),
+            &EncodingKey::from_secret(b"wrong-secret").unwrap(),
+        )
+        .unwrap();
+        let principal = principal_token("prn_sandbox");
+
+        for (method, uri) in routes {
+            for (authorization, expected) in [
+                (None, Some(StatusCode::UNAUTHORIZED)),
+                (Some(forged.clone()), Some(StatusCode::UNAUTHORIZED)),
+                (
+                    Some("test-slackbot-key".to_owned()),
+                    Some(StatusCode::FORBIDDEN),
+                ),
+                (Some(admin_token()), Some(StatusCode::FORBIDDEN)),
+                // The old principal JWT is no longer a credential.
+                (Some(principal.clone()), Some(StatusCode::UNAUTHORIZED)),
+            ] {
+                let mut request = Request::builder().method(&method).uri(&uri);
                 if let Some(token) = &authorization {
                     request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
                 }

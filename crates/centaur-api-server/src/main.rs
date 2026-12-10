@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use centaur_api_server::{
     ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    spawn_mattermost_channel_catalog_refresh, spawn_scheduled_task_scheduler,
+    spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{
     BotBrainConfig, HandReleaser, PromptSkill, SessionRuntime, SystemPromptSource,
@@ -411,7 +411,8 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     }
     // api-rs keeps the Console's Slack channel catalog current.
     if let Some(console_db) = args.console_write_db() {
-        spawn_slack_channel_catalog_refresh(console_db);
+        spawn_slack_channel_catalog_refresh(console_db.clone());
+        spawn_mattermost_channel_catalog_refresh(console_db);
     }
     let workflows = Some(workflows);
 

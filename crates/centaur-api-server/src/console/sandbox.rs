@@ -121,6 +121,8 @@ pub(crate) struct SandboxClaims {
     #[serde(default)]
     pub(crate) slack: SandboxSlackClaims,
     #[serde(default)]
+    pub(crate) mattermost: SandboxMattermostClaims,
+    #[serde(default)]
     pub(crate) console_delegate: bool,
     /// A numeric `iat` in the future is rejected by the JWT layer. Not required.
     #[serde(default)]
@@ -134,6 +136,17 @@ pub(crate) struct SandboxClaims {
 /// The Slack channel lists embedded in the sandbox token.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct SandboxSlackClaims {
+    #[serde(default)]
+    pub(crate) upload_channels: Vec<String>,
+    #[serde(default)]
+    pub(crate) download_channels: Vec<String>,
+    #[serde(default)]
+    pub(crate) history_channels: Vec<String>,
+}
+
+/// The Mattermost channel lists embedded in the sandbox token.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct SandboxMattermostClaims {
     #[serde(default)]
     pub(crate) upload_channels: Vec<String>,
     #[serde(default)]
@@ -565,6 +578,7 @@ mod tests {
             binding: String::new(),
             capabilities: Vec::new(),
             slack: Default::default(),
+            mattermost: Default::default(),
             console_delegate: false,
             iat: None,
             exp: None,

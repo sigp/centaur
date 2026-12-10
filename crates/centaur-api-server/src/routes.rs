@@ -51,6 +51,7 @@ use crate::{
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
     hands::{create_hand_lease, exec_hand_tool, pty_hand_session, release_hand_lease, touch_hand_lease},
+    mattermost_proxy::mattermost_proxy_router,
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
@@ -374,6 +375,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::GET, Capability::SlackBotsRead)],
         )
         .merge_guarded(slack_proxy_router(), Capability::SlackProxy)
+        .merge_guarded(mattermost_proxy_router(), Capability::MattermostProxy)
         .methods(
             "/api/workflows/schedules",
             get(list_workflow_schedules),
