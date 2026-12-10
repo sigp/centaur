@@ -13,6 +13,7 @@ mod credentials;
 pub mod cron;
 mod error;
 pub mod errors;
+pub mod mattermost_channels;
 mod migrations;
 // Table descriptors and the generic lookups/deletes (`ConsoleModel`).
 pub mod model;
@@ -38,6 +39,7 @@ pub use config::{REDACTED, SecretValues, Subject, build_config};
 pub use credentials::{SlackChannels, slack_channels};
 pub use error::{Error, Result};
 pub use errors::FieldErrors;
+pub use mattermost_channels::{MattermostChannels, mattermost_channels};
 pub use migrations::{migrate, rails_versions};
 pub use oid::{decode_oid, oid};
 pub use principals::{Principal, effective_config, find_principal, find_principal_by_foreign_id};
