@@ -946,7 +946,9 @@ async fn sandbox_token_carries_direct_role_and_own_channel_mattermost_permission
         return;
     };
     let principal = f.principal("principal").await;
-    let own = "ownchannel0123456789abcdef";
+    // Unique per run, since tests share one database and foreign ids are unique.
+    let own_id = format!("own{}", &f.unique[..23]);
+    let own = own_id.as_str();
     assert_eq!(own.len(), 26);
     sqlx::query("UPDATE principals SET foreign_id = $1, kind = 'mattermost_channel' WHERE id = $2")
         .bind(format!("mattermost-channel-{own}"))
