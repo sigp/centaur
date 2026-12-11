@@ -3,8 +3,9 @@
 //! Agents never hold the Mattermost bot token. They call these routes with
 //! their sandbox token, and api-rs forwards the call to Mattermost as the bot
 //! after checking the token's `mattermost` channel lists. A channel is allowed
-//! when it is in the matching list, or when it is a public channel the bot has
-//! joined. Every route that returns channel content checks the channel before
+//! when it is in the matching list. A public channel the bot has joined is
+//! also open to History and Download, but never to Upload (every route that
+//! writes). Every route that returns channel content checks the channel before
 //! it returns anything.
 
 use std::{
@@ -245,7 +246,7 @@ fn context(
     Ok((config, authorize(headers)?))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Permission {
     History,
     Upload,
@@ -282,9 +283,10 @@ struct ChannelAccess {
 }
 
 impl ChannelAccess {
-    /// Public channels the bot has joined are open to every permission.
-    fn default_access(&self) -> bool {
-        self.channel_type == "O" && self.bot_is_member
+    /// Public channels the bot has joined are open to reading and downloading
+    /// only. Writing always needs a claim in `upload_channels`.
+    fn default_access(&self, permission: Permission) -> bool {
+        permission != Permission::Upload && self.channel_type == "O" && self.bot_is_member
     }
 }
 
@@ -370,7 +372,7 @@ async fn may_access(
     }
     Ok(channel_access(config, channel_id)
         .await?
-        .is_some_and(|access| access.default_access()))
+        .is_some_and(|access| access.default_access(permission)))
 }
 
 async fn ensure_allowed(
@@ -670,7 +672,7 @@ fn channel_item(
             .allowed_channels(claims)
             .iter()
             .any(|allowed| allowed == id)
-            || access.default_access()
+            || access.default_access(permission)
     };
     let text = |key: &str| str_field(channel, key).unwrap_or_default();
     Some(json!({

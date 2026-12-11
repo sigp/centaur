@@ -22,7 +22,7 @@ export function MattermostChannelPermissionsEditor(props: MattermostChannelPermi
       idPattern={MATTERMOST_CHANNEL_ID_PATTERN}
       preserveCase
       idPrefix="mattermost"
-      note="The conversation's own channel is always allowed."
+      note="The conversation's own channel is always allowed. Public channels the bot has joined allow history and download without a grant, never upload."
     />
   );
 }

@@ -5,7 +5,8 @@ import { query, readJson } from "../_lib/http";
 
 // Mattermost through Centaur's api-rs proxy (/api/mattermost/*). The proxy holds the bot
 // token and allows a channel only when the caller was granted the matching Upload, Download
-// or History permission in the Console (or the channel is public and the bot is a member).
+// or History permission in the Console. A public channel the bot is a member of also allows
+// History and Download without a grant, but never Upload (posting and file uploads).
 
 const DEFAULT_CENTAUR_API = "http://api:8000";
 const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;

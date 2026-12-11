@@ -2189,7 +2189,8 @@ A grant object (a role is `{ id, foreign_id, name }`):
 Mattermost channel permission rows have the shape `{ channel_id, upload_enabled,
 download_enabled, history_enabled }`. `channel_id` is a 26-character lowercase
 alphanumeric Mattermost id (case is kept), and at least one flag must be enabled,
-else `422`. The conversation's own channel is always allowed and needs no row.
+else `422`. The conversation's own channel is always allowed and needs no row. Public channels
+the bot has joined allow history and download without a row, never upload.
 
 `GET /api/v1/console/mattermost_channels` searches the Mattermost channel catalog
 (admin-only, `Cache-Control: no-store`, at most 20 active channels). It takes the same

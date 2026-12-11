@@ -353,15 +353,23 @@ async fn a_listed_private_channel_is_allowed_and_an_unlisted_one_is_not() {
 }
 
 #[tokio::test]
-async fn a_public_channel_the_bot_belongs_to_is_allowed_by_default() {
+async fn a_public_channel_the_bot_belongs_to_is_readable_by_default_but_not_writable() {
     let (config, _fake, server) = spawn_fake().await;
     let claims = grants(&[], &[], &[]);
 
-    for permission in [
-        Permission::History,
+    assert_forbidden(
+        ensure_allowed(&config, &claims, &public_member(), Permission::Upload).await,
+        Permission::Upload.forbidden_message(),
+    );
+    ensure_allowed(
+        &config,
+        &grants(&[], &[public_member()], &[]),
+        &public_member(),
         Permission::Upload,
-        Permission::Download,
-    ] {
+    )
+    .await
+    .unwrap();
+    for permission in [Permission::History, Permission::Download] {
         ensure_allowed(&config, &claims, &public_member(), permission)
             .await
             .unwrap();
@@ -586,14 +594,15 @@ async fn posting_needs_the_upload_grant() {
         json!({"channel_id": private_listed(), "message": "hi"})
     );
 
-    // A public channel the bot belongs to needs no grant.
-    create_post_impl(
-        &config,
-        &grants(&[], &[], &[]),
-        json!({"channel_id": public_member(), "message": "hi"}),
-    )
-    .await
-    .unwrap();
+    // A public channel the bot belongs to still needs an upload claim.
+    let public_body = json!({"channel_id": public_member(), "message": "hi"});
+    assert_forbidden(
+        create_post_impl(&config, &grants(&[], &[], &[]), public_body.clone()).await,
+        NO_UPLOAD,
+    );
+    create_post_impl(&config, &grants(&[], &[public_member()], &[]), public_body)
+        .await
+        .unwrap();
     server.abort();
 }
 
@@ -672,6 +681,31 @@ async fn uploading_needs_the_upload_grant_and_sends_a_multipart_body() {
     )));
     assert!(sent.contains("name=\"files\"; filename=\"note.txt\""));
     assert!(sent.contains("\r\n\r\nhello\r\n--"));
+
+    let public_query = UploadQuery {
+        channel_id: public_member(),
+        filename: "note.txt".to_owned(),
+    };
+    assert_forbidden(
+        upload_file_impl(
+            &config,
+            &grants(&[], &[], &[]),
+            &public_query,
+            5,
+            Body::from("hello"),
+        )
+        .await,
+        NO_UPLOAD,
+    );
+    upload_file_impl(
+        &config,
+        &grants(&[], &[public_member()], &[]),
+        &public_query,
+        5,
+        Body::from("hello"),
+    )
+    .await
+    .unwrap();
     server.abort();
 }
 
@@ -721,7 +755,8 @@ async fn channel_listing_shows_usable_channels_with_their_permissions() {
     let open = by_id(&public_member()).unwrap();
     assert_eq!(open["type"], "O");
     assert_eq!(open["can_read_history"], true);
-    assert_eq!(open["can_upload"], true);
+    assert_eq!(open["can_download"], true);
+    assert_eq!(open["can_upload"], false);
     let listed = by_id(&private_listed()).unwrap();
     assert_eq!(listed["can_read_history"], true);
     assert_eq!(listed["can_upload"], false);
