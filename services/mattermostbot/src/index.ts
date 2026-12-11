@@ -24,6 +24,8 @@ import {
   fetchMattermostChannel,
   isAllowedMattermostMessage,
   isDirectMattermostBotMention,
+  parseMattermostThreadKey,
+  isMattermostBotMessage,
   isMattermostAllowlistEmpty,
   isMattermostDirectMessagesEnabled,
   isMattermostTeamRecordAllowed,
@@ -139,6 +141,8 @@ export {
   resolveMattermostTriggerBotAllowlist,
   splitMattermostEnvList,
 } from "./mattermost-allowlist";
+
+import { parseWorkflowMention } from "./workflow-commands";
 
 const DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_TEAM = 10;
 const DEFAULT_ACTIVE_EXECUTION_TTL_MS = 30 * 60 * 1000;
@@ -367,6 +371,7 @@ export function createMattermostbot(
       });
       return;
     }
+    if (await handleWorkflowCommand(thread, message, options)) return;
     if (await handleStopCommand(thread, message, options)) return;
     await markProactiveMention(thread, message, options, state);
     await thread.subscribe();
@@ -391,6 +396,7 @@ export function createMattermostbot(
       );
       return;
     }
+    if (await handleWorkflowCommand(thread, message, options)) return;
     if (await handleStopCommand(thread, message, options)) return;
     await markProactiveMention(thread, message, options, state);
     await syncThreadMessageToSession(thread, message, {
@@ -1250,6 +1256,56 @@ async function stopThreadExecution(
     mattermostbotMetrics.stopCommands.inc({ outcome: "failed" });
     return "failed";
   }
+}
+
+// Only reached after the team allowlist and direct-mention checks. A message
+// supplies a goal, never a workflow name, run ID, destination or principal.
+export async function handleWorkflowCommand(
+  thread: Thread<MattermostbotThreadState>,
+  message: ChatMessage,
+  options: MattermostbotOptions,
+): Promise<boolean> {
+  const raw = message.raw as { message?: string } | undefined;
+  const mention = parseWorkflowMention(raw?.message ?? message.text, options.userName ?? "centaur");
+  if (!mention) return false;
+  const { channelId, rootPostId } = parseMattermostThreadKey(thread.id);
+  const rule = options.workflowCommands?.find(
+    ({ channel, command }) => channel === channelId && command === mention.command,
+  );
+  if (!rule) return false;
+  const userId = message.author.userId;
+  if (!userId || isMattermostBotMessage(message)) return true;
+  const { command, goal } = mention;
+  if (goal === "stop") {
+    const current = (await thread.state)?.workflowCommand;
+    if (!current || current.command !== command || current.userId !== userId) {
+      await thread.post("Only the person who started this workflow can stop it in its original thread.");
+      return true;
+    }
+    const result = await apiRequest(options,
+      `/api/workflows/runs/${encodeURIComponent(current.runId)}/cancel`, {},
+    ).catch(() => undefined);
+    await thread.post(result?.ok ? "Requested cancellation." : "Could not confirm cancellation.");
+    return true;
+  }
+  if (!goal || goal.length > 4000 || (rootPostId && rootPostId !== message.id)) {
+    await thread.post(`Start a new post with \`@${options.userName ?? "centaur"} !${command} <goal>\` (up to 4000 characters).`);
+    return true;
+  }
+  const result = await apiRequest(options, "/api/workflows/runs", {
+    workflow_name: rule.workflow,
+    idempotency_key: `mattermost.workflow:${message.id}`,
+    input: { goal, mattermost: { channel_id: channelId, user_id: userId, root_id: message.id } },
+  }).catch(() => undefined);
+  const data: unknown = result?.ok ? await result.json().catch(() => undefined) : undefined;
+  const runId = isJsonObject(data) ? stringValue(data.run_id) : undefined;
+  if (!runId) {
+    await thread.post("Could not confirm the workflow started. Check the workflow runs before retrying.");
+    return true;
+  }
+  await thread.setState({ workflowCommand: { command, runId, userId } });
+  await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`@${options.userName ?? "centaur"} !${command} stop\` to cancel.`);
+  return true;
 }
 
 async function handleStopCommand(

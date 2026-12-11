@@ -16,3 +16,6 @@ pub use k8s::{HandInfra, HandK8sConfig, KubernetesHandInfra};
 pub use model::{HandLease, LeaseExpiry, LeaseRequest};
 pub use pool::{HandPool, HandPoolConfig};
 pub use store::{HandsError, PgHandStore};
+
+mod profile;
+pub use profile::{HandProfile, Profiles, parse_profiles};

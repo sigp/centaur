@@ -13,6 +13,8 @@ import {
 import { loadProactivityRules } from "./proactivity-rules";
 import { isHarnessEnabled, parseEnabledHarnesses } from "./overrides";
 
+import { parseWorkflowCommands } from "./workflow-commands";
+
 const port = numberEnv("PORT", 3001);
 const apiUrl = stringEnv("CENTAUR_API_URL", "http://127.0.0.1:8080");
 const baseUrl = requiredEnv("MATTERMOST_BASE_URL");
@@ -116,6 +118,7 @@ const options: MattermostbotOptions = {
   maxPostChars: optionalNumberEnv("MATTERMOSTBOT_MAX_POST_CHARS"),
   postgresUrl,
   slashCommandTokens: optionalList("MATTERMOSTBOT_SLASH_COMMAND_TOKENS"),
+  workflowCommands: parseWorkflowCommands(optionalEnv("MATTERMOSTBOT_WORKFLOW_COMMANDS")),
   slashWorkflows: optionalList("MATTERMOSTBOT_SLASH_WORKFLOWS"),
   stateKeyPrefix: optionalEnv("MATTERMOSTBOT_STATE_KEY_PREFIX"),
   directMessages: booleanEnv("MATTERMOSTBOT_DIRECT_MESSAGES", false),
