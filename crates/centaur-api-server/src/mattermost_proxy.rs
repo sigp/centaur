@@ -3,16 +3,14 @@
 //! Agents never hold the Mattermost bot token. They call these routes with
 //! their sandbox token, and api-rs forwards the call to Mattermost as the bot
 //! after checking the token's `mattermost` channel lists. A channel is allowed
-//! when it is in the matching list. A public channel the bot has joined is
-//! also open to History and Download, but never to Upload (every route that
-//! writes). Every route that returns channel content checks the channel before
-//! it returns anything.
+//! only for operations listed in the token, even on public channels the bot
+//! has joined. Console includes the conversation's own channel in the lists.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeSet,
     io,
-    sync::{LazyLock, Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::{LazyLock, OnceLock},
+    time::Duration,
 };
 
 use axum::{
@@ -44,13 +42,10 @@ pub use catalog::spawn_mattermost_channel_catalog_refresh;
 const DEFAULT_MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(60);
-const CHANNEL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const CHANNEL_CACHE_MAX_ENTRIES: usize = 4096;
 const MAX_PER_PAGE: u32 = 200;
 const MAX_USER_IDS: usize = 200;
 const MAX_FILE_IDS: usize = 10;
 const MAX_FILENAME_LEN: usize = 255;
-const SEARCH_CHECK_CONCURRENCY: usize = 8;
 /// The query parameters `GET /posts/{id}/thread` passes through.
 const THREAD_QUERY_KEYS: [&str; 8] = [
     "perPage",
@@ -262,6 +257,12 @@ impl Permission {
         }
     }
 
+    fn allows(self, claims: &SandboxMattermostClaims, channel_id: &str) -> bool {
+        self.allowed_channels(claims)
+            .iter()
+            .any(|id| id == channel_id)
+    }
+
     fn forbidden_message(self) -> &'static str {
         match self {
             Self::History => {
@@ -275,113 +276,12 @@ impl Permission {
     }
 }
 
-/// What default access needs to know about a channel.
-#[derive(Clone, Debug)]
-struct ChannelAccess {
-    channel_type: String,
-    bot_is_member: bool,
-}
-
-impl ChannelAccess {
-    /// Public channels the bot has joined are open to reading and downloading
-    /// only. Writing always needs a claim in `upload_channels`.
-    fn default_access(&self, permission: Permission) -> bool {
-        permission != Permission::Upload && self.channel_type == "O" && self.bot_is_member
-    }
-}
-
-type ChannelCache = Mutex<HashMap<(String, String), (Instant, ChannelAccess)>>;
-
-fn channel_cache() -> &'static ChannelCache {
-    static CACHE: LazyLock<ChannelCache> = LazyLock::new(Default::default);
-    &CACHE
-}
-
-fn cache_get(config: &MattermostProxyConfig, channel_id: &str) -> Option<ChannelAccess> {
-    let cache = channel_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let (stored, access) = cache.get(&(config.base_url.clone(), channel_id.to_owned()))?;
-    (stored.elapsed() < CHANNEL_CACHE_TTL).then(|| access.clone())
-}
-
-fn cache_put(config: &MattermostProxyConfig, channel_id: &str, access: &ChannelAccess) {
-    let mut cache = channel_cache().lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= CHANNEL_CACHE_MAX_ENTRIES {
-        cache.retain(|_, (stored, _)| stored.elapsed() < CHANNEL_CACHE_TTL);
-        if cache.len() >= CHANNEL_CACHE_MAX_ENTRIES {
-            cache.clear();
-        }
-    }
-    cache.insert(
-        (config.base_url.clone(), channel_id.to_owned()),
-        (Instant::now(), access.clone()),
-    );
-}
-
-/// The access facts of a channel Mattermost returned. Only a public channel
-/// needs a second call, to learn whether the bot has joined it.
-async fn access_from_channel(
-    config: &MattermostProxyConfig,
-    channel: &Value,
-) -> Result<ChannelAccess, ApiError> {
-    let id = channel_id_of(channel)?;
-    let channel_type = str_field(channel, "type").unwrap_or_default().to_owned();
-    let bot_is_member = if channel_type == "O" {
-        match config.get(&format!("/channels/{id}/members/me"), &[]).await {
-            Ok(_) => true,
-            Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => false,
-            Err(error) => return Err(error),
-        }
-    } else {
-        false
-    };
-    let access = ChannelAccess {
-        channel_type,
-        bot_is_member,
-    };
-    cache_put(config, id, &access);
-    Ok(access)
-}
-
-/// `None` when Mattermost does not show the bot the channel at all.
-async fn channel_access(
-    config: &MattermostProxyConfig,
-    channel_id: &str,
-) -> Result<Option<ChannelAccess>, ApiError> {
-    if let Some(access) = cache_get(config, channel_id) {
-        return Ok(Some(access));
-    }
-    match config.get(&format!("/channels/{channel_id}"), &[]).await {
-        Ok(channel) => access_from_channel(config, &channel).await.map(Some),
-        Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-async fn may_access(
-    config: &MattermostProxyConfig,
-    claims: &SandboxMattermostClaims,
-    channel_id: &str,
-    permission: Permission,
-) -> Result<bool, ApiError> {
-    if permission
-        .allowed_channels(claims)
-        .iter()
-        .any(|allowed| allowed == channel_id)
-    {
-        return Ok(true);
-    }
-    Ok(channel_access(config, channel_id)
-        .await?
-        .is_some_and(|access| access.default_access(permission)))
-}
-
-async fn ensure_allowed(
-    config: &MattermostProxyConfig,
+fn ensure_allowed(
     claims: &SandboxMattermostClaims,
     channel_id: &str,
     permission: Permission,
 ) -> Result<(), ApiError> {
-    if may_access(config, claims, channel_id, permission).await? {
+    if permission.allows(claims, channel_id) {
         Ok(())
     } else {
         Err(ApiError::Forbidden(
@@ -486,30 +386,9 @@ fn ensure_upload_size(len: u64, max: u64) -> Result<(), ApiError> {
 // Permalink previews
 // ---------------------------------------------------------------------------
 
-/// The channels of the permalink previews in `post`, nested previews included.
-fn permalink_channels(post: &Value, out: &mut BTreeSet<String>) {
-    let embeds = post.pointer("/metadata/embeds").and_then(Value::as_array);
-    for embed in embeds.into_iter().flatten() {
-        if str_field(embed, "type") != Some("permalink") {
-            continue;
-        }
-        if let Some(channel_id) = embed
-            .pointer("/data/channel_id")
-            .and_then(Value::as_str)
-            .filter(|id| is_valid_id(id))
-        {
-            out.insert(channel_id.to_owned());
-        }
-        if let Some(inner) = embed.pointer("/data/post") {
-            permalink_channels(inner, out);
-        }
-    }
-}
-
-/// Removes the permalink previews of `post` whose channel is not in `readable`.
-/// Mattermost renders a preview from the bot's view, so it can carry text from
-/// a channel the token was not granted.
-fn strip_permalinks(post: &mut Value, readable: &BTreeSet<String>) {
+/// Mattermost renders previews from the bot's view. Check each embedded
+/// channel against the caller's history grants, including nested previews.
+fn strip_permalinks(post: &mut Value, claims: &SandboxMattermostClaims) {
     let Some(embeds) = post
         .pointer_mut("/metadata/embeds")
         .and_then(Value::as_array_mut)
@@ -521,11 +400,11 @@ fn strip_permalinks(post: &mut Value, readable: &BTreeSet<String>) {
             || embed
                 .pointer("/data/channel_id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| readable.contains(id))
+                .is_some_and(|id| is_valid_id(id) && Permission::History.allows(claims, id))
     });
     for embed in embeds.iter_mut() {
         if let Some(inner) = embed.pointer_mut("/data/post") {
-            strip_permalinks(inner, readable);
+            strip_permalinks(inner, claims);
         }
     }
 }
@@ -545,45 +424,10 @@ fn answer_posts(answer: &mut Value) -> Vec<&mut Value> {
     Vec::new()
 }
 
-/// The channels in `channels` that the token may read history from.
-async fn readable_channels(
-    config: &MattermostProxyConfig,
-    claims: &SandboxMattermostClaims,
-    channels: BTreeSet<String>,
-) -> Result<BTreeSet<String>, ApiError> {
-    let verdicts: Vec<(String, bool)> = stream::iter(channels)
-        .map(|channel_id| async move {
-            let allowed = may_access(config, claims, &channel_id, Permission::History).await;
-            allowed.map(|allowed| (channel_id, allowed))
-        })
-        .buffer_unordered(SEARCH_CHECK_CONCURRENCY)
-        .try_collect()
-        .await?;
-    Ok(verdicts
-        .into_iter()
-        .filter_map(|(id, allowed)| allowed.then_some(id))
-        .collect())
-}
-
-/// Drops the permalink previews in `answer` that point into channels the token
-/// may not read. Run on every answer that carries posts before it is returned.
-async fn scrub_permalinks(
-    config: &MattermostProxyConfig,
-    claims: &SandboxMattermostClaims,
-    answer: &mut Value,
-) -> Result<(), ApiError> {
-    let mut channels = BTreeSet::new();
+fn scrub_permalinks(claims: &SandboxMattermostClaims, answer: &mut Value) {
     for post in answer_posts(answer) {
-        permalink_channels(post, &mut channels);
+        strip_permalinks(post, claims);
     }
-    if channels.is_empty() {
-        return Ok(());
-    }
-    let readable = readable_channels(config, claims, channels).await?;
-    for post in answer_posts(answer) {
-        strip_permalinks(post, &readable);
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -661,19 +505,9 @@ async fn get_channels(
     Ok(Json(list_channels(config, &claims, &query).await?))
 }
 
-fn channel_item(
-    claims: &SandboxMattermostClaims,
-    channel: &Value,
-    access: &ChannelAccess,
-) -> Option<Value> {
+fn channel_item(claims: &SandboxMattermostClaims, channel: &Value) -> Option<Value> {
     let id = str_field(channel, "id")?;
-    let allowed = |permission: Permission| {
-        permission
-            .allowed_channels(claims)
-            .iter()
-            .any(|allowed| allowed == id)
-            || access.default_access(permission)
-    };
+    let allowed = |permission: Permission| permission.allows(claims, id);
     let text = |key: &str| str_field(channel, key).unwrap_or_default();
     Some(json!({
         "id": id,
@@ -689,8 +523,7 @@ fn channel_item(
     }))
 }
 
-/// The channels the bot belongs to plus the ones the token names, kept when
-/// the token may use them in some way.
+/// Fetch only the channels named in the caller's grants.
 async fn list_channels(
     config: &MattermostProxyConfig,
     claims: &SandboxMattermostClaims,
@@ -699,43 +532,7 @@ async fn list_channels(
     if let Some(team_id) = query.team_id.as_deref() {
         validate_id("team", team_id)?;
     }
-    let team_ids: Vec<String> = match query.team_id.as_deref() {
-        Some(team_id) => vec![team_id.to_owned()],
-        None => config
-            .get("/users/me/teams", &[])
-            .await?
-            .as_array()
-            .map(|teams| {
-                teams
-                    .iter()
-                    .filter_map(|team| str_field(team, "id").filter(|id| is_valid_id(id)))
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    };
-
-    // Channels the bot belongs to: the bot is a member of every one of them.
-    let mut channels: BTreeMap<String, (Value, ChannelAccess)> = BTreeMap::new();
-    for team_id in &team_ids {
-        let listed = config
-            .get(&format!("/users/me/teams/{team_id}/channels"), &[])
-            .await?;
-        for channel in listed.as_array().into_iter().flatten() {
-            let Ok(id) = channel_id_of(channel) else {
-                continue;
-            };
-            let access = ChannelAccess {
-                channel_type: str_field(channel, "type").unwrap_or_default().to_owned(),
-                bot_is_member: true,
-            };
-            cache_put(config, id, &access);
-            channels.insert(id.to_owned(), (channel.clone(), access));
-        }
-    }
-
-    // Channels the token names that the bot does not list, such as a
-    // conversation with one person.
+    let mut channels = Vec::new();
     let claimed: BTreeSet<&String> = claims
         .history_channels
         .iter()
@@ -744,9 +541,6 @@ async fn list_channels(
         .filter(|id| is_valid_id(id))
         .collect();
     for id in claimed {
-        if channels.contains_key(id) {
-            continue;
-        }
         let channel = match config.get(&format!("/channels/{id}"), &[]).await {
             Ok(channel) => channel,
             Err(ApiError::NotFound(_) | ApiError::Forbidden(_)) => continue,
@@ -759,8 +553,9 @@ async fn list_channels(
         {
             continue;
         }
-        let access = access_from_channel(config, &channel).await?;
-        channels.insert(id.clone(), (channel, access));
+        if channel_id_of(&channel)? == id {
+            channels.push(channel);
+        }
     }
 
     let needle = query
@@ -770,15 +565,15 @@ async fn list_channels(
         .filter(|needle| !needle.is_empty())
         .map(str::to_lowercase);
     let mut items: Vec<Value> = channels
-        .values()
-        .filter(|(channel, _)| {
+        .iter()
+        .filter(|channel| {
             needle.as_deref().is_none_or(|needle| {
                 ["name", "display_name"].iter().any(|key| {
                     str_field(channel, key).is_some_and(|text| text.to_lowercase().contains(needle))
                 })
             })
         })
-        .filter_map(|(channel, access)| channel_item(claims, channel, access))
+        .filter_map(|channel| channel_item(claims, channel))
         .filter(|item| {
             let flag = |key: &str| item[key].as_bool().unwrap_or(false);
             if query.history_only {
@@ -813,7 +608,7 @@ async fn get_channel_impl(
     channel_id: &str,
 ) -> Result<Value, ApiError> {
     validate_id("channel", channel_id)?;
-    ensure_allowed(config, claims, channel_id, Permission::History).await?;
+    ensure_allowed(claims, channel_id, Permission::History)?;
     config.get(&format!("/channels/{channel_id}"), &[]).await
 }
 
@@ -842,7 +637,7 @@ async fn get_channel_by_name_impl(
         )
         .await?;
     let channel_id = channel_id_of(&channel)?;
-    ensure_allowed(config, claims, channel_id, Permission::History).await?;
+    ensure_allowed(claims, channel_id, Permission::History)?;
     Ok(channel)
 }
 
@@ -903,11 +698,11 @@ async fn get_channel_posts_impl(
             upstream.push((name, post_id.clone()));
         }
     }
-    ensure_allowed(config, claims, channel_id, Permission::History).await?;
+    ensure_allowed(claims, channel_id, Permission::History)?;
     let mut answer = config
         .get(&format!("/channels/{channel_id}/posts"), &upstream)
         .await?;
-    scrub_permalinks(config, claims, &mut answer).await?;
+    scrub_permalinks(claims, &mut answer);
     Ok(answer)
 }
 
@@ -928,8 +723,8 @@ async fn get_post_impl(
 ) -> Result<Value, ApiError> {
     validate_id("post", post_id)?;
     let mut post = config.get(&format!("/posts/{post_id}"), &[]).await?;
-    ensure_allowed(config, claims, post_channel_id(&post)?, Permission::History).await?;
-    scrub_permalinks(config, claims, &mut post).await?;
+    ensure_allowed(claims, post_channel_id(&post)?, Permission::History)?;
+    scrub_permalinks(claims, &mut post);
     Ok(post)
 }
 
@@ -970,11 +765,11 @@ async fn get_thread_impl(
     // The thread's posts share the root post's channel, so the root post's
     // channel decides before any thread content is fetched.
     let post = config.get(&format!("/posts/{post_id}"), &[]).await?;
-    ensure_allowed(config, claims, post_channel_id(&post)?, Permission::History).await?;
+    ensure_allowed(claims, post_channel_id(&post)?, Permission::History)?;
     let mut answer = config
         .get(&format!("/posts/{post_id}/thread"), &upstream)
         .await?;
-    scrub_permalinks(config, claims, &mut answer).await?;
+    scrub_permalinks(claims, &mut answer);
     Ok(answer)
 }
 
@@ -1016,17 +811,12 @@ async fn search_posts_impl(
         Some(_) => return Err(malformed()),
     };
 
-    let channels: BTreeSet<String> = posts
-        .values()
-        .filter_map(|post| str_field(post, "channel_id"))
-        .filter(|id| is_valid_id(id))
-        .map(str::to_owned)
-        .collect();
-    let readable = readable_channels(config, claims, channels).await?;
-
     let kept: Map<String, Value> = posts
         .into_iter()
-        .filter(|(_, post)| str_field(post, "channel_id").is_some_and(|id| readable.contains(id)))
+        .filter(|(_, post)| {
+            str_field(post, "channel_id")
+                .is_some_and(|id| is_valid_id(id) && Permission::History.allows(claims, id))
+        })
         .collect();
     if let Some(order) = object.get_mut("order").and_then(Value::as_array_mut) {
         order.retain(|id| id.as_str().is_some_and(|id| kept.contains_key(id)));
@@ -1037,7 +827,7 @@ async fn search_posts_impl(
     if object.contains_key("posts") {
         object.insert("posts".to_owned(), Value::Object(kept));
     }
-    scrub_permalinks(config, claims, &mut result).await?;
+    scrub_permalinks(claims, &mut result);
     Ok(result)
 }
 
@@ -1087,7 +877,7 @@ async fn create_post_impl(
             "message or file_ids is required".to_owned(),
         ));
     }
-    ensure_allowed(config, claims, &request.channel_id, Permission::Upload).await?;
+    ensure_allowed(claims, &request.channel_id, Permission::Upload)?;
 
     // A reply and its attachments must belong to the channel being posted to,
     // or the grant on this channel would reach content in another one.
@@ -1118,7 +908,7 @@ async fn create_post_impl(
         post.insert("file_ids".to_owned(), json!(file_ids));
     }
     let mut created = config.post_json("/posts", &Value::Object(post)).await?;
-    scrub_permalinks(config, claims, &mut created).await?;
+    scrub_permalinks(claims, &mut created);
     Ok(created)
 }
 
@@ -1154,7 +944,7 @@ async fn upload_file_impl(
     validate_id("channel", &query.channel_id)?;
     validate_filename(&query.filename)?;
     ensure_upload_size(length, config.max_upload_bytes)?;
-    ensure_allowed(config, claims, &query.channel_id, Permission::Upload).await?;
+    ensure_allowed(claims, &query.channel_id, Permission::Upload)?;
 
     let boundary = format!("centaur-{}", uuid::Uuid::new_v4().simple());
     let prefix = format!(
@@ -1215,7 +1005,7 @@ async fn authorized_file_info(
     validate_id("file", file_id)?;
     let info = config.get(&format!("/files/{file_id}/info"), &[]).await?;
     let channel_id = file_channel(config, &info).await?;
-    ensure_allowed(config, claims, &channel_id, Permission::Download).await?;
+    ensure_allowed(claims, &channel_id, Permission::Download)?;
     Ok(info)
 }
 
