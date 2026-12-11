@@ -63,7 +63,7 @@ pub struct SlackTaskState {
     /// started within it are picked up. Replies to older threads are not.
     pub thread_refresh: chrono::Duration,
     /// The app's bot token, which lists workspace users.
-    pub bot_token: String,
+    pub bot_token: Option<String>,
 }
 
 impl SlackTaskState {
@@ -542,7 +542,10 @@ async fn sync_users(
 ) -> Result<MessagesSummary> {
     let mut team_id = String::new();
     let result = async {
-        let bot_token = state.bot_token.as_str();
+        let bot_token = state
+            .bot_token
+            .as_deref()
+            .context("SLACK_BOT_TOKEN is not configured")?;
         team_id = auth_test(&state.slack, ctx, bot_token).await?.team_id;
         let mut stored = 0;
         let mut cursor = String::new();

@@ -49,7 +49,7 @@ Required:
 - `IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY`
 - `IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT`
 - `OPENAI_API_KEY`
-- `SLACK_BOT_TOKEN`: the Slack app's bot token, used to list workspace users (requires `users:read`) and synced as a Slack credential (with `channels:read`, `channels:history`, `groups:read`, `groups:history`, and `files:read` for the channels it is in)
+- `SLACK_BOT_TOKEN`: required only while `COMPANY_CONTEXT_SLACK_ENABLED` is true (an empty value counts as unset; startup fails if Slack is enabled without it). With Slack disabled and no token, the service never calls Slack. The Slack app's bot token, used to list workspace users (requires `users:read`) and synced as a Slack credential (with `channels:read`, `channels:history`, `groups:read`, `groups:history`, and `files:read` for the channels it is in)
 - `CENTAUR_JWT_SIGNING_SECRET`: the secret the Console signs principal API JWTs with, used to authenticate the query endpoints
 
 The service discovers live per-user broker credentials belonging to the Google
@@ -103,7 +103,7 @@ Disabling an indexer pauses it without removing anything: no new sync or
 reconciliation is scheduled, already indexed documents stay searchable, and
 enabling it again resumes from the stored checkpoints. Tasks already queued on
 the main queue still finish; queued Slack tasks wait until Slack is enabled
-again. Every required setting, including `SLACK_BOT_TOKEN`, is still required.
+again. Every required setting is still required, except `SLACK_BOT_TOKEN`, which is needed only while Slack is enabled.
 
 Rollout limits (unset means no limit; values are comma-separated):
 

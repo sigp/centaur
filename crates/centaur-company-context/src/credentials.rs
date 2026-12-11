@@ -66,7 +66,8 @@ pub struct ConsoleCredentials {
     google_oauth_app_slug: String,
     granola_oauth_app_slug: String,
     slack_oauth_app_slug: String,
-    slack_bot_token: String,
+    /// Unset when the deployment has no Slack bot; the bot then never syncs.
+    slack_bot_token: Option<String>,
     /// Resolves the bot's Slack user ID, needed only to match a user limit.
     slack: SlackClient,
     slack_bot_user_id: Arc<OnceCell<String>>,
@@ -477,6 +478,9 @@ impl ConsoleCredentials {
     /// The bot token syncs like a user credential while its conversation
     /// types are ingested and any Slack user limit includes the bot's user ID.
     async fn slack_bot_syncs(&self) -> Result<bool> {
+        let Some(bot_token) = self.slack_bot_token.as_deref() else {
+            return Ok(false);
+        };
         if self.slack_bot_conversation_types().is_empty() {
             return Ok(false);
         }
@@ -486,10 +490,7 @@ impl ConsoleCredentials {
         let user_id = self
             .slack_bot_user_id
             .get_or_try_init(|| async {
-                let SlackReply::Ok(body) = self
-                    .slack
-                    .call("auth.test", &self.slack_bot_token, &[])
-                    .await?
+                let SlackReply::Ok(body) = self.slack.call("auth.test", bot_token, &[]).await?
                 else {
                     bail!("Slack rate limited auth.test for the bot token");
                 };
@@ -514,6 +515,9 @@ impl ConsoleCredentials {
 
     pub async fn slack_credential(&self, credential_id: i64) -> Result<SlackCredential> {
         if credential_id == SLACK_BOT_CREDENTIAL_ID {
+            let Some(access_token) = self.slack_bot_token.clone() else {
+                bail!("Slack bot token is not configured");
+            };
             if !self.slack_bot_syncs().await? {
                 bail!("Slack bot token is not syncable");
             }
@@ -521,7 +525,7 @@ impl ConsoleCredentials {
             // is rejected like any other credential's.
             return Ok(SlackCredential {
                 id: credential_id,
-                access_token: self.slack_bot_token.clone(),
+                access_token,
                 conversation_types: self.slack_bot_conversation_types(),
                 can_read_files: true,
             });
@@ -721,6 +725,24 @@ mod tests {
             slack_user_ids: Vec::new(),
             slack_conversation_types: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn bot_without_token_never_syncs_or_calls_slack() {
+        // The lazy pool never connects and the Slack URL refuses connections,
+        // so any database or Slack call would fail the test.
+        let pool = PgPool::connect_lazy("postgresql://context").unwrap();
+        let mut credentials = test_credentials(&pool, "http://127.0.0.1:1");
+        credentials.slack_bot_token = None;
+        credentials.slack_user_ids = vec!["U1".to_owned()];
+        credentials.slack_conversation_types = vec!["public_channel".to_owned()];
+        assert!(!credentials.slack_bot_syncs().await.unwrap());
+        assert!(
+            credentials
+                .slack_credential(SLACK_BOT_CREDENTIAL_ID)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -29,13 +29,17 @@ limited to what the requesting principal is allowed to see.
 
 ### 1. Add the required secrets
 
-The pod does not start unless these keys exist in the shared infra Secret:
+The pod does not start unless these keys exist in the shared infra Secret. `SLACK_BOT_TOKEN` is needed only while the Slack indexer is enabled:
 
 | Key | Used for |
 |-----|----------|
-| `OPENAI_API_KEY` | Document embeddings. |
-| `SLACK_BOT_TOKEN` | Listing workspace users so Slack documents show names. |
+| `OPENAI_API_KEY` | Document embeddings. Set `companyContext.embeddingsApiKeySecretKey` to read another key instead. |
+| `SLACK_BOT_TOKEN` | Listing workspace users so Slack documents show names. Optional when `companyContext.indexers.slack.enabled` is `false`. |
 | `CENTAUR_JWT_SIGNING_SECRET` | Verifying the sandbox tokens sent to `POST /query`. |
+
+To send embeddings to an endpoint served with a private CA, set
+`OPENAI_BASE_URL` under `companyContext.extraEnv` and put the PEM certificate in
+`companyContext.extraCaCert`. The pod trusts it in addition to the image's public roots.
 
 ### 2. Choose indexers and scope
 

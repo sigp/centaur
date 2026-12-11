@@ -4,11 +4,23 @@
 {{- $secretEnv := include "centaur.secretEnvName" . }}
 {{- $prefix := .Values.secretManager.envPrefix }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
+{{- $hasExtraCa := not (empty $companyContext.extraCaCert) }}
 {{- $metricsAnnotations := dict -}}
 {{- if $companyContext.metrics.scrapeAnnotations -}}
 {{- $metricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" $companyContext.metrics.path "prometheus.io/port" (printf "%v" $companyContext.port) -}}
 {{- $metricsAnnotations = mergeOverwrite $metricsAnnotations ($companyContext.metrics.annotations | default dict) -}}
 {{- end -}}
+{{- if $hasExtraCa }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-extra-ca
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "company-context") | nindent 4 }}
+data:
+  extra-ca.pem: {{ $companyContext.extraCaCert | quote }}
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -40,6 +52,9 @@ spec:
     metadata:
       annotations:
         checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" . }}
+{{- if $hasExtraCa }}
+        checksum/extra-ca: {{ $companyContext.extraCaCert | sha256sum }}
+{{- end }}
 {{- with $metricsAnnotations }}
 {{ toYaml . | nindent 8 }}
 {{- end }}
@@ -125,6 +140,8 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sSLACK_BOT_TOKEN" $prefix }}
+                  # Required only while the Slack indexer is enabled.
+                  optional: true
 {{- with $companyContext.slackChannelHistoryDays }}
 {{- $pairs := list }}
 {{- range $id, $days := . }}
@@ -151,7 +168,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretEnv }}
-                  key: {{ printf "%sOPENAI_API_KEY" $prefix }}
+                  key: {{ printf "%s%s" $prefix ($companyContext.embeddingsApiKeySecretKey | default "OPENAI_API_KEY") }}
             - name: COMPANY_CONTEXT_SCAN_INTERVAL_SECONDS
               value: {{ $companyContext.scanIntervalSeconds | quote }}
             - name: COMPANY_CONTEXT_DRIVE_PAGE_SIZE
@@ -174,6 +191,19 @@ spec:
               value: {{ $companyContext.embeddingsDimensions | quote }}
             - name: RUST_LOG
               value: info
+{{- if $hasExtraCa }}
+            # The TLS client loads roots from SSL_CERT_FILE and SSL_CERT_DIR
+            # together, so keep the image's public bundle and add the extra CA
+            # directory.
+{{- if not (hasKey $companyContext.extraEnv "SSL_CERT_FILE") }}
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-certificates.crt
+{{- end }}
+{{- if not (hasKey $companyContext.extraEnv "SSL_CERT_DIR") }}
+            - name: SSL_CERT_DIR
+              value: /etc/centaur-ca
+{{- end }}
+{{- end }}
 {{- range $name, $value := $companyContext.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}
@@ -181,6 +211,12 @@ spec:
           ports:
             - name: http
               containerPort: {{ $companyContext.port }}
+{{- if $hasExtraCa }}
+          volumeMounts:
+            - name: centaur-ca
+              mountPath: /etc/centaur-ca
+              readOnly: true
+{{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -193,6 +229,17 @@ spec:
 {{ toYaml $companyContext.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{- if $hasExtraCa }}
+      volumes:
+        - name: centaur-ca
+          projected:
+            sources:
+              - configMap:
+                  name: {{ $name }}-extra-ca
+                  items:
+                    - key: extra-ca.pem
+                      path: extra-ca.pem
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -790,6 +790,13 @@ companyContext:
   workerConcurrency: 4
   embeddingsModel: text-embedding-3-small
   embeddingsDimensions: 1536
+  # Key in the infra Secret (after secretManager.envPrefix) that holds the embeddings API key, exposed as OPENAI_API_KEY.
+  embeddingsApiKeySecretKey: OPENAI_API_KEY
+  # Optional PEM root CA certificate the pod trusts in addition to the image's
+  # public roots, for an embeddings endpoint (OPENAI_BASE_URL in extraEnv)
+  # served with a private CA. Mounted at /etc/centaur-ca and added through
+  # SSL_CERT_DIR.
+  extraCaCert: ""
   extraEnv: {}
   metrics:
     scrapeAnnotations: true

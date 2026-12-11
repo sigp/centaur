@@ -219,14 +219,10 @@ pub struct Config {
     )]
     pub openai_api_key: String,
     /// Bot token of the Slack app, used to list workspace users so that
-    /// documents show names.
-    #[arg(
-        long,
-        env = "SLACK_BOT_TOKEN",
-        value_parser = nonempty,
-        hide_env_values = true
-    )]
-    pub slack_bot_token: String,
+    /// documents show names. Required only while the Slack indexer is
+    /// enabled; an empty value counts as unset.
+    #[arg(long, env = "SLACK_BOT_TOKEN", hide_env_values = true)]
+    pub slack_bot_token: Option<String>,
     /// Secret the Console signs principal API JWTs with. `POST /query`
     /// accepts the same tokens as api-rs.
     #[arg(
@@ -466,7 +462,28 @@ pub struct Config {
 
 impl Config {
     pub fn from_args() -> Self {
-        Self::parse()
+        Self::parse_checked(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+
+    /// Parses the arguments and applies the rules that span several settings.
+    fn parse_checked<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut config = Self::try_parse_from(args)?;
+        config.slack_bot_token = config
+            .slack_bot_token
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty());
+        if config.slack_enabled && config.slack_bot_token.is_none() {
+            return Err(<Self as clap::CommandFactory>::command().error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "SLACK_BOT_TOKEN (--slack-bot-token) is required while \
+                 COMPANY_CONTEXT_SLACK_ENABLED is true; set it or disable the Slack indexer",
+            ));
+        }
+        Ok(config)
     }
 }
 
@@ -614,6 +631,47 @@ mod tests {
                 && config.granola_enabled
                 && config.slack_enabled
         );
+    }
+
+    fn args_without_slack_token() -> Vec<&'static str> {
+        let mut args = required_args();
+        let at = args
+            .iter()
+            .position(|arg| *arg == "--slack-bot-token")
+            .unwrap();
+        args.drain(at..at + 2);
+        args
+    }
+
+    #[test]
+    fn slack_token_is_optional_while_slack_is_disabled() {
+        let mut args = args_without_slack_token();
+        args.extend(["--slack-enabled", "false"]);
+        let config = Config::parse_checked(args).unwrap();
+        assert!(!config.slack_enabled);
+        assert_eq!(config.slack_bot_token, None);
+    }
+
+    #[test]
+    fn slack_token_is_required_while_slack_is_enabled() {
+        let error = Config::parse_checked(args_without_slack_token()).unwrap_err();
+        assert!(error.to_string().contains("SLACK_BOT_TOKEN"));
+
+        let mut args = args_without_slack_token();
+        args.extend(["--slack-enabled", "true"]);
+        assert!(Config::parse_checked(args).is_err());
+    }
+
+    #[test]
+    fn empty_slack_token_counts_as_unset() {
+        let mut args = args_without_slack_token();
+        args.extend(["--slack-bot-token", "  "]);
+        assert!(Config::parse_checked(args.clone()).is_err());
+        args.extend(["--slack-enabled", "false"]);
+        assert_eq!(Config::parse_checked(args).unwrap().slack_bot_token, None);
+
+        let config = Config::parse_checked(required_args()).unwrap();
+        assert_eq!(config.slack_bot_token.as_deref(), Some("xoxb-test"));
     }
 
     #[test]
