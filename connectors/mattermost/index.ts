@@ -226,12 +226,12 @@ async function resolveChannelId(
 }
 
 /** Return the Mattermost bot account profile. */
-export async function me(ctx: Ctx): Promise<MattermostUser> {
+export async function me(_args: Record<string, never>, ctx: Ctx): Promise<MattermostUser> {
   return await apiGet<MattermostUser>(ctx, "/users/me", "Mattermost me");
 }
 
 /** List Mattermost teams the bot account belongs to. */
-export async function list_teams(ctx: Ctx): Promise<MattermostTeam[]> {
+export async function list_teams(_args: Record<string, never>, ctx: Ctx): Promise<MattermostTeam[]> {
   return await apiGet<MattermostTeam[]>(ctx, "/teams", "Mattermost list_teams");
 }
 
@@ -274,7 +274,7 @@ export async function get_channel(
     return (await readJson(await byName(args.team_id), "Mattermost get_channel")) as MattermostChannel;
   }
   let lastError = "";
-  for (const team of await list_teams(ctx)) {
+  for (const team of await list_teams({}, ctx)) {
     const res = await byName(team.id);
     if (res.ok) return (await res.json()) as MattermostChannel;
     lastError = `HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`;
@@ -343,7 +343,7 @@ export async function search_posts(
   if (!terms) throw new Error("terms is required");
   let teamId = (args.team_id ?? "").trim();
   if (!teamId) {
-    const teams = await list_teams(ctx);
+    const teams = await list_teams({}, ctx);
     if (teams.length === 0) throw new Error("you do not belong to any Mattermost team");
     teamId = teams[0].id;
   }
