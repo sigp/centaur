@@ -135,6 +135,7 @@
           }
         },
         "clusterPodCidr": { "type": "string", "minLength": 1 },
+        "existingSecretName": { "type": "string" },
         "upstreamDenyCidrs": {
           "type": "array",
           "items": { "type": "string" }

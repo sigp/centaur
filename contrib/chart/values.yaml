@@ -53,6 +53,12 @@ ironProxy:
   # role; when set (e.g. "team-internal"), api-rs registers it on a separate
   # non-default Console role so public principals do not inherit it.
   infraHeaderGrants: []
+  # Secret the per-sandbox and tenancy iron-proxy pods load with envFrom.
+  # Empty loads secretManager.existingSecretName, which also holds the
+  # control plane's database URLs and signing keys. Set it to a Secret holding
+  # only what the proxies need: the 1Password token for 1Password sources, or
+  # the credential values for the env source.
+  existingSecretName: ""
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
 
