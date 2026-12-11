@@ -342,42 +342,45 @@ async fn a_listed_private_channel_is_allowed_and_an_unlisted_one_is_not() {
     assert!(!fake.called(&format!("/channels/{}/posts", private_other())));
     // The list grants only the permission it is listed under.
     assert_forbidden(
-        ensure_allowed(&config, &claims, &private_listed(), Permission::Upload).await,
+        ensure_allowed(&claims, &private_listed(), Permission::Upload),
         NO_UPLOAD,
     );
     assert_forbidden(
-        ensure_allowed(&config, &claims, &private_listed(), Permission::Download).await,
+        ensure_allowed(&claims, &private_listed(), Permission::Download),
         NO_DOWNLOAD,
     );
     server.abort();
 }
 
 #[tokio::test]
-async fn a_public_channel_the_bot_belongs_to_is_readable_by_default_but_not_writable() {
-    let (config, _fake, server) = spawn_fake().await;
-    let claims = grants(&[], &[], &[]);
-
+async fn bot_membership_never_grants_public_channel_access() {
+    let (config, fake, server) = spawn_fake().await;
+    let empty = grants(&[], &[], &[]);
+    let id = public_member();
+    assert_forbidden(get_channel_impl(&config, &empty, &id).await, NO_HISTORY);
     assert_forbidden(
-        ensure_allowed(&config, &claims, &public_member(), Permission::Upload).await,
-        Permission::Upload.forbidden_message(),
+        ensure_allowed(&empty, &id, Permission::Download),
+        NO_DOWNLOAD,
     );
-    ensure_allowed(
-        &config,
-        &grants(&[], &[public_member()], &[]),
-        &public_member(),
-        Permission::Upload,
-    )
-    .await
-    .unwrap();
-    for permission in [Permission::History, Permission::Download] {
-        ensure_allowed(&config, &claims, &public_member(), permission)
-            .await
-            .unwrap();
-        assert_forbidden(
-            ensure_allowed(&config, &claims, &public_stranger(), permission).await,
-            permission.forbidden_message(),
-        );
-    }
+    assert_forbidden(ensure_allowed(&empty, &id, Permission::Upload), NO_UPLOAD);
+    let listed = list_channels(&config, &empty, &ChannelsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(listed["channels"], json!([]));
+    assert!(fake.calls.lock().unwrap().is_empty());
+
+    let reader = grants(&[public_member()], &[], &[]);
+    get_channel_impl(&config, &reader, &id).await.unwrap();
+    assert_forbidden(
+        ensure_allowed(&reader, &id, Permission::Download),
+        NO_DOWNLOAD,
+    );
+    let listed = list_channels(&config, &reader, &ChannelsQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(listed["channels"][0]["can_read_history"], true);
+    assert_eq!(listed["channels"][0]["can_download"], false);
+    assert_eq!(listed["channels"][0]["can_upload"], false);
     server.abort();
 }
 
@@ -479,8 +482,8 @@ async fn search_keeps_only_posts_from_channels_with_history_access() {
         .await
         .unwrap();
 
-    // The listed private channel and the joined public channel stay.
-    let expected = [mid("postlisted"), mid("postpublic")];
+    // The joined public channel has no grant.
+    let expected = [mid("postlisted")];
     let mut order: Vec<String> = serde_json::from_value(result["order"].clone()).unwrap();
     order.sort();
     assert_eq!(order, expected);
@@ -491,7 +494,7 @@ async fn search_keeps_only_posts_from_channels_with_history_access() {
     matched.sort();
     assert_eq!(matched, expected.iter().collect::<Vec<_>>());
     let text = result.to_string();
-    for hidden in ["postother", "poststranger", "postdirect"] {
+    for hidden in ["postpublic", "postother", "poststranger", "postdirect"] {
         assert!(!text.contains(hidden), "{hidden} leaked");
     }
     server.abort();
@@ -561,6 +564,11 @@ async fn a_file_without_a_channel_uses_its_post_and_otherwise_is_refused() {
     let claims = grants(&[], &[], &[]);
 
     // The post is in a public channel the bot belongs to.
+    assert_forbidden(
+        authorized_file_info(&config, &claims, &mid("filebypost")).await,
+        NO_DOWNLOAD,
+    );
+    let claims = grants(&[], &[], &[public_member()]);
     authorized_file_info(&config, &claims, &mid("filebypost"))
         .await
         .unwrap();
@@ -752,11 +760,7 @@ async fn channel_listing_shows_usable_channels_with_their_permissions() {
     let items = result["channels"].as_array().unwrap();
     let by_id = |id: &str| items.iter().find(|item| item["id"] == json!(id));
 
-    let open = by_id(&public_member()).unwrap();
-    assert_eq!(open["type"], "O");
-    assert_eq!(open["can_read_history"], true);
-    assert_eq!(open["can_download"], true);
-    assert_eq!(open["can_upload"], false);
+    assert!(by_id(&public_member()).is_none());
     let listed = by_id(&private_listed()).unwrap();
     assert_eq!(listed["can_read_history"], true);
     assert_eq!(listed["can_upload"], false);
@@ -783,7 +787,7 @@ async fn channel_listing_shows_usable_channels_with_their_permissions() {
         .iter()
         .map(|item| item["id"].as_str().unwrap())
         .collect();
-    assert!(ids.contains(&public_member().as_str()) && ids.contains(&private_listed().as_str()));
+    assert_eq!(ids, [private_listed().as_str()]);
     assert!(!ids.contains(&direct().as_str()));
 
     let named = list_channels(
@@ -803,7 +807,7 @@ async fn channel_listing_shows_usable_channels_with_their_permissions() {
 #[tokio::test]
 async fn ids_are_validated_before_an_upstream_url_is_built() {
     let (config, fake, server) = spawn_fake().await;
-    let claims = grants(&[], &[], &[]);
+    let claims = grants(&[public_member()], &[], &[]);
 
     for bad in ["../users/me", "UPPERCASEUPPERCASEUPPERCA", "short", ""] {
         assert!(matches!(
@@ -957,9 +961,7 @@ fn a_single_post_and_a_post_map_are_both_scrubbed() {
     assert_eq!(answer_posts(&mut single).len(), 1);
     let mut list = json!({"posts": {mid("a"): single, mid("b"): {"id": mid("b")}}});
     assert_eq!(answer_posts(&mut list).len(), 2);
-    let mut channels = BTreeSet::new();
-    for post in answer_posts(&mut list) {
-        permalink_channels(post, &mut channels);
-    }
-    assert_eq!(channels, BTreeSet::from([private_other(), public_member()]));
+    scrub_permalinks(&grants(&[private_listed()], &[], &[]), &mut list);
+    assert!(!list.to_string().contains(&public_member()));
+    assert!(!list.to_string().contains(&private_other()));
 }
