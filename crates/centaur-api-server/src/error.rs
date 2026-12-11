@@ -49,6 +49,12 @@ impl From<centaur_hands::HandsError> for ApiError {
         match error {
             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
+            centaur_hands::HandsError::Budget => {
+                Self::Forbidden("daily hand profile budget exhausted".into())
+            }
+            centaur_hands::HandsError::ProfileMismatch => Self::BadRequest(
+                "this thread already has a different Hand, start a new thread".into(),
+            ),
             centaur_hands::HandsError::Capacity => {
                 Self::ServiceUnavailable("all hands are in use".to_owned())
             }

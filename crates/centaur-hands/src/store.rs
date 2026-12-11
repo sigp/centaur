@@ -22,6 +22,10 @@ pub enum HandsError {
     /// for that hand rather than touching it.
     #[error("another checkout is claiming a hand for this thread")]
     ThreadBusy,
+    #[error("the profile has exhausted its daily start budget")]
+    Budget,
+    #[error("hand profile does not match this thread")]
+    ProfileMismatch,
 }
 
 /// The durable pool and lease state. Every state change is one conditional
@@ -37,6 +41,14 @@ pub trait HandStore: Send + Sync {
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     /// Insert the authoritative row before any proxy, Secret, or pod exists.
     async fn insert_creating(&self, id: &str) -> HandsResult<HandBox>;
+    /// Reserve capacity, daily budget and the thread in a single transaction.
+    async fn reserve(
+        &self,
+        id: &str,
+        claim: &LeaseClaim,
+        profile: &crate::HandProfile,
+        max_hands: usize,
+    ) -> HandsResult<HandBox>;
     /// `creating -> warming` once the proxy and pod exist, recording the proxy.
     async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
     /// `warming -> ready` with the pod's IP.
@@ -108,11 +120,65 @@ impl HandStore for PgHandStore {
 
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes where thread_key = $1 and state in ('binding', 'leased')",
+            "select * from hand_boxes where thread_key = $1 and state <> 'deleting'",
         )
         .bind(thread_key)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    async fn reserve(
+        &self,
+        id: &str,
+        claim: &LeaseClaim,
+        profile: &crate::HandProfile,
+        max_hands: usize,
+    ) -> HandsResult<HandBox> {
+        let name = claim
+            .profile
+            .as_deref()
+            .ok_or(HandsError::ProfileMismatch)?;
+        let mut tx = self.pool.begin().await?;
+        // Serialize cold admissions across API replicas, including the empty-table case.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('centaur.hand_profiles'))")
+            .execute(&mut *tx)
+            .await?;
+        let (total,used): (i64,i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE profile = $1) FROM hand_boxes WHERE state <> 'deleting'"
+        ).bind(name).fetch_one(&mut *tx).await?;
+        if used >= i64::from(profile.max_concurrent)
+            || (max_hands > 0 && total as usize >= max_hands)
+        {
+            return Err(HandsError::Capacity);
+        }
+        let row = sqlx::query_as::<_, HandBox>(
+            "INSERT INTO hand_boxes(id,state,profile,thread_key,principal,deadline)
+             VALUES ($1,'creating',$2,$3,$4,now()+make_interval(secs => $5)) RETURNING *",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(&claim.thread_key)
+        .bind(&claim.principal)
+        .bind(f64::from(profile.max_seconds))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                HandsError::ThreadBusy
+            } else {
+                e.into()
+            }
+        })?;
+        let result = sqlx::query(
+            "INSERT INTO hand_profile_usage(profile,day,starts) VALUES ($1,(now() AT TIME ZONE 'UTC')::date,1)
+             ON CONFLICT (profile,day) DO UPDATE SET starts=hand_profile_usage.starts+1
+             WHERE hand_profile_usage.starts < $2"
+        ).bind(name).bind(profile.max_starts_per_day).execute(&mut *tx).await?;
+        if result.rows_affected() == 0 {
+            return Err(HandsError::Budget);
+        }
+        tx.commit().await?;
+        Ok(row)
     }
 
     async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
@@ -165,7 +231,8 @@ impl HandStore for PgHandStore {
                 updated_at = now()
             where id = (
                 select id from hand_boxes
-                where state = 'ready'
+                where state = 'ready' and profile is not distinct from $4::text
+                  and (profile is null or (thread_key = $2 and principal = $3 and deadline > now()))
                 order by created_at
                 for update skip locked
                 limit 1
@@ -176,6 +243,7 @@ impl HandStore for PgHandStore {
         .bind(&claim.lease_id)
         .bind(&claim.thread_key)
         .bind(&claim.principal)
+        .bind(&claim.profile)
         .fetch_optional(&self.pool)
         .await
         .map_err(|error| {
@@ -197,9 +265,9 @@ impl HandStore for PgHandStore {
             r#"
             update hand_boxes
             set state = 'leased',
-                lease_expires_at = now() + $3,
+                lease_expires_at = least(now() + $3, deadline),
                 updated_at = now()
-            where id = $1 and state = 'binding' and lease_id = $2
+            where id = $1 and state = 'binding' and lease_id = $2 and (deadline is null or deadline > now())
             returning *
             "#,
         )
@@ -220,7 +288,7 @@ impl HandStore for PgHandStore {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
-            set lease_expires_at = now() + $4,
+            set lease_expires_at = least(now() + $4, deadline),
                 updated_at = now()
             where lease_id = $1
               and thread_key = $2
@@ -331,6 +399,7 @@ mod tests {
 
     fn claim(thread: &str) -> LeaseClaim {
         LeaseClaim {
+            profile: None,
             lease_id: new_lease_id(),
             thread_key: thread.to_owned(),
             principal: "prn_hand_test".to_owned(),
@@ -365,6 +434,62 @@ mod tests {
             .expect("mark leased")
             .expect("binding row");
         claim
+    }
+
+    #[tokio::test]
+    async fn cold_admission_is_atomic_isolated_and_time_bounded() {
+        let Some((store, _exclusive)) = test_store().await else {
+            return;
+        };
+        let profile = crate::profile::example();
+        let mut first = claim("thread:cold");
+        first.profile = Some(new_lease_id());
+        let mut second = claim("thread:second");
+        second.profile = first.profile.clone();
+        let (a, b) = tokio::join!(
+            store.reserve("h1", &first, &profile, 10),
+            store.reserve("h2", &second, &profile, 10)
+        );
+        let (row, owner, other) = match (a, b) {
+            (Ok(row), Err(HandsError::Capacity)) => (row, first, second),
+            (Err(HandsError::Capacity), Ok(row)) => (row, second, first),
+            other => panic!("unexpected admission {other:?}"),
+        };
+        store.mark_warming(&row.id, "prx_test").await.unwrap();
+        store.mark_ready(&row.id, "10.0.0.1").await.unwrap();
+        assert!(
+            store
+                .claim_ready(&claim("thread:warm"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.claim_ready(&other).await.unwrap().is_none());
+        store.claim_ready(&owner).await.unwrap().unwrap();
+        let long = Duration::from_secs(86400);
+        let leased = store
+            .mark_leased(&row.id, &owner.lease_id, long)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(leased.lease_expires_at, row.deadline);
+        let touched = store
+            .extend_lease(&owner.lease_id, &owner.thread_key, &owner.principal, long)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(touched.lease_expires_at, row.deadline);
+        store
+            .retire(&row.id, "leased", Some(&owner.lease_id))
+            .await
+            .unwrap()
+            .unwrap();
+        store.delete_deleting(&row.id).await.unwrap();
+        assert!(matches!(
+            store.reserve("h3", &other, &profile, 10).await,
+            Err(HandsError::Budget)
+        ));
+        assert!(store.list_all().await.unwrap().is_empty());
     }
 
     #[tokio::test]

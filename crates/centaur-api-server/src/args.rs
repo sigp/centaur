@@ -14,8 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use centaur_api_server::{
     ConsoleSessionConfig, DiscoveredToolProxyFragment, HandsRuntime, SandboxRuntime,
-    ToolDiscoveryConfig, discover_persona_registry,
-    discover_tool_proxy_fragment_with_connectors,
+    ToolDiscoveryConfig, discover_persona_registry, discover_tool_proxy_fragment_with_connectors,
 };
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
 use centaur_hands::{
@@ -279,7 +278,11 @@ impl Args {
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
         let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
-        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), signer)))
+        let profiles = centaur_hands::parse_profiles(&self.hands.profiles_json)
+            .map_err(ServerError::UnsupportedConfig)?;
+        Ok(Some(
+            HandsRuntime::new(Arc::new(hand_pool), signer).with_profiles(profiles),
+        ))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to
@@ -1110,6 +1113,13 @@ struct HandsArgs {
     /// Hand image. Users extend the base image and select it here.
     #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
     image: Option<String>,
+    /// Role-gated machine profiles. An empty map disables on-demand capacity.
+    #[arg(
+        long = "hands-profiles",
+        env = "CENTAUR_HANDS_PROFILES",
+        default_value = "{}"
+    )]
+    profiles_json: String,
     /// Ready hands the replenisher keeps.
     #[arg(
         id = "hands_pool_size",
@@ -2099,8 +2109,7 @@ impl SandboxArgs {
     ) -> Result<Option<DiscoveredToolProxyFragment>, ServerError> {
         let tool_dirs = self.tool_proxy_dirs()?;
         let connector_dirs = self.tools.resolve_connector_dirs();
-        let discovered =
-            discover_tool_proxy_fragment_with_connectors(&tool_dirs, &connector_dirs)?;
+        let discovered = discover_tool_proxy_fragment_with_connectors(&tool_dirs, &connector_dirs)?;
         if discovered.secret_count == 0 {
             return Ok(None);
         }

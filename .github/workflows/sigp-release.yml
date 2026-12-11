@@ -173,6 +173,21 @@ jobs:
             --tag "$image:$GITHUB_SHA" \
             --push
 
+      - name: Build and push Rust performance Hand
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$NAMESPACE/centaur-hand"
+          cache="$REGISTRY/$NAMESPACE/centaur-rust-workspace:buildcache"
+          docker buildx build . \
+            --file Dockerfile.rust \
+            --target hand-rust \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --build-arg "RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" \
+            --cache-from "type=registry,ref=$cache" \
+            --tag "$image:rust-$GITHUB_SHA" \
+            --push
+
   mattermostbot:
     if: github.repository == 'sigp/centaur'
     runs-on: ubuntu-24.04

@@ -89,7 +89,11 @@ pub trait HandInfra: Send + Sync {
     /// Register the hand's proxy and create its Secret and pod; returns the
     /// proxy id. The durable row already exists in `creating`, and a failed
     /// create leaves resources [`Self::delete_hand`] finds by the hand's label.
-    async fn create_hand(&self, id: &str) -> HandsResult<String>;
+    async fn create_hand(
+        &self,
+        id: &str,
+        profile: Option<&crate::HandProfile>,
+    ) -> HandsResult<String>;
     async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
@@ -192,7 +196,11 @@ impl KubernetesHandInfra {
 
 #[async_trait]
 impl HandInfra for KubernetesHandInfra {
-    async fn create_hand(&self, id: &str) -> HandsResult<String> {
+    async fn create_hand(
+        &self,
+        id: &str,
+        profile: Option<&crate::HandProfile>,
+    ) -> HandsResult<String> {
         let labels = Self::labels(id);
         let proxy = self
             .iron_control
@@ -236,7 +244,10 @@ impl HandInfra for KubernetesHandInfra {
             return Err(backend("create hand Secret", error));
         }
 
-        let pod = self.build_pod(&pod_name, &secret_name, &labels);
+        let mut pod = self.build_pod(&pod_name, &secret_name, &labels);
+        if let Some(profile) = profile {
+            apply_profile(&mut pod, profile)?;
+        }
         if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
             let _ = self
                 .secrets()
@@ -291,7 +302,10 @@ impl HandInfra for KubernetesHandInfra {
             .as_deref()
             .ok_or_else(|| HandsError::Backend("hand has no iron-proxy".to_owned()))?;
         let pod_name = pod_name_for_hand(&hand.id);
-        let patch = lease_pod_annotation_patch(&self.config.pod_annotations);
+        let mut patch = lease_pod_annotation_patch(&self.config.pod_annotations);
+        if hand.profile.is_some() {
+            patch["metadata"]["annotations"][SAFE_TO_EVICT_ANNOTATION] = "false".into();
+        }
         self.pods()
             .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
@@ -837,6 +851,38 @@ fn proxy_health_probe(period_seconds: Option<i32>, failure_threshold: Option<i32
     }
 }
 
+fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()> {
+    let spec = pod
+        .spec
+        .as_mut()
+        .ok_or_else(|| HandsError::Backend("missing Hand pod spec".into()))?;
+    let agent = spec
+        .containers
+        .iter_mut()
+        .find(|c| c.name == "hand")
+        .ok_or_else(|| HandsError::Backend("missing Hand container".into()))?;
+    agent.image = Some(profile.image.clone());
+    agent.resources = container_resources(&profile.resources);
+    spec.node_selector = Some(BTreeMap::from([(
+        "workload-type".into(),
+        profile.workload_type.clone(),
+    )]));
+    spec.tolerations = Some(vec![Toleration {
+        key: Some("workload-type".into()),
+        operator: Some("Equal".into()),
+        value: Some(profile.workload_type.clone()),
+        effect: Some("NoSchedule".into()),
+        ..Default::default()
+    }]);
+    // Kubelet backstop if the control plane goes away.
+    spec.active_deadline_seconds = Some(i64::from(profile.max_seconds));
+    pod.metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(SAFE_TO_EVICT_ANNOTATION.into(), "false".into());
+    Ok(())
+}
+
 fn container_resources(
     resources: &ResourceRequirements,
 ) -> Option<k8s_openapi::api::core::v1::ResourceRequirements> {
@@ -957,6 +1003,35 @@ fn any_container_terminated(status: &k8s_openapi::api::core::v1::PodStatus) -> b
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn profile_pins_a_single_worker_without_changing_the_proxy() {
+        let mut pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"profile-smoke"},
+            "spec":{"restartPolicy":"Never","automountServiceAccountToken":false,
+            "containers":[{"name":"hand","image":"base"},{"name":"proxy","image":"registry.k8s.io/pause:3.10"}]}
+        })).unwrap();
+        let profile = crate::profile::example();
+        apply_profile(&mut pod, &profile).unwrap();
+        let spec = pod.spec.unwrap();
+        assert_eq!(
+            spec.node_selector.unwrap()["workload-type"],
+            "hand-performance"
+        );
+        assert_eq!(
+            spec.tolerations.unwrap()[0].value.as_deref(),
+            Some("hand-performance")
+        );
+        assert_eq!(spec.active_deadline_seconds, Some(600));
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        assert_eq!(spec.containers[0].image.as_ref(), Some(&profile.image));
+        assert!(spec.containers[0].resources.is_some());
+        assert!(spec.containers[1].resources.is_none());
+        assert_eq!(
+            pod.metadata.annotations.unwrap()[SAFE_TO_EVICT_ANNOTATION],
+            "false"
+        );
+    }
 
     #[test]
     fn a_terminated_sidecar_makes_the_hand_gone() {

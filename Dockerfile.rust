@@ -270,3 +270,18 @@ WORKDIR /home/agent/workspace
 USER agent
 EXPOSE 7070 7071
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
+
+# Dedicated performance Hands keep the same proxy, entrypoint and non-root UID.
+FROM hand AS hand-rust
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential clang libclang-dev cmake libssl-dev pkg-config \
+        protobuf-compiler mold python3 libzstd-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=rust-base /usr/local/rustup /usr/local/rustup
+COPY --from=rust-base /usr/local/cargo/bin/ /usr/local/cargo/bin/
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/home/agent/.cargo \
+    PATH="/usr/local/cargo/bin:${PATH}"
+USER agent
+RUN rustc --version && cargo --version && mold --version

@@ -52,6 +52,7 @@ const ALLOWED_EXEC_TOOLS: &[&str] = &[
 #[derive(Clone)]
 pub struct HandsRuntime {
     pool: Arc<HandPool>,
+    profiles: centaur_hands::Profiles,
     verifier: TurnTokenVerifier,
     signer: TurnTokenSigner,
     http: reqwest::Client,
@@ -70,9 +71,59 @@ impl HandsRuntime {
             .unwrap_or_default();
         Self {
             pool,
+            profiles: Default::default(),
             verifier: signer.verifier_for(HANDS_AUDIENCE),
             signer: signer.clone(),
             http,
+        }
+    }
+
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: centaur_hands::Profiles) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    async fn authorize_profile(
+        &self,
+        state: &AppState,
+        name: &str,
+        principal: &str,
+    ) -> Result<&centaur_hands::HandProfile, ApiError> {
+        use centaur_console_db::areas::principals::{find_principal_by_oid, principal_roles};
+        let denied = || ApiError::Forbidden("hand profile unavailable to this principal".into());
+        let spec = self.profiles.get(name).ok_or_else(denied)?;
+        let db = state.console_db()?;
+        let view = find_principal_by_oid(&db, principal)
+            .await
+            .map_err(|_| denied())?;
+        let roles = principal_roles(&db, view.row.id)
+            .await
+            .map_err(|_| denied())?;
+        if !roles
+            .iter()
+            .any(|r| r.foreign_id.as_deref() == Some(spec.role.as_str()))
+        {
+            return Err(denied());
+        }
+        Ok(spec)
+    }
+
+    async fn checkout(
+        &self,
+        state: &AppState,
+        req: LeaseRequest<'_>,
+        requested: Option<String>,
+    ) -> Result<HandLease, ApiError> {
+        let name = match requested {
+            Some(name) => Some(name),
+            None => self.pool.thread_profile(req.thread_key).await?,
+        };
+        if let Some(name) = name {
+            let profile = self.authorize_profile(state, &name, req.principal).await?;
+            Ok(self.pool.lease_profile(req, &name, profile).await?)
+        } else {
+            Ok(self.pool.lease(req).await?)
         }
     }
 
@@ -100,20 +151,38 @@ impl HandsRuntime {
     }
 }
 
-/// Check out the token's thread's hand. Identity comes only from the token;
-/// the request has no body.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Checkout {
+    profile: Option<String>,
+}
+
+/// Only the machine profile comes from the caller. Identity is signed.
 pub(crate) async fn create_hand_lease(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: axum::body::Body,
 ) -> Result<Json<HandLease>, ApiError> {
     let hands = hands(&state)?;
     let claims = hands.claims(&headers)?;
+    let body = axum::body::to_bytes(body, 4096)
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid hand checkout".into()))?;
+    let checkout = if body.is_empty() {
+        Checkout::default()
+    } else {
+        serde_json::from_slice::<Checkout>(&body)
+            .map_err(|_| ApiError::BadRequest("expected an optional hand profile name".into()))?
+    };
     let lease = hands
-        .pool
-        .lease(LeaseRequest {
-            thread_key: &claims.thread_key,
-            principal: claims.principal(),
-        })
+        .checkout(
+            &state,
+            LeaseRequest {
+                thread_key: &claims.thread_key,
+                principal: claims.principal(),
+            },
+            checkout.profile,
+        )
         .await?;
     Ok(Json(lease))
 }
@@ -127,6 +196,11 @@ pub(crate) async fn touch_hand_lease(
 ) -> Result<Json<LeaseExpiry>, ApiError> {
     let hands = hands(&state)?;
     let claims = hands.claims(&headers)?;
+    if let Some(name) = hands.pool.thread_profile(&claims.thread_key).await? {
+        hands
+            .authorize_profile(&state, &name, claims.principal())
+            .await?;
+    }
     let expiry = hands
         .pool
         .touch(&lease_id, &claims.thread_key, claims.principal())
@@ -286,7 +360,9 @@ fn hand_pty_ws_url(base_url: &str, query: &HandPtyQuery) -> Result<String, ApiEr
     } else if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
     } else {
-        return Err(ApiError::Internal(format!("unsupported hand url scheme: {trimmed}")));
+        return Err(ApiError::Internal(format!(
+            "unsupported hand url scheme: {trimmed}"
+        )));
     };
     let mut url = url::Url::parse(&format!("{ws_base}/pty"))
         .map_err(|error| ApiError::Internal(format!("invalid hand pty url: {error}")))?;
@@ -298,7 +374,12 @@ fn hand_pty_ws_url(base_url: &str, query: &HandPtyQuery) -> Result<String, ApiEr
         if let Some(rows) = query.rows {
             pairs.append_pair("rows", &rows.to_string());
         }
-        if let Some(cwd) = query.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(cwd) = query
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             pairs.append_pair("cwd", cwd);
         }
     }
@@ -332,7 +413,8 @@ pub(crate) async fn exec_hand_tool(
     }
     let started = Instant::now();
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let principal = resolve_hand_principal(&state, api_client, &thread_key, &body.principal).await?;
+    let principal =
+        resolve_hand_principal(&state, api_client, &thread_key, &body.principal).await?;
     let tool = body.tool.trim();
     if !ALLOWED_EXEC_TOOLS.contains(&tool) {
         return Err(ApiError::BadRequest(format!(
@@ -342,11 +424,14 @@ pub(crate) async fn exec_hand_tool(
     }
     let hands = hands(&state)?;
     let lease = hands
-        .pool
-        .lease(LeaseRequest {
-            thread_key: thread_key.as_str(),
-            principal: &principal,
-        })
+        .checkout(
+            &state,
+            LeaseRequest {
+                thread_key: thread_key.as_str(),
+                principal: &principal,
+            },
+            None,
+        )
         .await?;
     let requester = body
         .requester
@@ -427,14 +512,18 @@ pub(crate) async fn pty_hand_session(
         ));
     }
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let principal = resolve_hand_principal(&state, api_client, &thread_key, &query.principal).await?;
+    let principal =
+        resolve_hand_principal(&state, api_client, &thread_key, &query.principal).await?;
     let hands = hands(&state)?;
     let lease = hands
-        .pool
-        .lease(LeaseRequest {
-            thread_key: thread_key.as_str(),
-            principal: &principal,
-        })
+        .checkout(
+            &state,
+            LeaseRequest {
+                thread_key: thread_key.as_str(),
+                principal: &principal,
+            },
+            None,
+        )
         .await?;
     let requester = query
         .requester
@@ -462,9 +551,10 @@ pub(crate) async fn pty_hand_session(
     upstream_req
         .headers_mut()
         .insert(WsHeaderName::from_static("authorization"), auth_header);
-    upstream_req
-        .headers_mut()
-        .insert(WsHeaderName::from_static("x-centaur-turn-token"), turn_header);
+    upstream_req.headers_mut().insert(
+        WsHeaderName::from_static("x-centaur-turn-token"),
+        turn_header,
+    );
     upstream_req
         .headers_mut()
         .insert(WsHeaderName::from_static("x-centaur-thread"), thread_header);
@@ -475,10 +565,21 @@ pub(crate) async fn pty_hand_session(
     )
     .await
     .map_err(|_| ApiError::ServiceUnavailable("timed out connecting to hand PTY".to_owned()))?
-    .map_err(|error| ApiError::ServiceUnavailable(format!("hand PTY connection failed: {error}")))?;
+    .map_err(|error| {
+        ApiError::ServiceUnavailable(format!("hand PTY connection failed: {error}"))
+    })?;
 
     Ok(ws.on_upgrade(move |client_ws| async move {
-        proxy_hand_pty(client_ws, upstream_ws, hands, lease, thread_key, principal, requester).await;
+        proxy_hand_pty(
+            client_ws,
+            upstream_ws,
+            hands,
+            lease,
+            thread_key,
+            principal,
+            requester,
+        )
+        .await;
     }))
 }
 

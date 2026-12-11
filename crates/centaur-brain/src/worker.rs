@@ -1507,6 +1507,11 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
         }
         return Ok(AntigravityHarness::selection(model));
     }
+    // The pinned harness resolves "astra" to 6.2 before the gateway sees it.
+    // Keep explicit version IDs stable, including on session recovery.
+    if trimmed.eq_ignore_ascii_case("astra") {
+        return "gpt-6.3-astra".parse();
+    }
     if trimmed.eq_ignore_ascii_case("neon") {
         return Ok(AntigravityHarness::selection(antigravity::DEFAULT_MODEL));
     }
@@ -1682,6 +1687,11 @@ mod tests {
         assert_eq!(google_prefixed.backend.as_str(), antigravity::FAMILY);
         assert_eq!(google_prefixed.as_str(), "gemini-4-neon");
 
+        assert_eq!(parse_model("astra").unwrap().as_str(), "gpt-6.3-astra");
+        assert_eq!(
+            parse_model("gpt-6.2-astra").unwrap().as_str(),
+            "gpt-6.2-astra"
+        );
         let luna = parse_model("luna").unwrap();
         assert_eq!(luna.backend.as_str(), "codex");
 

@@ -115,6 +115,63 @@ impl HandPool {
         });
     }
 
+    /// Request a cold Hand once, then retry with the same thread while its
+    /// node boots. Never fall back to the general pool or share an unbound VM.
+    pub async fn lease_profile(
+        &self,
+        request: LeaseRequest<'_>,
+        name: &str,
+        profile: &crate::HandProfile,
+    ) -> HandsResult<HandLease> {
+        let claim = LeaseClaim {
+            profile: Some(name.to_owned()),
+            lease_id: new_lease_id(),
+            thread_key: request.thread_key.to_owned(),
+            principal: request.principal.to_owned(),
+        };
+        if let Some(hand) = self.store.find_thread_live(request.thread_key).await? {
+            if hand.profile != claim.profile
+                || !hand.belongs_to(request.thread_key, request.principal)
+            {
+                return Err(HandsError::ProfileMismatch);
+            }
+            match hand.state.as_str() {
+                "leased" => {
+                    if let ThreadHand::Lease(lease) =
+                        self.reconcile_thread_hand(hand, &request).await?
+                    {
+                        return Ok(*lease);
+                    }
+                    return Err(HandsError::NotFound);
+                }
+                "ready" => {
+                    if let Some(row) = self.store.claim_ready(&claim).await? {
+                        return self.bind_claimed(row, &claim).await;
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            let id = new_hand_id();
+            let creating = self
+                .store
+                .reserve(&id, &claim, profile, self.config.max_hands)
+                .await?;
+            self.start_hand(creating, Some(profile)).await?;
+        }
+        Err(HandsError::NotReady(format!(
+            "Provisioning {name}. Retry checkout with the same profile in 30 seconds."
+        )))
+    }
+
+    pub async fn thread_profile(&self, thread_key: &str) -> HandsResult<Option<String>> {
+        Ok(self
+            .store
+            .find_thread_live(thread_key)
+            .await?
+            .and_then(|h| h.profile))
+    }
+
     /// Lease a hand to the thread named by the request. A lease belongs to one
     /// `(thread_key, principal)` for the hand's whole life: a checkout from any
     /// turn of the thread returns the thread's live hand and extends it, while
@@ -126,6 +183,7 @@ impl HandPool {
                 return Ok(lease);
             }
             let claim = LeaseClaim {
+                profile: None,
                 lease_id: new_lease_id(),
                 thread_key: request.thread_key.to_owned(),
                 principal: request.principal.to_owned(),
@@ -181,7 +239,10 @@ impl HandPool {
         // Hands still being created count: a slow create is never doubled.
         let pooled = rows
             .iter()
-            .filter(|hand| matches!(hand.state.as_str(), "creating" | "warming" | "ready"))
+            .filter(|hand| {
+                hand.profile.is_none()
+                    && matches!(hand.state.as_str(), "creating" | "warming" | "ready")
+            })
             .count();
         for _ in 0..self.config.pool_size.saturating_sub(pooled).min(room) {
             if let Err(error) = self.create_warming().await {
@@ -201,6 +262,16 @@ impl HandPool {
         self.reconcile_warming(&rows, Some(now - self.config.warming_timeout))
             .await?;
         for hand in &rows {
+            // Never leave an unclaimed, billed machine after the caller goes away.
+            if hand.state != "deleting"
+                && hand.profile.is_some()
+                && (hand.deadline.is_some_and(|end| end <= now)
+                    || (matches!(hand.state.as_str(), "warming" | "ready")
+                        && hand.created_at + time::Duration::minutes(20) < now))
+            {
+                self.retire(hand, &hand.state).await?;
+                continue;
+            }
             match hand.state.as_str() {
                 "creating" if hand.updated_at < now - self.config.warming_timeout => {
                     warn!(hand_id = %hand.id, "deleting a hand stuck creating");
@@ -269,7 +340,9 @@ impl HandPool {
                     self.retire(hand, "warming").await?;
                 }
                 HandObservation::Pending => {
-                    if stuck_before.is_some_and(|before| hand.updated_at < before) {
+                    if hand.profile.is_none()
+                        && stuck_before.is_some_and(|before| hand.updated_at < before)
+                    {
                         warn!(hand_id = %hand.id, "deleting a hand stuck warming");
                         self.retire(hand, "warming").await?;
                     }
@@ -354,6 +427,9 @@ impl HandPool {
             let Some(hand) = self.store.find_thread_live(request.thread_key).await? else {
                 return Ok(None);
             };
+            if hand.profile.is_some() {
+                return Err(HandsError::ProfileMismatch);
+            }
             match self.reconcile_thread_hand(hand, request).await? {
                 ThreadHand::Lease(lease) => return Ok(Some(*lease)),
                 ThreadHand::Free => return Ok(None),
@@ -374,7 +450,16 @@ impl HandPool {
         // row is therefore an orphan, and a row that never learned its proxy
         // id finds the proxy by the hand's label when it is deleted.
         let creating = self.store.insert_creating(&id).await?;
-        let proxy_id = match self.infra.create_hand(&id).await {
+        self.start_hand(creating, None).await
+    }
+
+    async fn start_hand(
+        &self,
+        creating: HandBox,
+        profile: Option<&crate::HandProfile>,
+    ) -> HandsResult<HandBox> {
+        let id = creating.id.clone();
+        let proxy_id = match self.infra.create_hand(&id, profile).await {
             Ok(proxy_id) => proxy_id,
             Err(error) => {
                 self.retire(&creating, "creating").await?;
@@ -600,6 +685,8 @@ mod tests {
         HandBox {
             id: id.to_owned(),
             state: state.to_owned(),
+            profile: None,
+            deadline: None,
             pod_ip: pod_ip.map(ToOwned::to_owned),
             iron_proxy_id: Some(format!("prx_{id}")),
             lease_id: matches!(state, "binding" | "leased").then(|| format!("hls_{id}")),
@@ -622,12 +709,28 @@ mod tests {
                 .hands()
                 .iter()
                 .find(|hand| {
-                    hand.thread_key.as_deref() == Some(thread_key)
-                        && (hand.state == "binding" || hand.state == "leased")
+                    hand.thread_key.as_deref() == Some(thread_key) && hand.state != "deleting"
                 })
                 .cloned())
         }
 
+        async fn reserve(
+            &self,
+            id: &str,
+            claim: &LeaseClaim,
+            profile: &crate::HandProfile,
+            _: usize,
+        ) -> HandsResult<HandBox> {
+            let mut row = hand(id, "creating", None);
+            row.profile = claim.profile.clone();
+            row.thread_key = Some(claim.thread_key.clone());
+            row.principal = Some(claim.principal.clone());
+            row.deadline = Some(
+                OffsetDateTime::now_utc() + time::Duration::seconds(i64::from(profile.max_seconds)),
+            );
+            self.hands().push(row.clone());
+            Ok(row)
+        }
         async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
             let mut hand = hand(id, "creating", None);
             hand.iron_proxy_id = None;
@@ -664,7 +767,12 @@ mod tests {
             }) {
                 return Err(HandsError::ThreadBusy);
             }
-            let Some(hand) = hands.iter_mut().find(|hand| hand.state == "ready") else {
+            let Some(hand) = hands.iter_mut().find(|hand| {
+                hand.state == "ready"
+                    && hand.profile == claim.profile
+                    && (hand.profile.is_none()
+                        || hand.belongs_to(&claim.thread_key, &claim.principal))
+            }) else {
                 return Ok(None);
             };
             hand.state = "binding".to_owned();
@@ -787,7 +895,11 @@ mod tests {
 
     #[async_trait]
     impl HandInfra for FakeInfra {
-        async fn create_hand(&self, id: &str) -> HandsResult<String> {
+        async fn create_hand(
+            &self,
+            id: &str,
+            _: Option<&crate::HandProfile>,
+        ) -> HandsResult<String> {
             self.state().proxies.push(id.to_owned());
             Ok(format!("prx_{id}"))
         }
@@ -899,6 +1011,45 @@ mod tests {
             thread_key: thread,
             principal,
         }
+    }
+
+    #[tokio::test]
+    async fn profile_retries_reserve_once_and_reuse_only_the_callers_pod() {
+        let pool = pool(FakeStore::with_ready(1), FakeInfra::default(), 10);
+        let spec = crate::profile::example();
+        let req = || request("thread:a", "prn_channel");
+        for _ in 0..2 {
+            assert!(matches!(
+                pool.lease_profile(req(), "perf", &spec).await,
+                Err(HandsError::NotReady(_))
+            ));
+        }
+        assert_eq!(pool.store_hands().len(), 2);
+        assert!(matches!(
+            pool.lease(req()).await,
+            Err(HandsError::ProfileMismatch)
+        ));
+        assert!(matches!(
+            pool.lease_profile(request("thread:a", "prn_other"), "perf", &spec)
+                .await,
+            Err(HandsError::ProfileMismatch)
+        ));
+        pool.replenish_once().await.unwrap();
+        let lease = pool.lease_profile(req(), "perf", &spec).await.unwrap();
+        assert_eq!(
+            pool.lease_profile(req(), "perf", &spec)
+                .await
+                .unwrap()
+                .lease_id,
+            lease.lease_id
+        );
+        assert_ne!(
+            pool.lease(request("thread:b", "prn_channel"))
+                .await
+                .unwrap()
+                .hand_id,
+            lease.hand_id
+        );
     }
 
     #[tokio::test]

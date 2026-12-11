@@ -188,11 +188,8 @@ async fn submit(
     let llm_token = verified_llm_token(&state, &thread_key, request.llm_token.as_deref());
     let upstream_token =
         verified_upstream_token(&state, &thread_key, request.upstream_token.as_deref());
-    let hand_upstream_token = verified_hand_upstream_token(
-        &state,
-        &thread_key,
-        request.hand_upstream_token.as_deref(),
-    );
+    let hand_upstream_token =
+        verified_hand_upstream_token(&state, &thread_key, request.hand_upstream_token.as_deref());
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -525,8 +522,8 @@ mod tests {
     use super::*;
     use crate::{codemode::tests::keys, worker};
     use centaur_codemode_protocol::token::{
-        HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
-        UPSTREAM_AUDIENCE,
+        HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant,
+        TurnTokenSigner, UPSTREAM_AUDIENCE,
     };
 
     struct Brain {
@@ -1630,6 +1627,9 @@ mod tests {
             headers: HeaderMap,
             Json(_body): Json<Value>,
         ) -> impl IntoResponse {
+            if headers["x-centaur-thread"] == "builder:task:astra" {
+                assert_eq!(_body["model"], "gpt-6.3-astra");
+            }
             record(&headers, "/responses", &captured).await;
             let usage = json!({
                 "input_tokens": 1, "input_tokens_details": {"cached_tokens": 0},
@@ -1710,6 +1710,7 @@ mod tests {
 
         for (thread, model, requester, expected_path, expected_reply) in [
             ("slipway:task:oai", "luna", None, "/responses", "ok-oai"),
+            ("builder:task:astra", "astra", None, "/responses", "ok-oai"),
             (
                 "slipway:task:claude",
                 "claude-haiku-5-5",

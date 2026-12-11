@@ -338,6 +338,8 @@ codemode:
 # Hands: Linux boxes nanocode conversations check out and drive from Code Mode
 # cells. Off by default. See services/hand/README.md.
 hands:
+  # Optional role-gated, cold-only machine profiles. See reference/configuration.
+  profiles: {}
   enabled: false
   image:
     repository: centaur-hand

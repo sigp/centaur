@@ -55,6 +55,7 @@ const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.
 /// The `[Hands]` section of a thread's instructions when hands are on.
 pub const INSTRUCTIONS: &str = r#"[Hands]
 |For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, `gh`, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
+|Only when instructed to use a specific machine profile, pass its name as profile on first checkout. Provisioning may take minutes. If it is pending, retry the same checkout after 30 seconds. Never fall back to a smaller machine for benchmarks.
 |Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
 |- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
@@ -195,8 +196,12 @@ impl ThreadHands {
         Some(target)
     }
 
-    async fn checkout(&self, token: &HandsToken) -> Result<String, String> {
-        let lease = self.lease(&token.token).await?;
+    async fn checkout(
+        &self,
+        token: &HandsToken,
+        profile: Option<String>,
+    ) -> Result<String, String> {
+        let lease = self.lease(&token.token, profile).await?;
         if lease.principal != token.principal {
             warn!(
                 thread_key = %self.thread_key,
@@ -231,14 +236,14 @@ impl ThreadHands {
         Ok(checkout_text(&lease))
     }
 
-    async fn lease(&self, bearer: &str) -> Result<Lease, String> {
+    async fn lease(&self, bearer: &str, profile: Option<String>) -> Result<Lease, String> {
         let url = format!("{}{LEASES_PATH}", self.hands.base_url);
         match http::post_json(
             &self.hands.client,
             &SERVICE,
             &url,
             bearer,
-            &json!({}),
+            &profile.map_or_else(|| json!({}), |name| json!({"profile":name})),
             LEASE_TIMEOUT,
             None,
         )
@@ -321,7 +326,7 @@ impl Tool for CheckoutTool {
         ToolDefinition::function(
             CHECKOUT,
             "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            json!({ "type": "object", "properties": {"profile":{"type":"string","description":"Optional operator-defined machine profile. Omit for a normal hand."}}, "additionalProperties": false }),
         )
     }
 
@@ -338,12 +343,17 @@ impl Tool for CheckoutTool {
         Box::pin(async move {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct Args {}
-            if let Err(error) = input.decode_json::<Args>() {
-                return Ok(ToolOutput::error(format!(
-                    "Invalid arguments for {CHECKOUT}: {error}"
-                )));
+            struct Args {
+                profile: Option<String>,
             }
+            let args = match input.decode_json::<Args>() {
+                Ok(args) => args,
+                Err(error) => {
+                    return Ok(ToolOutput::error(format!(
+                        "Invalid arguments for {CHECKOUT}: {error}"
+                    )));
+                }
+            };
             let token = match self.thread.log.running().await {
                 Ok(Some(running)) => running.hands_token,
                 Ok(None) => None,
@@ -364,7 +374,7 @@ impl Tool for CheckoutTool {
                 .thread
                 .hands
                 .runtime
-                .spawn(async move { thread.checkout(&token).await });
+                .spawn(async move { thread.checkout(&token, args.profile).await });
             Ok(match AbortOnDrop(task).await {
                 Ok(Ok(text)) => ToolOutput::text(text),
                 Ok(Err(message)) => ToolOutput::error(message),
@@ -503,7 +513,7 @@ pub(crate) mod tests {
             "nothing before checkout"
         );
 
-        let text = thread.checkout(&token).await.unwrap();
+        let text = thread.checkout(&token, None).await.unwrap();
         assert!(
             text.contains("hnd_1") && text.contains("exec_command"),
             "{text}"
@@ -531,7 +541,7 @@ pub(crate) mod tests {
         let seen = Seen::default();
         let thread = thread(lease_json("prn_other"), 200, &seen).await;
         let token = hands_token("prn_a", now_secs() + 600);
-        assert!(thread.checkout(&token).await.is_err());
+        assert!(thread.checkout(&token, None).await.is_err());
         let other = hands_token("prn_other", now_secs() + 600);
         assert!(thread.target_for(Some(&other)).is_none(), "nothing cached");
     }
@@ -555,7 +565,7 @@ pub(crate) mod tests {
             touch_interval: Duration::from_millis(50),
         });
         let token = hands_token("prn_a", now_secs() + 600);
-        thread.checkout(&token).await.unwrap();
+        thread.checkout(&token, None).await.unwrap();
         let touches = || {
             seen.lock()
                 .unwrap()

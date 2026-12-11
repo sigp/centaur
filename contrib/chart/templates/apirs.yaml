@@ -429,6 +429,8 @@ spec:
               value: "true"
             - name: CENTAUR_HANDS_IMAGE
               value: {{ printf "%s:%s" .Values.hands.image.repository .Values.hands.image.tag | quote }}
+            - name: CENTAUR_HANDS_PROFILES
+              value: {{ .Values.hands.profiles | default dict | toJson | quote }}
             - name: CENTAUR_HANDS_POOL_SIZE
               value: {{ .Values.hands.poolSize | quote }}
             - name: CENTAUR_HANDS_RESOURCES

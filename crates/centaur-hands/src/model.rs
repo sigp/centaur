@@ -9,6 +9,8 @@ use uuid::Uuid;
 pub struct HandBox {
     pub id: String,
     pub state: String,
+    pub profile: Option<String>,
+    pub deadline: Option<OffsetDateTime>,
     pub pod_ip: Option<String>,
     pub iron_proxy_id: Option<String>,
     pub lease_id: Option<String>,
@@ -42,6 +44,7 @@ pub struct LeaseRequest<'a> {
 /// The transition that turns a ready or freshly-created hand into a lease.
 #[derive(Clone, Debug)]
 pub struct LeaseClaim {
+    pub profile: Option<String>,
     pub lease_id: String,
     pub thread_key: String,
     pub principal: String,

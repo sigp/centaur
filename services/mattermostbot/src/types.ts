@@ -221,6 +221,8 @@ export type MattermostbotOptions = {
    * Workflow names allowed by the Mattermost slash command `run` subcommand.
    */
   slashWorkflows?: readonly string[];
+  /** Direct mentions mapped to fixed workflow names per channel. */
+  workflowCommands?: readonly { channel: string; command: string; workflow: string }[];
   /**
    * Whether one-to-one Mattermost direct messages are accepted. Group
    * messages remain denied. Defaults to false.
@@ -253,6 +255,7 @@ export type MattermostAdapterWithHealth = MattermostAdapter & {
 };
 
 export type MattermostbotThreadState = {
+  workflowCommand?: { command: string; runId: string; userId: string };
   activeExecution?: boolean;
   /**
    * Epoch ms when `activeExecution` was last (re)confirmed; the flag is ignored
