@@ -22,6 +22,8 @@ pub enum HandsError {
     /// for that hand rather than touching it.
     #[error("another checkout is claiming a hand for this thread")]
     ThreadBusy,
+    #[error("Provisioning the requested Hand. Retry checkout with the same profile in 30 seconds.")]
+    Provisioning,
     #[error("the profile has exhausted its daily start budget")]
     Budget,
     #[error("hand profile does not match this thread")]

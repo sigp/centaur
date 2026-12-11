@@ -159,9 +159,7 @@ impl HandPool {
                 .await?;
             self.start_hand(creating, Some(profile)).await?;
         }
-        Err(HandsError::NotReady(format!(
-            "Provisioning {name}. Retry checkout with the same profile in 30 seconds."
-        )))
+        Err(HandsError::Provisioning)
     }
 
     pub async fn thread_profile(&self, thread_key: &str) -> HandsResult<Option<String>> {
@@ -1021,7 +1019,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 pool.lease_profile(req(), "perf", &spec).await,
-                Err(HandsError::NotReady(_))
+                Err(HandsError::Provisioning)
             ));
         }
         assert_eq!(pool.store_hands().len(), 2);

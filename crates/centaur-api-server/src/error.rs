@@ -14,6 +14,10 @@ use thiserror::Error;
 pub enum ApiError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("Provisioning the requested Hand. Retry checkout with the same profile in 30 seconds.")]
+    HandProvisioning,
+    #[error("Daily Hand profile start budget exhausted.")]
+    HandBudget,
     #[error("{0}")]
     Unauthorized(String),
     #[error("{0}")]
@@ -49,9 +53,8 @@ impl From<centaur_hands::HandsError> for ApiError {
         match error {
             centaur_hands::HandsError::Store(error) => Self::Sqlx(error),
             centaur_hands::HandsError::NotFound => Self::NotFound("no such hand lease".to_owned()),
-            centaur_hands::HandsError::Budget => {
-                Self::Forbidden("daily hand profile budget exhausted".into())
-            }
+            centaur_hands::HandsError::Provisioning => Self::HandProvisioning,
+            centaur_hands::HandsError::Budget => Self::HandBudget,
             centaur_hands::HandsError::ProfileMismatch => Self::BadRequest(
                 "this thread already has a different Hand, start a new thread".into(),
             ),
@@ -77,6 +80,8 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::HandProvisioning => StatusCode::CONFLICT,
+            Self::HandBudget => StatusCode::TOO_MANY_REQUESTS,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) | Self::BotAccessDenied(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
@@ -259,5 +264,41 @@ mod tests {
         assert_eq!(body["code"], json!("principal_conflict"));
         assert_eq!(body["existing_principal"], json!("prn_finance"));
         assert_eq!(body["requested_principal"], json!("prn_support"));
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn cold_checkout_exposes_only_safe_admission_outcomes() {
+        use centaur_hands::HandsError;
+        for (err, status, message) in [
+            (
+                HandsError::Provisioning,
+                StatusCode::CONFLICT,
+                "Provisioning",
+            ),
+            (
+                HandsError::Budget,
+                StatusCode::TOO_MANY_REQUESTS,
+                "budget exhausted",
+            ),
+            (
+                HandsError::NotReady("private details".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "internal server error",
+            ),
+        ] {
+            let response = ApiError::from(err).into_response();
+            assert_eq!(response.status(), status);
+            let body =
+                String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
+                    .unwrap();
+            assert!(body.contains(message));
+            assert!(!body.contains("private details"));
+        }
     }
 }
