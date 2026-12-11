@@ -23,7 +23,7 @@ use centaur_hands::{
 };
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
-    SessionRegistrar, register_role_and_prune,
+    SecretInput, SessionRegistrar, register_role_and_prune, secret_inputs_from_fragment,
 };
 use centaur_iron_proxy::{
     ProxyFragment, SourceKind, SourcePolicy, bedrock_enabled, custom_provider_auth_fragments,
@@ -1523,6 +1523,7 @@ impl SandboxArgs {
             for (spec, fragment) in &roles {
                 register_role_with_retry(&client, spec, fragment, &policy).await?;
             }
+            prune_removed_header_grant_secrets(&client, &roles, &policy).await?;
         } else {
             let spec = RoleSpec::infra();
             client
@@ -2247,6 +2248,36 @@ async fn register_role_with_retry(
         }
     }
     unreachable!("iron-control registration retry loop always returns");
+}
+
+/// Delete the header-grant secrets earlier startups registered that this
+/// config no longer declares, so a removed grant stops reaching its role.
+/// Runs only after every configured role registered; the keep set is every
+/// static secret just registered, computed with the registration translation.
+async fn prune_removed_header_grant_secrets(
+    client: &IronControlClient,
+    roles: &[(RoleSpec, ProxyFragment)],
+    policy: &SourcePolicy,
+) -> Result<(), ServerError> {
+    let mut keep = BTreeSet::new();
+    for (spec, fragment) in roles {
+        for input in secret_inputs_from_fragment(&spec.foreign_id, fragment, policy)
+            .map_err(RegisterError::from)?
+        {
+            if let SecretInput::Static(input) = input {
+                keep.insert(input.foreign_id);
+            }
+        }
+    }
+    for pruned in client.prune_stale_header_grant_secrets(&keep).await? {
+        info!(
+            secret_id = pruned.id,
+            role = %pruned.role,
+            host = %pruned.host,
+            "deleted header grant secret no longer in CENTAUR_INFRA_HEADER_GRANTS"
+        );
+    }
+    Ok(())
 }
 
 fn should_retry_iron_control_register(error: &RegisterError) -> bool {

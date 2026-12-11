@@ -4,14 +4,18 @@
 //! Without `CONSOLE_DB_TEST_DATABASE_URL` it skips locally and fails in CI,
 //! matching the rest of the Console database tests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 
 use centaur_iron_control::{
     AwsAuthSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput, GrantSecret, Grantee,
     IdentityInput, IronControlClient, IronControlError, OAuthTokenSecretInput, PgDsnSecretInput,
-    PrincipalInput, ReplaceConfig, RequestRule, SecretSource, SessionRegistrar,
-    SlackChannelPermissionInput, StaticSecretInput,
+    PrincipalInput, ReplaceConfig, RequestRule, RoleSpec, SecretInput, SecretSource,
+    SessionRegistrar, SlackChannelPermissionInput, StaticSecretInput, register_role,
+    secret_inputs_from_fragment,
+};
+use centaur_iron_proxy::{
+    ProxyFragment, SourcePolicy, infra_header_grant_fragments, parse_infra_header_grants,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -776,4 +780,197 @@ async fn preapproved_slack_principal_ignores_mattermost_email_metadata() {
 
     let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
     assert!(labels.get("email").is_none());
+}
+
+/// Register `grants_json` the way api-rs startup does (one role per fragment
+/// set), then prune with the keep set api-rs computes from the same inputs.
+async fn register_header_grants(
+    client: &IronControlClient,
+    roles: &[(&str, &str)],
+    scope: &str,
+) -> Vec<centaur_iron_control::PrunedHeaderGrantSecret> {
+    let policy = SourcePolicy::env();
+    let mut keep = BTreeSet::new();
+    for (role, grants_json) in roles {
+        let grants = parse_infra_header_grants(grants_json).unwrap();
+        let mut fragment = ProxyFragment::default();
+        for part in infra_header_grant_fragments(&grants).unwrap() {
+            fragment.transforms.extend(part.transforms);
+        }
+        let spec = RoleSpec {
+            foreign_id: (*role).to_owned(),
+            name: (*role).to_owned(),
+        };
+        register_role(client, &spec, &fragment, &policy)
+            .await
+            .expect("register header grants");
+        for input in secret_inputs_from_fragment(role, &fragment, &policy).unwrap() {
+            if let SecretInput::Static(input) = input {
+                keep.insert(input.foreign_id);
+            }
+        }
+    }
+    client
+        .prune_stale_header_grant_secrets(&keep)
+        .await
+        .expect("prune header grant secrets")
+        .into_iter()
+        .filter(|pruned| pruned.role.ends_with(scope))
+        .collect()
+}
+
+async fn static_secret_grant_count(pool: &PgPool, foreign_id: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM grants g WHERE g.static_secret_id = s.id) \
+         FROM static_secrets s WHERE s.foreign_id = $1",
+    )
+    .bind(foreign_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn startup_prunes_header_grant_secrets_the_config_dropped() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let unique = unique();
+    let client = IronControlClient::new(pool.clone());
+    let role = format!("prune-role-{unique}");
+    let other_role = format!("prune-other-{unique}");
+    let grant = |id: &str, role: Option<&str>| {
+        let role = role.map_or(String::new(), |role| format!(r#","role":"{role}""#));
+        format!(
+            r#"{{"id":"{id}-{unique}","host":"{id}.example.com","header":"Authorization","valueEnv":"UNSET_{}"{role}}}"#,
+            unique.to_uppercase()
+        )
+    };
+    let foreign_id = |role: &str, id: &str| format!("{role}-infra-header-{id}-{unique}");
+
+    // Hand-made secrets: one with an unrelated name, one whose name starts
+    // `INFRA_HEADER_` but that carries no managed label.
+    let hand_made = format!("github-token-builder-{unique}");
+    client
+        .upsert_static_secret(&StaticSecretInput {
+            foreign_id: hand_made.clone(),
+            name: "GITHUB_TOKEN".to_owned(),
+            description: None,
+            labels: BTreeMap::new(),
+            inject_config: Some(centaur_iron_control::InjectConfig {
+                header: Some("Authorization".to_owned()),
+                query_param: None,
+                formatter: None,
+            }),
+            replace_config: None,
+            source: SecretSource::env("HAND_MADE_UNSET"),
+            rules: vec![RequestRule::host("api.github.com")],
+        })
+        .await
+        .unwrap();
+    let lookalike = foreign_id(&role, &format!("lookalike-{unique}"));
+    client
+        .upsert_static_secret(&StaticSecretInput {
+            foreign_id: lookalike.clone(),
+            name: format!("INFRA_HEADER_lookalike-{unique}-{unique}"),
+            description: None,
+            labels: BTreeMap::new(),
+            inject_config: Some(centaur_iron_control::InjectConfig {
+                header: Some("Authorization".to_owned()),
+                query_param: None,
+                formatter: None,
+            }),
+            replace_config: None,
+            source: SecretSource::env("HAND_MADE_UNSET"),
+            rules: vec![RequestRule::host("lookalike.example.com")],
+        })
+        .await
+        .unwrap();
+
+    // First startup: three entries, one of which will change role.
+    let pruned = register_header_grants(
+        &client,
+        &[(
+            &role,
+            &format!(
+                "[{},{},{}]",
+                grant("kept", None),
+                grant("dropped", None),
+                grant("moved", None)
+            ),
+        )],
+        &unique,
+    )
+    .await;
+    assert!(
+        pruned.is_empty(),
+        "nothing is stale on the first startup: {pruned:?}"
+    );
+    let kept = foreign_id(&role, "kept");
+    let dropped = foreign_id(&role, "dropped");
+    let moved_old = foreign_id(&role, "moved");
+    for id in [&kept, &dropped, &moved_old] {
+        assert_eq!(static_secret_grant_count(&pool, id).await, Some(1));
+    }
+
+    // Second startup: `dropped` is gone and `moved` now lives on another role.
+    let pruned = register_header_grants(
+        &client,
+        &[
+            (&role, &format!("[{}]", grant("kept", None))),
+            (&other_role, &format!("[{}]", grant("moved", None))),
+        ],
+        &unique,
+    )
+    .await;
+    let mut pruned_hosts: Vec<_> = pruned
+        .iter()
+        .map(|pruned| (pruned.role.clone(), pruned.host.clone()))
+        .collect();
+    pruned_hosts.sort();
+    let mut expected = vec![
+        (role.clone(), "dropped.example.com".to_owned()),
+        (role.clone(), "moved.example.com".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(pruned_hosts, expected);
+
+    assert_eq!(static_secret_grant_count(&pool, &dropped).await, None);
+    assert_eq!(static_secret_grant_count(&pool, &moved_old).await, None);
+    assert_eq!(static_secret_grant_count(&pool, &kept).await, Some(1));
+    assert_eq!(
+        static_secret_grant_count(&pool, &foreign_id(&other_role, "moved")).await,
+        Some(1)
+    );
+    assert_eq!(static_secret_grant_count(&pool, &hand_made).await, Some(0));
+    assert_eq!(static_secret_grant_count(&pool, &lookalike).await, Some(0));
+
+    // A repeat run (second replica) finds nothing left to delete.
+    let pruned = register_header_grants(
+        &client,
+        &[
+            (&role, &format!("[{}]", grant("kept", None))),
+            (&other_role, &format!("[{}]", grant("moved", None))),
+        ],
+        &unique,
+    )
+    .await;
+    assert!(pruned.is_empty());
+
+    // Clean up the rows this test made.
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM static_secrets WHERE foreign_id LIKE $1")
+            .bind(format!("%{unique}"))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    for id in ids {
+        centaur_console_db::areas::secrets::delete_secret(
+            &pool,
+            centaur_console_db::areas::secrets::SecretKind::Static,
+            id,
+        )
+        .await
+        .unwrap();
+    }
 }

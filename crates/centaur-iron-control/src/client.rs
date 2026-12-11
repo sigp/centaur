@@ -23,7 +23,8 @@ use centaur_console_db::areas::principals::{
 };
 use centaur_console_db::areas::secrets::{
     AwsAuthRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload, SecretKind, SecretRow,
-    WriteDocument, WriteOptions, WriteTarget, write_secret as db_write_secret,
+    WriteDocument, WriteError, WriteOptions, WriteTarget, delete_secret as db_delete_secret,
+    write_secret as db_write_secret,
 };
 use centaur_console_db::{find_principal, find_principal_by_foreign_id};
 use serde::Serialize;
@@ -40,12 +41,21 @@ use crate::models::{
     StaticSecretInput,
 };
 use crate::registry::RoleSecretWriter;
+use crate::util::{MANAGED_LABEL_KEY, MANAGED_LABEL_VALUE, slugify};
 
 const PRINCIPAL_OID_PREFIX: &str = "prn_";
 const ROLE_OID_PREFIX: &str = "role_";
 const PROXY_OID_PREFIX: &str = "prx_";
 const TOKEN_PREFIX: &str = "iprx_";
 const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
+
+/// A header-grant secret [`IronControlClient::prune_stale_header_grant_secrets`] deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrunedHeaderGrantSecret {
+    pub id: i64,
+    pub role: String,
+    pub host: String,
+}
 
 /// Registers Centaur's Console model directly through the Console database.
 #[derive(Clone, Debug)]
@@ -369,6 +379,75 @@ impl IronControlClient {
             }
         }
         Ok(removed)
+    }
+
+    /// Delete the static secrets api-rs registered for infra header grants
+    /// (`INFRA_HEADER_<id>`) whose foreign id is not in ``keep_foreign_ids``,
+    /// together with their grants. Returns one entry per secret deleted.
+    ///
+    /// A secret counts as api-rs's own only when all of these hold, matching
+    /// what registration writes: the `managed-by: centaur` label, a name
+    /// starting `INFRA_HEADER_`, and a foreign id of exactly `<role>-<slug of name>`. A secret an admin made by hand lacks
+    /// the label or the foreign-id shape. A secret already deleted by another
+    /// replica is skipped.
+    pub async fn prune_stale_header_grant_secrets(
+        &self,
+        keep_foreign_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<PrunedHeaderGrantSecret>> {
+        let in_process = |operation: &'static str| {
+            move |error: sqlx::Error| IronControlError::InProcess {
+                operation,
+                message: error.to_string(),
+            }
+        };
+        let candidates: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT s.id, s.name, s.foreign_id FROM static_secrets s \
+             WHERE s.name LIKE 'INFRA\\_HEADER\\_%' \
+               AND s.foreign_id IS NOT NULL \
+               AND s.labels ->> $1 = $2 \
+             ORDER BY s.id",
+        )
+        .bind(MANAGED_LABEL_KEY)
+        .bind(MANAGED_LABEL_VALUE)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(in_process("list header grant secrets"))?;
+
+        let mut pruned = Vec::new();
+        for (id, name, foreign_id) in candidates {
+            if keep_foreign_ids.contains(&foreign_id) {
+                continue;
+            }
+            let Some(role) = foreign_id
+                .strip_suffix(&format!("-{}", slugify(&name)))
+                .filter(|role| !role.is_empty())
+            else {
+                continue;
+            };
+            let hosts: Vec<String> = sqlx::query_scalar(
+                "SELECT host FROM request_rules \
+                 WHERE static_secret_id = $1 AND host IS NOT NULL ORDER BY position, id",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(in_process("list header grant secret hosts"))?;
+            match db_delete_secret(&self.pool, SecretKind::Static, id).await {
+                Ok(()) => pruned.push(PrunedHeaderGrantSecret {
+                    id,
+                    role: role.to_owned(),
+                    host: hosts.join(","),
+                }),
+                Err(WriteError::NotFound(_)) => {}
+                Err(error) => {
+                    return Err(IronControlError::InProcess {
+                        operation: "delete stale header grant secret",
+                        message: format!("{error:?}"),
+                    });
+                }
+            }
+        }
+        Ok(pruned)
     }
 
     // ----- proxies ---------------------------------------------------------

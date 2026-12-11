@@ -15,7 +15,7 @@ mod registry;
 mod session;
 mod util;
 
-pub use client::IronControlClient;
+pub use client::{IronControlClient, PrunedHeaderGrantSecret};
 pub use error::{IronControlError, Result};
 pub use models::{
     AwsAuthSecretInput, BrokerCredentialInput, BrokerCredentialRecord, DataEnvelope,
