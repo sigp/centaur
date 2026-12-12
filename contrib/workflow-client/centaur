@@ -1,0 +1,255 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["websocket-client==1.9.0"]
+# ///
+"""Connect to an existing workflow Hand through the staff gateway."""
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+import websocket
+
+RUN = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+HAND = re.compile(r"hnd_[0-9a-f]{12}")
+CONFIG = Path.home() / ".config/centaur/workflow-origin"
+
+
+def safe(text):
+    """Job output is untrusted. Only an explicit PTY can send terminal controls."""
+    return "".join(c for c in str(text) if c.isprintable() or c in "\n\t")
+
+
+def access(origin):
+    def token():
+        result = subprocess.run(
+            ["cloudflared", "access", "token", "--app", origin],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if result.returncode == 0 and re.fullmatch(
+            r"[\w-]+\.[\w-]+\.[\w-]+", result.stdout.strip()
+        ):
+            return result.stdout.strip()
+
+    jwt = token()
+    if not jwt:
+        print("Sign in to Centaur in your browser.", file=sys.stderr)
+        subprocess.run(
+            ["cloudflared", "access", "login", "--quiet", "--app", origin],
+            stdout=subprocess.DEVNULL,
+            timeout=180,
+            check=True,
+        )
+        jwt = token()
+    if not jwt:
+        raise ValueError("Access sign-in did not complete.")
+    return "CF_Authorization=" + jwt
+
+
+class Gateway:
+    def __init__(self):
+        origin = CONFIG.read_text().strip()
+        if not re.fullmatch(r"https://[a-z0-9.-]+", origin):
+            raise ValueError(
+                "Configure the HTTPS origin with the workflow client installer."
+            )
+        self.origin = origin
+        self.host = origin.removeprefix("https://")
+        self.cookie = access(origin)
+
+    def get(self, path=""):
+        conn = http.client.HTTPSConnection(self.host, timeout=20)
+        try:
+            conn.request("GET", "/api/runs" + path, headers={"Cookie": self.cookie})
+            response = conn.getresponse()
+            if response.status != 200:
+                if response.status in (401, 403, 302):
+                    raise ValueError(
+                        "Access denied. Sign in again with cloudflared access login "
+                        + self.origin
+                    )
+                raise ValueError(f"Run or Hand unavailable (HTTP {response.status}).")
+            return json.load(response)
+        finally:
+            conn.close()
+
+    def open(self, run, hand):
+        socket = websocket.create_connection(
+            f"wss://{self.host}/api/runs/{run}/pty/{hand}",
+            cookie=self.cookie,
+            origin=self.origin,
+            redirect_limit=0,
+            timeout=20,
+        )
+        if socket.status != 101:
+            socket.close()
+            raise ValueError(
+                "The gateway refused this terminal. Sign in again or check the run."
+            )
+        socket.settimeout(None)
+        return socket
+
+
+def interact(socket):
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    resized = True
+
+    def mark_resize(*_):
+        nonlocal resized
+        resized = True
+
+    def finish(*_):
+        raise SystemExit(0)
+
+    terminate = signal.signal(signal.SIGTERM, finish)
+    previous = signal.signal(signal.SIGWINCH, mark_resize)
+    print(
+        "Connected to a shared workspace. Ctrl+] detaches without stopping the run.",
+        flush=True,
+    )
+    try:
+        tty.setraw(fd)
+        while True:
+            if resized:
+                resized = False
+                cols, rows = os.get_terminal_size(fd)
+                socket.send(json.dumps({"type": "resize", "cols": cols, "rows": rows}))
+            ready = select.select([fd, socket.sock], [], [], 0.25)[0]
+            if fd in ready:
+                data = os.read(fd, 16384)
+                if not data or b"\x1d" in data:
+                    return
+                socket.send_binary(data)
+            if socket.sock in ready or socket.sock.pending():
+                code, data = socket.recv_data(control_frame=True)
+                if code == websocket.ABNF.OPCODE_CLOSE:
+                    return
+                if code == websocket.ABNF.OPCODE_BINARY:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+    finally:
+        # A detached terminal may no longer have a reader for queued output.
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGWINCH, previous)
+        socket.close(timeout=1)
+
+
+def choose(gateway, run_id=None, expected=None):
+    if run_id:
+        if not RUN.fullmatch(run_id):
+            raise ValueError("Expected a workflow run UUID.")
+        item = gateway.get("/" + run_id)["run"]
+    else:
+        available = [r for r in gateway.get()["runs"] if r["attachable"]]
+        if not available:
+            raise ValueError("No running Hands for your account. " + gateway.origin)
+        for i, run in enumerate(available, 1):
+            print(f"{i:2}   " + describe(run))
+        choice = input("Connect to Hand [number, Enter to cancel] ").strip()
+        if not choice:
+            raise SystemExit(0)
+        if not choice.isdecimal() or not 1 <= int(choice) <= len(available):
+            raise ValueError("Invalid selection.")
+        item = available[int(choice) - 1]
+    hand = item.get("hand") or ""
+    if (
+        not item["owner"]
+        or not item["attachable"]
+        or not HAND.fullmatch(hand)
+        or not RUN.fullmatch(item["run_id"])
+        or (run_id and item["run_id"] != run_id)
+        or (expected and hand != expected)
+    ):
+        raise ValueError(
+            "The original Hand is unavailable or you did not start this run."
+        )
+    return item["run_id"], hand
+
+
+def describe(run):
+    minutes = int(run.get("elapsed_seconds") or 0) // 60
+    return safe(
+        f"{run['command']:<13} {run['hand'] or 'pending':<17} {minutes:4d}m  "
+        f"{run['state']:<10} {run['run_id']}"
+    )
+
+
+def logs(gateway, run, hand, follow):
+    previous = ""
+    while True:
+        output = safe(gateway.get(f"/{run}/output/{hand}")["output"])
+        if not output and not follow:
+            print("No background job output observed yet.")
+        if output != previous:
+            if previous and not output.startswith(previous):
+                print(
+                    "\n[The job output buffer rolled over. Showing the latest snapshot.]"
+                )
+            print(output.removeprefix(previous), end="", flush=True)
+            previous = output
+        if not follow:
+            return
+        time.sleep(10)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(required=True, dest="command")
+    sub.add_parser("hands", help="List your active workflows")
+    attach = sub.add_parser("attach", help="Open a shell on an existing Hand")
+    attach.add_argument("run", nargs="?")
+    attach.add_argument("--hand", help="Refuse any other Hand")
+    tail = sub.add_parser("logs", help="Show the last observed background job output")
+    tail.add_argument("run")
+    tail.add_argument("--follow", "-f", action="store_true")
+    args = parser.parse_args()
+    if args.command == "attach" and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        parser.error("A terminal is required.")
+    gateway = Gateway()
+    if args.command == "hands":
+        rows = [
+            describe(r) for r in gateway.get()["runs"] if r["owner"] and not r["ended"]
+        ]
+        print(
+            "\n".join(rows) or "No active workflows for your account. " + gateway.origin
+        )
+    elif args.command == "logs":
+        logs(gateway, *choose(gateway, args.run), args.follow)
+    else:
+        interact(gateway.open(*choose(gateway, args.run, args.hand)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit(130)
+    except (
+        KeyError,
+        OSError,
+        subprocess.SubprocessError,
+        websocket.WebSocketException,
+        http.client.HTTPException,
+        ValueError,
+    ) as error:
+        # HTTP and WebSocket exception strings can include headers or response bodies.
+        sys.exit(
+            str(error)
+            if type(error) is ValueError
+            else "Connection failed. Check Access and the run."
+        )
