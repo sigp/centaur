@@ -196,6 +196,10 @@ impl SessionRegistrar {
         self.client.get_principal(principal).await
     }
 
+    pub async fn get_tool_principal(&self, principal: &str) -> Result<(Principal, Vec<String>)> {
+        self.client.get_tool_principal(principal).await
+    }
+
     /// Preapproved admission reuses an existing principal without a
     /// create-capable upsert, which would leave a Mattermost DM principal an
     /// admin created without its owner's verified email. Write just that one

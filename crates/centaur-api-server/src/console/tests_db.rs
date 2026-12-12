@@ -1836,7 +1836,10 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             Ok(None)
         }
 
-        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+        async fn get_tool_principal(
+            &self,
+            principal: &str,
+        ) -> Result<(Principal, Vec<String>), IronControlError> {
             Err(IronControlError::NotFound {
                 resource: "test principal",
                 ident: principal.to_owned(),

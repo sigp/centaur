@@ -160,6 +160,27 @@ impl IronControlClient {
         principal_from_db(row)
     }
 
+    /// Load restrictions from assigned Console roles on each tool request.
+    /// Principal labels and request metadata cannot set or override these.
+    pub async fn get_tool_principal(&self, ident: &str) -> Result<(Principal, Vec<String>)> {
+        let row = find_principal_ident(&self.pool, ident)
+            .await?
+            .ok_or_else(|| not_found("principal", ident))?;
+        let roles = centaur_console_db::areas::principals::principal_roles(&self.pool, row.id)
+            .await
+            .map_err(|error| principal_error("read tool roles", error))?;
+        let mut lists = Vec::new();
+        for role in roles {
+            if let Some(value) = role.labels.get("centaur.tool_allowlist") {
+                let list = value.as_str().ok_or_else(|| {
+                    invalid_data("role centaur.tool_allowlist must be a string".to_owned())
+                })?;
+                lists.push(list.to_owned());
+            }
+        }
+        Ok((principal_from_db(row)?, lists))
+    }
+
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
         let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)

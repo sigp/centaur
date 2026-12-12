@@ -168,6 +168,24 @@ access on the next request. Sandbox secret writes keep their restriction: no
 `control_plane`/`token_broker` sources, no editing OAuth-backed secrets, and no
 secret deletes.
 
+### Limiting connectors by role
+
+A Console administrator can set the role label `centaur.tool_allowlist` to
+a comma-separated list of connector names, for example `github` or
+`github,fetch`. Only assigned **role** labels count. A role without the
+label adds no restriction. The label applies to the whole connector.
+Credential grants and upstream permissions still control individual requests.
+
+api-rs reads roles before issuing a new Code Mode turn token and on MCP tool
+requests. It intersects the deployment allowlist and all role lists on the
+primary and fallback principals. Blocked connectors stay blocked. A blank
+label, an empty intersection, or a failed role lookup prevents tool access.
+Changes apply to new requests. Already issued tokens keep their original scope.
+
+Use the Nanocode harness for principals with a restricted role. A legacy
+shell sandbox cannot enforce the signed connector list, so the runtime
+rejects those executions. This setting does not grant or revoke Hand access.
+
 ### Managing Mattermost channel principals
 
 Set `CENTAUR_MATTERMOST_CHANNEL_POLICY` on api-rs (Helm `apiRs.extraEnv`) to
