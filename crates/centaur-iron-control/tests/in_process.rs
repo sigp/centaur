@@ -114,7 +114,7 @@ async fn in_process_client_writes_principal_proxy_and_effective_config() {
         .upsert_role(&IdentityInput {
             foreign_id: format!("in-process-role-{unique}"),
             name: "In-process role".to_owned(),
-            labels: BTreeMap::new(),
+            labels: BTreeMap::from([("centaur.tool_allowlist".to_owned(), "github".to_owned())]),
         })
         .await
         .expect("upsert role in-process");
@@ -161,10 +161,21 @@ async fn in_process_client_writes_principal_proxy_and_effective_config() {
             .iter()
             .any(|grant| grant.id == expected_grant_id)
     );
+    assert!(
+        client
+            .get_tool_principal(&principal.id)
+            .await
+            .unwrap()
+            .1
+            .is_empty()
+    );
     client
         .assign_role(&principal.id, &role.id)
         .await
         .expect("assign role in-process");
+    let (scoped, lists) = client.get_tool_principal(&principal.id).await.unwrap();
+    assert_eq!(scoped.id, principal.id);
+    assert_eq!(lists, ["github"]);
 
     let config = client
         .effective_config(&principal.id)
