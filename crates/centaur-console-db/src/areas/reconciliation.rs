@@ -336,6 +336,18 @@ async fn connection_owner_for(
     if principal.console_user() {
         return Ok(principal.console_user_id == Some(owner_id));
     }
+    if label(&principal.labels, "centaur.mattermost_dm_email").is_some() {
+        let verified: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS (SELECT 1 FROM (",
+            include_str!("../../sql/mattermost_dm_owners.sql"),
+            ") dm WHERE dm.principal_id = $1 AND dm.user_id = $2)"
+        ))
+        .bind(principal.id)
+        .bind(owner_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        return Ok(verified);
+    }
     owner_matches(conn, principal, credential).await
 }
 

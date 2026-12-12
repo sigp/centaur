@@ -1,4 +1,4 @@
-WITH candidate_grants AS (
+candidate_grants AS (
     SELECT g.*, 1 AS tier
     FROM grants AS g
     WHERE g.principal_id = $1
@@ -43,7 +43,8 @@ WITH candidate_grants AS (
 -- An owner-only app's token serves only its owner, through the owner's own
 -- direct grant, whichever principal the turn runs as. The owner is the
 -- requester (or the principal itself when there is none): a Console-user
--- principal of the connecting user, or a Slack principal whose user id and
+-- principal of the connecting user, a verified Mattermost DM on its own
+-- turn, or a Slack principal whose user id and
 -- team match the connecting user's single verified Slack identity. Keep in
 -- step with PrincipalCredentialReconciliation#connection_owner? and
 -- UserIdentity.unambiguous_slack_identity in Console.
@@ -56,6 +57,10 @@ effective_grants AS (
     WHERE oa.owner_only IS NOT TRUE OR (
         NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
             (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
+            (actor.id = $1 AND $2 IS NULL AND EXISTS (
+                SELECT 1 FROM mattermost_dm_owners dm
+                WHERE dm.principal_id = actor.id AND dm.user_id = bc.created_by_id
+            )) OR
             (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
                 SELECT 1 FROM user_identities ui
                 WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'

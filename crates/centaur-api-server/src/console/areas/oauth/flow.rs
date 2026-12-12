@@ -39,7 +39,9 @@ use url::Url;
 
 use super::{
     http,
-    providers::{CodeExchangeResult, ExchangeError, Identity, Provider, SLACK_KEY, tool_label},
+    providers::{
+        CodeExchangeResult, ExchangeError, GITHUB_KEY, Identity, Provider, SLACK_KEY, tool_label,
+    },
 };
 use crate::{
     AppState,
@@ -306,12 +308,19 @@ fn authorization_url(
     for (key, value) in provider.extra_authorization_params() {
         set(&mut pairs, &key, value);
     }
-    let consent = union(scopes.to_vec(), provider.identity_scopes());
-    set(
-        &mut pairs,
-        provider.authorization_scope_param(),
-        consent.join(provider.scope_separator()),
-    );
+    // Attio defaults to a workspace token, even if the person signing in is
+    // an individual. User scopes are managed in Attio and require PKCE.
+    if app.owner_only && provider.key() == "attio" {
+        set(&mut pairs, "token_level", "user".to_owned());
+    } else if !(provider.key() == GITHUB_KEY && app.allowed_scopes == ["github_app"]) {
+        // GitHub App permissions come from the installation, not OAuth scopes.
+        let consent = union(scopes.to_vec(), provider.identity_scopes());
+        set(
+            &mut pairs,
+            provider.authorization_scope_param(),
+            consent.join(provider.scope_separator()),
+        );
+    }
     let mut url = Url::parse(&endpoint).ok()?;
     let query = pairs
         .iter()
@@ -344,6 +353,10 @@ async fn exchange_code(
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
     ];
     let mut headers: Vec<(String, String)> = Vec::new();
+    // GitHub otherwise returns a form-encoded response.
+    if provider.key() == GITHUB_KEY {
+        headers.push(http::header("Accept", "application/json"));
+    }
     match provider.token_endpoint_auth_method() {
         "client_secret_basic" => {
             let Some(secret) = client_secret.filter(|value| !value.is_empty()) else {
@@ -1116,6 +1129,58 @@ mod tests {
             provider_config_digest(&right)
         );
         assert_eq!(provider_config_digest(&left).len(), 64);
+    }
+
+    #[test]
+    fn personal_providers_request_user_access_and_pkce() {
+        let now = centaur_console_db::timestamp::now();
+        let mut app = DbOauthApp {
+            id: 1,
+            slug: "attio".into(),
+            description: None,
+            labels: Map::new(),
+            provider: "attio".into(),
+            client_id: "client-id".into(),
+            client_secret: None,
+            allowed_scopes: vec!["record_permission:read".into()],
+            provider_config: Map::new(),
+            enabled: true,
+            always_available: false,
+            shared: false,
+            owner_only: true,
+            created_by_id: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let params = |app: &DbOauthApp| {
+            let provider = Provider::from_app(app).unwrap();
+            let url = authorization_url(
+                &provider,
+                app,
+                &app.allowed_scopes,
+                "state",
+                "verifier",
+                "https://console.example.test/oauth/callback",
+            )
+            .unwrap();
+            Url::parse(&url)
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect::<BTreeMap<_, _>>()
+        };
+        let personal = params(&app);
+        assert_eq!(personal["token_level"], "user");
+        assert_eq!(personal["code_challenge_method"], "S256");
+        assert!(!personal.contains_key("scope"));
+        app.owner_only = false;
+        assert!(!params(&app).contains_key("token_level"));
+        app.owner_only = true;
+        app.provider = "github".into();
+        app.allowed_scopes = vec!["github_app".into()];
+        assert!(!params(&app).contains_key("scope"));
+        app.allowed_scopes = vec!["repo".into()];
+        assert_eq!(params(&app)["scope"], "repo");
     }
 
     #[test]

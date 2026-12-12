@@ -649,6 +649,10 @@ async fn preapproved_mattermost_dm_principal_gains_the_email_label_only() {
 
     assert_eq!(record.id, existing.id);
     assert_eq!(record.labels["email"], "ada@example.com");
+    assert_eq!(
+        record.labels["centaur.mattermost_dm_email"],
+        "ada@example.com"
+    );
     let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
     assert_eq!(labels["email"], "ada@example.com");
     assert_eq!(labels["team"], "finance", "other labels survive");
@@ -681,7 +685,7 @@ async fn preapproved_mattermost_dm_principal_gains_the_email_label_only() {
     let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
     assert_eq!(labels["email"], "ada@new.example.com");
 
-    // No email in the metadata leaves the label alone.
+    // Keep the legacy email label but revoke proof of verified DM ownership.
     registrar
         .resolve_session(
             &mattermost_thread_key(&channel),
@@ -692,6 +696,7 @@ async fn preapproved_mattermost_dm_principal_gains_the_email_label_only() {
         .expect("resolve without an email");
     let (_, _, labels) = principal_row(&pool, &foreign_id).await.unwrap();
     assert_eq!(labels["email"], "ada@new.example.com");
+    assert!(labels.get("centaur.mattermost_dm_email").is_none());
 }
 
 #[tokio::test]

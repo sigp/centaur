@@ -7,7 +7,12 @@ use crate::{
     models::{Credential, CredentialData, CredentialKind},
 };
 
-const CREDENTIALS_SQL: &str = include_str!("../sql/effective_credentials.sql");
+const CREDENTIALS_SQL: &str = concat!(
+    "WITH mattermost_dm_owners AS (",
+    include_str!("../sql/mattermost_dm_owners.sql"),
+    "), ",
+    include_str!("../sql/effective_credentials.sql")
+);
 
 /// The Slack channels a principal may upload to, download from, and read the
 /// history of, through direct permissions and its roles' permissions.
