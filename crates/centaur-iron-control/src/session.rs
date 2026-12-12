@@ -116,11 +116,15 @@ impl SessionRegistrar {
             &mut input,
         );
         let existing = self.merge_existing_labels(&mut input).await?;
+        // A previous turn or an operator may have set a generic email. Only
+        // carry owner-only authorization forward with fresh DM metadata.
+        if input.foreign_id.starts_with("mattermost-channel-") {
+            set_dm_owner(&mut input.labels, mattermost_email.as_deref());
+        }
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
             PrincipalWrite::UseExisting(record) => {
-                self.refresh_mattermost_dm_email(record, mattermost_email.as_deref())
-                    .await?
+                self.refresh_mattermost_dm_email(record, &input).await?
             }
             PrincipalWrite::Upsert => self.client.upsert_principal(&input).await?,
             PrincipalWrite::Reject => {
@@ -202,23 +206,27 @@ impl SessionRegistrar {
 
     /// Preapproved admission reuses an existing principal without a
     /// create-capable upsert, which would leave a Mattermost DM principal an
-    /// admin created without its owner's verified email. Write just that one
-    /// label through an update by principal ID, which cannot create a
+    /// admin created without its owner's verified email. Write just the DM
+    /// labels through an update by principal ID, which cannot create a
     /// principal, and skip the write when the label already matches. Roles
     /// and every other field are untouched.
     async fn refresh_mattermost_dm_email(
         &self,
         record: Principal,
-        email: Option<&str>,
+        input: &PrincipalInput,
     ) -> Result<Principal> {
-        let Some(email) = email else {
-            return Ok(record);
-        };
-        if record.labels.get(PRINCIPAL_EMAIL_LABEL).map(String::as_str) == Some(email) {
+        if !input.foreign_id.starts_with("mattermost-channel-") {
             return Ok(record);
         }
         let mut labels = record.labels.clone();
-        labels.insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.to_owned());
+        let email = input.labels.get(MATTERMOST_DM_OWNER).map(String::as_str);
+        set_dm_owner(&mut labels, email);
+        if let Some(email) = email {
+            labels.insert(PRINCIPAL_EMAIL_LABEL.to_owned(), email.to_owned());
+        }
+        if labels == record.labels {
+            return Ok(record);
+        }
         match self
             .client
             .update_principal_labels(&record.id, &labels)
@@ -389,6 +397,15 @@ const PRINCIPAL_EMAIL_LABEL: &str = "email";
 
 /// Mattermost's channel type for a one-to-one direct message.
 const MATTERMOST_DIRECT_CHANNEL_TYPE: &str = "D";
+const MATTERMOST_DM_OWNER: &str = "centaur.mattermost_dm_email";
+
+fn set_dm_owner(labels: &mut BTreeMap<String, String>, verified: Option<&str>) {
+    if let Some(email) = verified {
+        labels.insert(MATTERMOST_DM_OWNER.to_owned(), email.to_owned());
+    } else {
+        labels.remove(MATTERMOST_DM_OWNER);
+    }
+}
 
 /// Stamp the Mattermost author's verified email on a Mattermost DM channel
 /// principal. The ingress sends `mattermost_user_email` only for a verified

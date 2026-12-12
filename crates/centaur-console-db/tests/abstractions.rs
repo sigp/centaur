@@ -160,6 +160,156 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn personal_oauth_is_only_available_in_the_verified_mattermost_dm() {
+    use centaur_console_db::{
+        areas::{
+            oauth::{WrappingRule, WrappingSecretSpec, upsert_wrapping_secret},
+            reconciliation,
+        },
+        effective_config,
+    };
+    use serde_json::json;
+    let Some(f) = Fixture::new().await else {
+        return;
+    };
+    let email = format!("admin-{}@example.com", f.unique);
+    let dm = f.principal("dm").await;
+    let channel = f.principal("channel").await;
+    let mut conn = f.pool.acquire().await.unwrap();
+    sqlx::query("INSERT INTO user_identities (provider, subject, user_id, email, email_verified, created_at, updated_at) VALUES ('google',$1,$2,$3,true,now(),now())")
+        .bind(&f.unique).bind(f.admin).bind(&email).execute(&mut *conn).await.unwrap();
+    for (id, prefix) in [(dm, 'd'), (channel, 'c')] {
+        sqlx::query("UPDATE principals SET kind='unknown',foreign_id=$2,labels=$3 WHERE id=$1")
+            .bind(id)
+            .bind(format!("mattermost-channel-{prefix}{}", &f.unique[..25]))
+            .bind(json!({"email":email}))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE principals SET labels=$2 WHERE id=$1")
+        .bind(dm)
+        .bind(json!({"email":email,"centaur.mattermost_dm_email":email}))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for (provider, host) in [("github", "api.github.com"), ("attio", "api.attio.com")] {
+        let app: i64 = sqlx::query_scalar("INSERT INTO oauth_apps (slug,provider,client_id,created_by_id,owner_only,enabled,created_at,updated_at) VALUES ($1,$2,'example',$3,true,true,now(),now()) RETURNING id")
+            .bind(f.name(provider)).bind(provider).bind(f.admin).fetch_one(&mut *conn).await.unwrap();
+        let cred = f.broker_credential(provider).await;
+        sqlx::query("UPDATE broker_credentials SET oauth_app_id=$1,access_token='fixture',dead=false WHERE id=$2")
+            .bind(app).bind(cred).execute(&mut *conn).await.unwrap();
+        upsert_wrapping_secret(
+            &mut conn,
+            cred,
+            &WrappingSecretSpec {
+                name: f.name(provider),
+                labels: Default::default(),
+                kind: if provider == "github" { "github_token" } else { "custom" },
+                rebuild: true,
+                inject_config: (provider == "attio").then(||json!({"header":"Authorization","formatter":"Bearer {{ .Value }}"})),
+                replace_config: (provider == "github").then(||json!({"proxy_value":"GITHUB_TOKEN","match_headers":["Authorization"],"require":false})),
+                rules: vec![WrappingRule {
+                    host: host.into(),
+                    http_methods: vec![],
+                    paths: vec![],
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        reconciliation::apply_for_credential(&mut conn, cred)
+            .await
+            .unwrap();
+        assert!(
+            reconciliation::connection_owner(&mut conn, dm, cred)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reconciliation::connection_owner(&mut conn, channel, cred)
+                .await
+                .unwrap()
+        );
+        // A stale manual grant must not survive the proxy authorization check.
+        let secret =
+            sqlx::query_scalar("SELECT id FROM static_secrets WHERE broker_credential_id=$1")
+                .bind(cred)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        f.grant(Some(channel), None, secret).await;
+    }
+    let secrets = effective_config(&f.pool, dm)
+        .await
+        .unwrap()
+        .unwrap()
+        .secrets;
+    assert_eq!(secrets.len(), 2);
+    assert!(
+        secrets
+            .iter()
+            .any(|s| s["replace"]["proxy_value"] == "GITHUB_TOKEN")
+    );
+    assert!(
+        secrets
+            .iter()
+            .any(|s| s["inject"]["header"] == "Authorization")
+    );
+    // Even a copied stamp must not authorize a known public/private channel.
+    sqlx::query("INSERT INTO mattermost_bot_channels (channel_id,team_id,team_name,bot_user_id,name,display_name,created_at,updated_at)
+                 VALUES ($1,'team','team','bot','test','test',now(),now())")
+        .bind(format!("c{}", &f.unique[..25])).execute(&mut *conn).await.unwrap();
+    sqlx::query(
+        "UPDATE principals SET labels=(SELECT labels FROM principals WHERE id=$1) WHERE id=$2",
+    )
+    .bind(dm)
+    .bind(channel)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        effective_config(&f.pool, channel)
+            .await
+            .unwrap()
+            .unwrap()
+            .secrets
+            .is_empty()
+    );
+    sqlx::query("UPDATE user_identities SET email_verified=false WHERE user_id=$1")
+        .bind(f.admin)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        effective_config(&f.pool, dm)
+            .await
+            .unwrap()
+            .unwrap()
+            .secrets
+            .is_empty()
+    );
+    sqlx::query("UPDATE user_identities SET email_verified=true WHERE user_id=$1")
+        .bind(f.admin)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE principals SET labels=labels-'centaur.mattermost_dm_email' WHERE id=$1")
+        .bind(dm)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        effective_config(&f.pool, dm)
+            .await
+            .unwrap()
+            .unwrap()
+            .secrets
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn triggers_bump_sync_config_cache_version_automatically() {
     let Some(fixture) = Fixture::new().await else {
         return;

@@ -419,7 +419,7 @@ impl Provider {
     }
 
     pub(crate) fn refreshable_result(&self, result: &CodeExchangeResult) -> bool {
-        if self.kind == SLACK_KEY {
+        if matches!(self.kind, SLACK_KEY | GITHUB_KEY) {
             result
                 .refresh_token
                 .as_deref()
@@ -566,7 +566,7 @@ impl Provider {
                     Err(ExchangeError::with_code("oauth", "missing_scope"))
                 }
             }
-            SLACK_KEY => {
+            SLACK_KEY | GITHUB_KEY => {
                 if result
                     .refresh_token
                     .as_deref()
@@ -1603,6 +1603,26 @@ mod tests {
         let slack = Provider::registry("slack").unwrap();
         assert_eq!(slack.authorization_scope_param(), "user_scope");
         assert_eq!(slack.required_scopes(), vec!["search:read".to_owned()]);
+    }
+
+    #[test]
+    fn github_refreshes_expiring_tokens_and_accepts_legacy_tokens() {
+        let github = Provider::registry("github").unwrap();
+        let mut result = CodeExchangeResult {
+            access_token: "example".into(),
+            refresh_token: None,
+            expires_in: None,
+            scope: None,
+            id_token: None,
+            response: json!({}),
+        };
+        assert!(github.validate_result(&result).is_ok());
+        assert!(!github.refreshable_result(&result));
+        result.expires_in = Some(28800);
+        assert!(github.validate_result(&result).is_err());
+        result.refresh_token = Some("example".into());
+        assert!(github.validate_result(&result).is_ok());
+        assert!(github.refreshable_result(&result));
     }
 
     #[test]
