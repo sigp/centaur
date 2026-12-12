@@ -142,7 +142,7 @@ export {
   splitMattermostEnvList,
 } from "./mattermost-allowlist";
 
-import { parseWorkflowMention } from "./workflow-commands";
+import { parseWorkflowMention, workflowStatusText, workflowWarning } from "./workflow-commands";
 
 const DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_TEAM = 10;
 const DEFAULT_ACTIVE_EXECUTION_TTL_MS = 30 * 60 * 1000;
@@ -914,7 +914,10 @@ export function createMattermostbot(
     scheduleRenderObligationRecovery(chat, state, options, reactions);
   }
 
-  return { app, chat, adapter };
+  return {
+    app, chat, adapter,
+    checkWorkflowAlerts: () => checkWorkflowAlerts(options, state),
+  };
 }
 
 
@@ -967,6 +970,7 @@ async function apiRequest(
       body: JSON.stringify(body),
       headers,
       method: "POST",
+      ...(path === "/api/workflows/mattermost/command" ? { signal: AbortSignal.timeout(15_000) } : {}),
     },
   );
 }
@@ -1258,6 +1262,40 @@ async function stopThreadExecution(
   }
 }
 
+// Look up only configured channel/workflow pairs. Recheck the channel before
+// posting, and use shared state to deduplicate across replicas and restarts.
+export async function checkWorkflowAlerts(options: MattermostbotOptions, state: StateAdapter) {
+  for (const rule of options.workflowCommands ?? []) {
+    try {
+      const response = await apiRequest(options, "/api/workflows/mattermost/command", {
+        action: "attention", channel_id: rule.channel, workflow_name: rule.workflow,
+      });
+      if (!response.ok) throw new Error("Workflow alert query failed");
+      const body: unknown = await response.json();
+      if (!isJsonObject(body) || !Array.isArray(body.alerts) || !body.alerts.length) continue;
+      if (!await authorizedMattermostChannel(options, rule.channel)) continue;
+      for (const alert of body.alerts) {
+        if (!isJsonObject(alert)) continue;
+        const root = stringValue(alert.root_id);
+        const run = stringValue(alert.run_id);
+        const warning = workflowWarning(alert.reason);
+        if (!warning || !root || !/^[a-z0-9]{26}$/.test(root) || !run || !/^[0-9a-f-]{36}$/.test(run)) continue;
+        const key = `workflow-alert:${run}:${alert.reason}`;
+        if (!await state.setIfNotExists(key, true, 24 * 60 * 60 * 1000)) continue;
+        try {
+          const prefix = `@${options.userName ?? "centaur"} !${rule.command}`;
+          await postMattermostMessage(options, rule.channel, `${warning} Reply \`${prefix} status\` for details.`, root);
+        } catch (error) {
+          await state.delete(key);
+          throw error;
+        }
+      }
+    } catch {
+      options.logger?.warn("mattermostbot_workflow_alert_check_failed", { workflow: rule.workflow });
+    }
+  }
+}
+
 // Only reached after the team allowlist and direct-mention checks. A message
 // supplies a goal, never a workflow name, run ID, destination or principal.
 export async function handleWorkflowCommand(
@@ -1276,16 +1314,23 @@ export async function handleWorkflowCommand(
   const userId = message.author.userId;
   if (!userId || isMattermostBotMessage(message)) return true;
   const { command, goal } = mention;
-  if (goal === "stop") {
-    const current = (await thread.state)?.workflowCommand;
-    if (!current || current.command !== command || current.userId !== userId) {
-      await thread.post("Only the person who started this workflow can stop it in its original thread.");
+  const prefix = `@${options.userName ?? "centaur"} !${command}`;
+  const action = goal.toLowerCase();
+  if (action === "status" || action === "stop") {
+    if (!rootPostId || rootPostId === message.id) {
+      await thread.post(`Reply to the original workflow post with \`${prefix} ${action}\`.`);
       return true;
     }
-    const result = await apiRequest(options,
-      `/api/workflows/runs/${encodeURIComponent(current.runId)}/cancel`, {},
-    ).catch(() => undefined);
-    await thread.post(result?.ok ? "Requested cancellation." : "Could not confirm cancellation.");
+    const response = await apiRequest(options, "/api/workflows/mattermost/command", {
+      action, workflow_name: rule.workflow, channel_id: channelId, root_id: rootPostId, user_id: userId,
+    }).catch(() => undefined);
+    const data: unknown = response?.ok ? await response.json().catch(() => undefined) : undefined;
+    const status = isJsonObject(data) ? workflowStatusText(data, prefix, action === "stop") : undefined;
+    const error = response?.status === 403 && action === "stop"
+      ? "Only the person who started this workflow can stop it."
+      : response?.status === 404 ? "No matching workflow in this thread."
+      : action === "stop" ? "Could not confirm cancellation." : "Could not read workflow status.";
+    await thread.post(status ?? error);
     return true;
   }
   if (!goal || goal.length > 4000 || (rootPostId && rootPostId !== message.id)) {
@@ -1303,8 +1348,7 @@ export async function handleWorkflowCommand(
     await thread.post("Could not confirm the workflow started. Check the workflow runs before retrying.");
     return true;
   }
-  await thread.setState({ workflowCommand: { command, runId, userId } });
-  await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`@${options.userName ?? "centaur"} !${command} stop\` to cancel.`);
+  await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`${prefix} status\` to check progress. The starter can cancel with \`${prefix} stop\`.`);
   return true;
 }
 

@@ -7,6 +7,7 @@ mod console_session;
 mod error;
 mod hands;
 mod mattermost_proxy;
+mod mattermost_workflow;
 mod mcp;
 mod routes;
 mod scheduled_tasks;
@@ -581,6 +582,33 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn mattermost_workflow_command_is_ingress_only() {
+        for (token, status) in [
+            ("test-mattermostbot-key", StatusCode::SERVICE_UNAVAILABLE),
+            (ADMIN_KEY, StatusCode::FORBIDDEN),
+        ] {
+            let reply = build_router_with_app_state(AppState::unready(test_auth_with_mattermost()))
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/workflows/mattermost/command")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"action":"status","channel_id":"c".repeat(26),
+                                "root_id":"r".repeat(26),"user_id":"u".repeat(26),
+                                "workflow_name":"trial"})
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), status);
         }
     }
 

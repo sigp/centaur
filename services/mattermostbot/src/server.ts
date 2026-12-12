@@ -127,7 +127,7 @@ const options: MattermostbotOptions = {
   userName: stringEnv("MATTERMOSTBOT_USER_NAME", "centaur"),
 };
 
-const { app, chat } = createMattermostbot(options);
+const { app, chat, checkWorkflowAlerts } = createMattermostbot(options);
 const server = Bun.serve({ port, fetch: app.fetch });
 
 log("info", "mattermostbot_started", {
@@ -150,6 +150,19 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
 await chat.initialize();
+if (options.workflowCommands?.length) {
+  let checking = false;
+  setInterval(async () => {
+    if (checking) return;
+    checking = true;
+    try {
+      await checkWorkflowAlerts();
+    } finally {
+      checking = false;
+    }
+  }, 3 * 60_000).unref();
+}
+
 function messageOverridesStrategyModeEnv(name: string): "flags" | "llm" {
   const value = optionalEnv(name)?.toLowerCase();
   if (!value) return "flags";

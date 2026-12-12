@@ -382,6 +382,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::GET, Capability::WorkflowsRead)],
         )
         .methods(
+            "/api/workflows/mattermost/command",
+            post(crate::mattermost_workflow::command),
+            [(Method::POST, Capability::WorkflowsWrite)],
+        )
+        .methods(
             "/api/workflows/runs",
             post(create_workflow_run).get(list_workflow_runs),
             [
@@ -1553,9 +1558,15 @@ async fn get_workflow_run(
 
 async fn cancel_workflow_run(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(run_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let workflows = workflow_runtime(&state)?;
+    if crate::mattermost_workflow::is_bot(&caller) {
+        return Err(ApiError::Forbidden(
+            "Use the original workflow thread".into(),
+        ));
+    }
     workflows.cancel_run(&run_id).await?;
     Ok(Json(json!({ "ok": true })))
 }
