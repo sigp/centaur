@@ -168,6 +168,30 @@ access on the next request. Sandbox secret writes keep their restriction: no
 `control_plane`/`token_broker` sources, no editing OAuth-backed secrets, and no
 secret deletes.
 
+### Managing Mattermost channel principals
+
+Set `CENTAUR_MATTERMOST_CHANNEL_POLICY` on api-rs (Helm `apiRs.extraEnv`) to
+manage the complete role list and default bot of specific channel principals.
+Leave it unset to keep manual assignments. The value is a JSON array, for example
+
+```json
+[{"team":"example","name":"engineering","channel_id":"abcdefghijklmnopqrstuvwxyz","private":true,"roles":["staff","engineering"],"bot":"engineer"}]
+```
+
+Use the channel ID, team and channel names, visibility, role foreign IDs
+(including any default roles), and an enabled bot slug or explicit `null`.
+The bot needs a working Mattermost catalog refresh. Provision the principals,
+roles and bots in Console before adding a binding.
+
+At startup and every ten minutes the catalog worker checks the policy against
+the active catalog and corrects drift in a single transaction. It only manages
+the listed channel principals. DMs, other principals, role definitions, direct
+grants and credential values stay untouched. A missing or mismatched reference
+aborts the pass and logs a warning. Existing access remains in place, so remove
+sensitive assignments before changing a channel's visibility or retiring it.
+Removing a binding stops reconciliation for that channel and leaves its last
+assignments in Console.
+
 ### Adding a route
 
 ```rust

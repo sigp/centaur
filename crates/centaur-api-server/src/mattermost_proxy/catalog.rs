@@ -31,12 +31,13 @@ pub fn spawn_mattermost_channel_catalog_refresh(console_db: PgPool) {
         );
         return;
     };
+    let policy = std::env::var("CENTAUR_MATTERMOST_CHANNEL_POLICY").ok();
     tokio::spawn(async move {
         let mut ticker = interval(PASS_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            refresh(&console_db, &config).await;
+            refresh(&console_db, &config, policy.as_deref()).await;
         }
     });
     info!(
@@ -45,11 +46,17 @@ pub fn spawn_mattermost_channel_catalog_refresh(console_db: PgPool) {
     );
 }
 
-async fn refresh(pool: &PgPool, config: &MattermostProxyConfig) {
+async fn refresh(pool: &PgPool, config: &MattermostProxyConfig, policy: Option<&str>) {
     let result = with_lock(pool, CATALOG_LOCK, async {
         if mattermost_channels::catalog_is_stale(pool, CATALOG_MAX_AGE_SECS).await? {
             let count = sync_channels(pool, config).await?;
             info!(channels = count, "refreshed the Mattermost channel catalog");
+        }
+        if let Some(policy) = policy {
+            match centaur_console_db::mattermost_policy::reconcile(pool, policy).await {
+                Ok(changed) => info!(changed, "reconciled Mattermost channel policy"),
+                Err(error) => warn!(%error, "Mattermost channel policy rolled back"),
+            }
         }
         Ok(())
     })
@@ -289,7 +296,7 @@ mod tests {
         )
         .unwrap();
 
-        refresh(&pool, &config).await;
+        refresh(&pool, &config, None).await;
 
         let rows: Vec<(String, String, bool, bool, bool)> = sqlx::query_as(
             "SELECT name, team_name, private, archived, active \
@@ -319,9 +326,10 @@ mod tests {
 
         // The catalog is fresh, so a second pass calls Mattermost for nothing.
         let answered = *calls.lock().unwrap();
-        refresh(&pool, &config).await;
+        refresh(&pool, &config, None).await;
         assert_eq!(*calls.lock().unwrap(), answered);
 
+        check_channel_policy(&pool, &config).await;
         pool.close().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE {name} WITH (FORCE)"
@@ -329,5 +337,107 @@ mod tests {
         .execute(&mut admin)
         .await
         .unwrap();
+    }
+
+    // Use the isolated database and real catalog populated above.
+    async fn check_channel_policy(pool: &PgPool, config: &MattermostProxyConfig) {
+        let admin: i64 = sqlx::query_scalar(
+            "INSERT INTO users(email, admin, status, created_at, updated_at) \
+             VALUES ('ops@example.com', true, 'active', now(), now()) RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        for channel in ["open", "secret", "direct", "old", "gone"] {
+            sqlx::query(
+                "INSERT INTO principals(foreign_id, created_by_id, created_at, updated_at) \
+                 VALUES ($1, $2, now(), now())",
+            )
+            .bind(format!("mattermost-channel-{}", mid(channel)))
+            .bind(admin)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO roles(foreign_id, name, created_by_id, created_at, updated_at) \
+             VALUES ('staff', 'Staff', $1, now(), now()), ('ops', 'Ops', $1, now(), now())",
+        )
+        .bind(admin)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO bots(slug, name, access_mode) VALUES ('ops', 'Ops', 'everyone');
+             INSERT INTO principal_roles(principal_id, role_id, created_at, updated_at)
+             SELECT p.id, r.id, now(), now() FROM principals p CROSS JOIN roles r
+             WHERE r.foreign_id = 'ops' AND p.foreign_id LIKE 'mattermost-channel-%';",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let open = json!({"channel_id": mid("open"), "team":"team", "name":"open",
+                          "private":false, "roles":["staff"], "bot":null});
+        let secret = json!({"channel_id": mid("secret"), "team":"team", "name":"secret",
+                            "private":true, "roles":["staff","ops"], "bot":"ops"});
+        let policy = json!([open, secret]).to_string();
+        refresh(pool, config, Some(&policy)).await;
+        let snapshot = async || {
+            sqlx::query_as::<_, (String, String, Option<String>, i64)>(
+                "SELECT p.foreign_id, string_agg(r.foreign_id, ',' ORDER BY r.foreign_id), \
+                        b.slug, p.sync_config_cache_version FROM principals p \
+                 JOIN principal_roles pr ON pr.principal_id = p.id JOIN roles r ON pr.role_id = r.id \
+                 LEFT JOIN bots b ON b.id = p.default_bot_id \
+                 WHERE p.foreign_id LIKE 'mattermost-channel-%' GROUP BY p.id,b.slug ORDER BY 1",
+            ).fetch_all(pool).await.unwrap()
+        };
+        let initial = snapshot().await;
+        assert_eq!(initial.len(), 5);
+        for (id, roles, bot, _) in &initial {
+            let expected = if id.ends_with(&mid("open")) {
+                ("staff", None)
+            } else if id.ends_with(&mid("secret")) {
+                ("ops,staff", Some("ops"))
+            } else {
+                ("ops", None)
+            };
+            assert_eq!((roles.as_str(), bot.as_deref()), expected);
+        }
+
+        use centaur_console_db::mattermost_policy::reconcile;
+        assert_eq!(reconcile(pool, &policy).await.unwrap(), 0);
+        assert_eq!(snapshot().await, initial); // No proxy cache invalidation.
+        let mut changed = open.clone();
+        changed["roles"] = json!(["ops"]);
+        for (field, value) in [
+            ("name", json!("renamed")),
+            ("team", json!("other")),
+            ("private", json!(false)),
+            ("roles", json!(["missing"])),
+            ("bot", json!("missing")),
+            ("channel_id", json!(mid("direct"))),
+            ("channel_id", json!(mid("old"))),
+            ("channel_id", json!(mid("gone"))),
+        ] {
+            let mut invalid = secret.clone();
+            invalid[field] = value;
+            assert!(
+                reconcile(pool, &json!([changed, invalid]).to_string())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(snapshot().await, initial); // The first change rolled back.
+        }
+        let mut cleared = secret.clone();
+        cleared["bot"] = Value::Null;
+        assert_eq!(
+            reconcile(pool, &json!([changed, cleared]).to_string())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(reconcile(pool, &policy).await.unwrap(), 2);
+        assert_eq!(reconcile(pool, &policy).await.unwrap(), 0);
     }
 }

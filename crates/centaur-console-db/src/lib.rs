@@ -14,6 +14,7 @@ pub mod cron;
 mod error;
 pub mod errors;
 pub mod mattermost_channels;
+pub mod mattermost_policy;
 mod migrations;
 // Table descriptors and the generic lookups/deletes (`ConsoleModel`).
 pub mod model;
