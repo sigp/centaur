@@ -1,3 +1,4 @@
+import { isMember, mmId, postCard, runAction, updateCards } from "./run-control";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   harnessToChatSdkStream,
@@ -371,7 +372,7 @@ export function createMattermostbot(
       });
       return;
     }
-    if (await handleWorkflowCommand(thread, message, options)) return;
+    if (await handleWorkflowCommand(thread, message, options, state)) return;
     if (await handleStopCommand(thread, message, options)) return;
     await markProactiveMention(thread, message, options, state);
     await thread.subscribe();
@@ -396,7 +397,7 @@ export function createMattermostbot(
       );
       return;
     }
-    if (await handleWorkflowCommand(thread, message, options)) return;
+    if (await handleWorkflowCommand(thread, message, options, state)) return;
     if (await handleStopCommand(thread, message, options)) return;
     await markProactiveMention(thread, message, options, state);
     await syncThreadMessageToSession(thread, message, {
@@ -417,6 +418,16 @@ export function createMattermostbot(
   });
 
   const app = new Hono();
+  if (options.runControl) {
+    app.post("/api/mattermost/run", async (c) => {
+      const body = await c.req.json().catch(() => undefined);
+      return c.json(
+        await runAction(options, body).catch(() => ({
+          ephemeral_text: "That workflow action is no longer available.",
+        })),
+      );
+    });
+  }
   app.get("/health", (context) => {
     const connected = adapter.isWebSocketConnected();
     return context.json(
@@ -660,6 +671,92 @@ export function createMattermostbot(
           200,
         ),
       );
+    }
+    if (options.runControl) {
+      const origin = options.runControl.origin;
+      const answer = (text: string) =>
+        finish("help", context.json({ response_type: "ephemeral", text }), "help");
+      const rule = options.workflowCommands?.find((r) => r.channel === channelId);
+      if (commandWord === "runs" || !commandWord || commandWord === "help") {
+        const usage = rule
+          ? " Start with `/centaur " +
+            rule.command +
+            " <goal>` and check `/centaur status` in that thread."
+          : "";
+        return answer("[View your workflow runs](" + origin + ")" + usage);
+      }
+      if (rule && rootId && (commandWord === "status" || commandWord === "stop")) {
+        const response = await apiRequest(options, "/api/workflows/mattermost/command", {
+          action: "status",
+          workflow_name: rule.workflow,
+          channel_id: channelId,
+          root_id: rootId,
+          user_id: userId,
+        }).catch(() => undefined);
+        if (response?.ok) {
+          const view: unknown = await response.json();
+          if (isJsonObject(view) && typeof view.run_id === "string") {
+            const link = origin + "/runs/" + view.run_id;
+            return answer(
+              commandWord === "stop"
+                ? "[Confirm cancellation](" + link + "#stop)"
+                : (workflowStatusText(view, "@" + options.userName + " !" + rule.command, false) ??
+                    "") +
+                    "\n[Open run](" +
+                    link +
+                    ")",
+            );
+          }
+        } else if (response?.status !== 404) return answer("Could not confirm workflow status.");
+      }
+      if (commandWord === "status")
+        return answer("Use this command in the original workflow thread.");
+      if (options.workflowCommands?.some((r) => r.command === commandWord)) {
+        if (
+          !rule ||
+          rule.command !== commandWord ||
+          !mmId.test(userId) ||
+          !(await isMember(options, rule, userId))
+        )
+          return answer("That workflow is unavailable in this channel.");
+        const goal = text.slice(commandWord.length).trim();
+        if (!goal || goal.length > 4000 || rootId)
+          return answer("Start a new top-level request with a goal of up to 4000 characters.");
+        const trigger = formString("trigger_id");
+        if (
+          !trigger ||
+          !(await state.setIfNotExists("workflow-slash:" + sha256Hex(trigger), true, 3600000))
+        )
+          return answer("Check the workflow list before retrying.");
+        try {
+          const post = await postMattermostMessage(
+            options,
+            channelId,
+            "@" + userName + " started `" + rule.workflow + "`",
+          );
+          const response = await apiRequest(options, "/api/workflows/runs", {
+            workflow_name: rule.workflow,
+            idempotency_key: "mattermost.workflow:" + post.id,
+            input: {
+              goal,
+              mattermost: { channel_id: channelId, user_id: userId, root_id: post.id },
+            },
+          });
+          const run: unknown = response.ok ? await response.json() : undefined;
+          if (!isJsonObject(run) || typeof run.run_id !== "string") {
+            await editMattermostPost(
+              options,
+              post.id,
+              "Centaur could not confirm that this workflow started.",
+            );
+            return answer("Check the workflow list before retrying.");
+          }
+          await postCard(options, state, rule, post.id, run.run_id).catch(() => false);
+          return answer("[Open run](" + origin + "/runs/" + run.run_id + ")");
+        } catch {
+          return answer("Could not confirm delivery. Check your workflow list.");
+        }
+      }
     }
     if (!commandWord || commandWord === "help") {
       return finish(
@@ -917,6 +1014,7 @@ export function createMattermostbot(
   return {
     app, chat, adapter,
     checkWorkflowAlerts: () => checkWorkflowAlerts(options, state),
+    refreshRunCards: () => updateCards(options, state),
   };
 }
 
@@ -1302,6 +1400,7 @@ export async function handleWorkflowCommand(
   thread: Thread<MattermostbotThreadState>,
   message: ChatMessage,
   options: MattermostbotOptions,
+  state?: StateAdapter,
 ): Promise<boolean> {
   const raw = message.raw as { message?: string } | undefined;
   const mention = parseWorkflowMention(raw?.message ?? message.text, options.userName ?? "centaur");
@@ -1348,6 +1447,12 @@ export async function handleWorkflowCommand(
     await thread.post("Could not confirm the workflow started. Check the workflow runs before retrying.");
     return true;
   }
+  if (
+    options.runControl &&
+    state &&
+    (await postCard(options, state, rule, message.id, runId).catch(() => false))
+  )
+    return true;
   await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`${prefix} status\` to check progress. The starter can cancel with \`${prefix} stop\`.`);
   return true;
 }

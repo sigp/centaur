@@ -14,6 +14,12 @@ The bot uses the ingress-only `POST /api/workflows/mattermost/command` route. Th
 
 Every three minutes the bot checks configured pairs for missed checks, expired runs, missing workers and delayed cleanup. The first warning allows a full 15-minute turn and five minutes of slack after a scheduled wake. Expiry, missing workers and cleanup get five minutes of grace. Warnings go to the original thread once per attempt and reason per day, with deduplication in the bot state store. They never cancel jobs.
 
+## Optional workflow controls
+
+Set `WORKFLOW_WEB_ORIGIN` to the HTTPS origin of the run page, `WORKFLOW_ACCESS_ISSUER` to the Cloudflare Access team origin, `WORKFLOW_ACCESS_AUD` to this application's audience and `WORKFLOW_CALLBACK_ORIGIN` to the internal bot origin. Expose only TCP 3002 through staff Access. Keep TCP 3001 private to Mattermost for `/api/mattermost/run`, `/api/mattermost/actions` and `/api/mattermost/commands`. The bot verifies the application JWT and matches the signed email to an active Mattermost user. Require verified email and allow the bot to look up team email addresses.
+
+Register `/centaur` as a POST command with its token in `MATTERMOSTBOT_SLASH_COMMAND_TOKENS`. Use `/centaur runs` for the list, `/centaur trial <goal>` in the configured channel to start a thread, and `/centaur status` or `/centaur stop` inside it. The bot refreshes a single card in the thread. A channel member can view recent summaries. Only the starter can confirm cancellation, read the last 32 KiB of observed background job output or open a separate shell in a live, leased Hand. The shell shares files and processes with the agent. Disconnecting leaves the run alone. Connecting never starts a new Hand or extends a lease.
+
 ## Behavior
 
 - Team admission is fail-closed: `MATTERMOSTBOT_TEAM_ALLOWLIST` accepts

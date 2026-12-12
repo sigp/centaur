@@ -526,6 +526,32 @@ impl HandPool {
         self.render(&leased).await
     }
 
+    /// Resolve a pinned lease without provisioning, rebinding, or extending it.
+    /// In particular an observer must never fall back to the warm pool.
+    pub async fn existing(
+        &self,
+        request: LeaseRequest<'_>,
+        id: &str,
+        profile: &str,
+    ) -> HandsResult<HandLease> {
+        let hand = self
+            .store
+            .find_thread_live(request.thread_key)
+            .await?
+            .ok_or(HandsError::NotFound)?;
+        let now = OffsetDateTime::now_utc();
+        if hand.id != id
+            || hand.state != "leased"
+            || !hand.belongs_to(request.thread_key, request.principal)
+            || hand.profile.as_deref() != Some(profile)
+            || !hand.lease_expires_at.is_some_and(|end| end > now)
+            || !hand.deadline.is_some_and(|end| end > now)
+        {
+            return Err(HandsError::NotFound);
+        }
+        self.render(&hand).await
+    }
+
     async fn render(&self, hand: &HandBox) -> HandsResult<HandLease> {
         let lease_id = hand.lease_id.clone().ok_or(HandsError::NotFound)?;
         let pod_ip = hand
@@ -1034,6 +1060,15 @@ mod tests {
         ));
         pool.replenish_once().await.unwrap();
         let lease = pool.lease_profile(req(), "perf", &spec).await.unwrap();
+        let existing = pool.existing(req(), &lease.hand_id, "perf").await.unwrap();
+        assert_eq!(existing.lease_id, lease.lease_id);
+        assert_eq!(existing.expires_at, lease.expires_at);
+        assert!(pool.existing(req(), "missing", "perf").await.is_err());
+        assert!(
+            pool.existing(req(), &lease.hand_id, "mismatch")
+                .await
+                .is_err()
+        );
         assert_eq!(
             pool.lease_profile(req(), "perf", &spec)
                 .await

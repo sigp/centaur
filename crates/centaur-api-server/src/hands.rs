@@ -579,27 +579,149 @@ pub(crate) async fn pty_hand_session(
         proxy_hand_pty(
             client_ws,
             upstream_ws,
-            hands,
-            lease,
-            thread_key,
-            principal,
-            requester,
+            PtyContext {
+                hands,
+                lease,
+                thread_key,
+                principal,
+                requester,
+                workflow: None,
+            },
         )
         .await;
     }))
 }
 
-async fn proxy_hand_pty<S>(
-    client_ws: AxumWebSocket,
-    upstream_ws: tokio_tungstenite::WebSocketStream<S>,
+struct PtyContext {
     hands: HandsRuntime,
     lease: HandLease,
     thread_key: ThreadKey,
     principal: String,
     requester: Option<String>,
+    workflow: Option<crate::mattermost_workflow::LiveRun>,
+}
+
+async fn current_lease(
+    state: &AppState,
+    run: &crate::mattermost_workflow::LiveRun,
+) -> Result<(HandsRuntime, HandLease), ApiError> {
+    let hands = hands(state)?;
+    hands
+        .authorize_profile(state, &run.profile, &run.principal)
+        .await?;
+    let lease = hands
+        .pool
+        .existing(
+            LeaseRequest {
+                thread_key: &run.thread,
+                principal: &run.principal,
+            },
+            &run.hand,
+            &run.profile,
+        )
+        .await?;
+    if lease.lease_id != run.lease {
+        return Err(ApiError::NotFound("Workflow lease changed".into()));
+    }
+    Ok((hands, lease))
+}
+
+pub(crate) async fn workflow_output(
+    state: AppState,
+    run: crate::mattermost_workflow::LiveRun,
+) -> Result<Json<Value>, ApiError> {
+    let (_, lease) = current_lease(&state, &run).await?;
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|_| ApiError::Internal("client initialization".into()))?
+        .get(format!("{}/job-tail", lease.url.trim_end_matches('/')))
+        .bearer_auth(&lease.token)
+        .send()
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("Worker unavailable".into()))?;
+    if !response.status().is_success()
+        || response.content_length().is_none_or(|size| size > 220_000)
+    {
+        return Err(ApiError::NotFound("Output unavailable".into()));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("Output unavailable".into()))?;
+    let output = body["output"]
+        .as_str()
+        .filter(|s| s.len() <= 32768)
+        .ok_or_else(|| ApiError::ServiceUnavailable("Output unavailable".into()))?;
+    if !run.current().await {
+        return Err(ApiError::NotFound("Workflow ended".into()));
+    }
+    Ok(Json(json!({"output":output})))
+}
+
+/// Unlike a Slipway session this shell cannot issue a fresh turn credential
+/// or keep its worker alive. The workflow owns the workspace lifetime.
+pub(crate) async fn watch_workflow(
+    state: AppState,
+    run: crate::mattermost_workflow::LiveRun,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let (hands, lease) = current_lease(&state, &run).await?;
+    let query = HandPtyQuery {
+        principal: run.principal.clone(),
+        requester: None,
+        cols: None,
+        rows: None,
+        cwd: None,
+    };
+    let url = hand_pty_ws_url(&lease.url, &query)?;
+    let mut req = url
+        .into_client_request()
+        .map_err(|_| ApiError::Internal("invalid hand request".into()))?;
+    let bearer = WsHeaderValue::from_str(&format!("Bearer {}", lease.token))
+        .map_err(|_| ApiError::Internal("invalid hand authorization".into()))?;
+    req.headers_mut()
+        .insert(WsHeaderName::from_static("authorization"), bearer);
+    let (upstream, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| ApiError::ServiceUnavailable("Worker did not respond".into()))?
+    .map_err(|_| ApiError::ServiceUnavailable("Worker unavailable".into()))?;
+    if !run.current().await {
+        return Err(ApiError::NotFound("Workflow ended".into()));
+    }
+    let ctx = PtyContext {
+        hands,
+        lease,
+        thread_key: ThreadKey::try_from(run.thread.clone())?,
+        principal: run.principal.clone(),
+        requester: Some(run.author.clone()),
+        workflow: Some(run),
+    };
+    Ok(ws
+        .max_message_size(65536)
+        .on_upgrade(move |client| proxy_hand_pty(client, upstream, ctx)))
+}
+
+async fn proxy_hand_pty<S>(
+    client_ws: AxumWebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<S>,
+    ctx: PtyContext,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let PtyContext {
+        hands,
+        lease,
+        thread_key,
+        principal,
+        requester,
+        workflow,
+    } = ctx;
     let started = Instant::now();
     tracing::info!(
         component = "api_server",
@@ -619,7 +741,11 @@ async fn proxy_hand_pty<S>(
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_tick.tick().await;
 
-    let mut refresh_tick = tokio::time::interval(PTY_LEASE_REFRESH_INTERVAL);
+    let mut refresh_tick = tokio::time::interval(if workflow.is_some() {
+        Duration::from_secs(5)
+    } else {
+        PTY_LEASE_REFRESH_INTERVAL
+    });
     refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh_tick.tick().await;
 
@@ -684,6 +810,12 @@ async fn proxy_hand_pty<S>(
                 }
             }
             _ = refresh_tick.tick() => {
+                if let Some(run) = &workflow {
+                    if !tokio::time::timeout(Duration::from_secs(4),run.current()).await.unwrap_or(false) {
+                        break;
+                    }
+                    continue;
+                }
                 if let Err(error) = hands.pool.touch(&lease.lease_id, thread_key.as_str(), &principal).await {
                     tracing::warn!(
                         component = "api_server",

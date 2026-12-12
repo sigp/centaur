@@ -46,7 +46,7 @@ type WorkflowHarness = {
 };
 
 async function startHarness(
-  config: { slashTokens?: readonly string[] } = {},
+  config: { slashTokens?: readonly string[]; controls?: boolean } = {},
 ): Promise<WorkflowHarness> {
 
   const stored = new Map<string, FakePost>([
@@ -122,6 +122,14 @@ async function startHarness(
           type: harness.channelType,
         });
       }
+      if (url.pathname === `/api/v4/channels/${CHANNEL_ID}/members/${"u".repeat(26)}`) {
+        return Response.json({ channel_id: CHANNEL_ID, user_id: "u".repeat(26) });
+      }
+      if (url.pathname === "/api/workflows/mattermost/command") {
+        const input = await request.json() as Record<string, unknown>;
+        if (input.action !== "status") return new Response(null, { status: 403 });
+        return Response.json({ run_id: GROUP_ID, state: "running" });
+      }
       const postMatch = url.pathname.match(/^\/api\/v4\/posts\/([^/]+)$/);
       if (postMatch && request.method === "GET") {
         const post = stored.get(postMatch[1]!);
@@ -139,7 +147,7 @@ async function startHarness(
         const post: FakePost = {
           channel_id: String(body.channel_id),
           create_at: Date.now(),
-          id: `root-${nextPost++}`,
+          id: config.controls ? "r".repeat(26) : `root-${nextPost++}`,
           message: String(body.message),
           root_id: typeof body.root_id === "string" ? body.root_id : "",
           user_id: BOT_ID,
@@ -212,6 +220,11 @@ async function startHarness(
     recoverRenderObligationsOnStart: false,
     slashCommandTokens: config.slashTokens ?? ["slash-token"],
     slashWorkflows: ["deploy"],
+    ...(config.controls ? {
+      workflowCommands: [{ channel: CHANNEL_ID, workflow: "offline", command: "optimize" }],
+      runControl: { origin: "https://work.example.org", issuer: "https://work.cloudflareaccess.com",
+        callbacks: "http://bot:3001", audience: "audience", port: 3002 },
+    } : {}),
     state,
     teamAllowlist: [TEAM_ID],
     userName: "centaur",
@@ -414,6 +427,29 @@ describe("Mattermost workflow routes", () => {
     expect(harness.runs[0]).toMatchObject({
       input: { mattermost: { root_id: POST_ID } },
     });
+  });
+
+  it("starts a single tracked run per slash delivery and links replies to the original run", async () => {
+    harness = await startHarness({ controls: true });
+    harness.runResponses = [{ run_id: GROUP_ID }];
+    const invoke = async (text: string, root_id = "") => {
+      const req = commandRequest(text, { user_id: "u".repeat(26), root_id });
+      const res = await harness!.app.fetch(req);
+      return await res.json() as { response_type: string; text: string };
+    };
+    expect((await invoke("runs")).text).toContain("https://work.example.org");
+    expect((await invoke("optimize speed")).text).toContain(GROUP_ID);
+    expect((await invoke("optimize speed")).text).toContain("before retrying");
+    const root = "r".repeat(26);
+    expect(harness.runs).toEqual([{
+      workflow_name: "offline",
+      input: { goal: "speed", mattermost: { channel_id: CHANNEL_ID, root_id: root, user_id: "u".repeat(26) } },
+      idempotency_key: "mattermost.workflow:" + root,
+    }]);
+    expect(harness.posts[1]).toMatchObject({ root_id: root, props: { centaur_run_id: GROUP_ID } });
+    expect((await invoke("status", root)).text).toContain(GROUP_ID);
+    expect((await invoke("stop", root)).text).toContain(GROUP_ID + "#stop");
+    expect(harness.interrupts).toHaveLength(0);
   });
 
   it("disables slash commands without configured tokens and refuses DMs", async () => {

@@ -1,0 +1,181 @@
+import { expect, test } from "bun:test";
+import { card, configFromEnv, identity, runAction, type Run } from "../src/run-control";
+import { startRunServer } from "../src/run-server";
+import type { MattermostbotOptions } from "../src/types";
+
+const rule = { command: "optimize", channel: "c".repeat(26), workflow: "offline" };
+const root = "r".repeat(26),
+  user = "u".repeat(26),
+  post = "p".repeat(26),
+  bot = "b".repeat(26);
+const id = "123e4567-e89b-12d3-a456-426614174000";
+const run: Run = {
+  author: user,
+  root_id: root,
+  started: 100,
+  attachable: true,
+  status: {
+    state: "running",
+    run_id: id,
+    hand: "hnd_abcdef123456",
+    profile: "perf",
+    turns: 3,
+    max_turns: 8,
+  },
+};
+const conf = {
+  port: 0,
+  origin: "https://work.example.org",
+  issuer: "https://work.cloudflareaccess.com",
+  audience: "test",
+  callbacks: "http://bot:3001",
+};
+function fixture() {
+  const calls: string[] = [];
+  const options = {
+    baseUrl: "https://chat.example.org",
+    botToken: "dummy",
+    apiKey: "sample",
+    apiUrl: "http://internal",
+    workflowCommands: [rule],
+    runControl: conf,
+    userName: "helper",
+    fetch: async (input: URL, init: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/command")) {
+        const cmd = JSON.parse(String(init.body));
+        calls.push(cmd.action);
+        if (cmd.action === "runs") return Response.json({ runs: [run] });
+        expect(cmd.expected_run).toBe(id);
+        return Response.json({ ...run.status, state: cmd.action === "stop" ? "cancelled" : "running" });
+      }
+      if (url.pathname.endsWith("/output")) {
+        expect(url.searchParams.get("hand")).toBe(run.status.hand!);
+        expect(url.searchParams.get("user_id")).toBe(user);
+        return Response.json({ output: "build complete" });
+      }
+      if (url.pathname.endsWith("/users/me")) return Response.json({ id: bot });
+      if (url.pathname.includes("/posts/"))
+        return Response.json({
+          root_id: root,
+          user_id: bot,
+          channel_id: rule.channel,
+          props: { centaur_run_id: id },
+        });
+      if (url.pathname.includes("/users/email/")) {
+        const email = decodeURIComponent(url.pathname.split("/").pop()!);
+        return Response.json({
+          id: email.startsWith("owner") ? user : "x".repeat(26),
+          email,
+          delete_at: 0,
+          email_verified: email !== "invalid@example.org",
+        });
+      }
+      if (url.pathname.includes("/members/"))
+        return Response.json({ channel_id: rule.channel, user_id: url.pathname.split("/").pop() });
+      throw Error("unexpected path");
+    },
+  } as unknown as MattermostbotOptions;
+  return { options, calls };
+}
+test("binding requires a verified active identity and strict origins", async () => {
+  expect(configFromEnv({})).toBeUndefined();
+  expect(() => configFromEnv({ WORKFLOW_WEB_ORIGIN: "http://unsafe" })).toThrow();
+  await expect(identity(fixture().options, "invalid@example.org")).rejects.toThrow();
+});
+test("card action is scoped to its signed context and stop can only link to confirmation", async () => {
+  const { options, calls } = fixture();
+  const data = card(options, rule, root, id, run);
+  const context = data.props.attachments[0]!.actions[1]!.integration.context;
+  const body = { context, channel_id: rule.channel, user_id: user, post_id: post };
+  expect((await runAction(options, body)).ephemeral_text).toContain("#stop");
+  expect(calls).toEqual(["status"]);
+  await expect(
+    runAction(options, { ...body, context: { ...context, action: "status" } }),
+  ).rejects.toThrow();
+  await expect(
+    runAction(options, { ...body, context: { ...context, root: "a".repeat(26) } }),
+  ).rejects.toThrow();
+});
+test("workflow listener checks owner, origin, explicit confirmation and Hand ID", async () => {
+  const { options, calls } = fixture();
+  const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
+  const request = (
+    path: string,
+    subject = "owner",
+    method = "GET",
+    origin = conf.origin,
+    confirm = "",
+  ) =>
+    fetch(new URL("/api/runs/" + id + path, server.url), {
+      method,
+      headers: {
+        ...(subject ? { "cf-access-jwt-assertion": subject + "@example.org" } : {}),
+        origin,
+        "x-centaur-confirm": confirm,
+      },
+    });
+  try {
+    expect((await request("", "")).status).toBe(401);
+    expect((await request("", "member")).status).toBe(200);
+    expect((await request("/output/" + run.status.hand, "member")).status).toBe(403);
+    expect((await request("/output/hnd_cccccccccccc")).status).toBe(409);
+    expect((await request("/pty/" + run.status.hand, "member")).status).toBe(403);
+    expect(
+      (await request("/pty/" + run.status.hand, "owner", "GET", "https://elsewhere.example.org")).status,
+    ).toBe(403);
+    expect((await request("/output/" + run.status.hand)).status).toBe(200);
+    expect((await request("/stop", "member", "POST", conf.origin, id)).status).toBe(403);
+    expect((await request("/stop", "owner", "POST")).status).toBe(403);
+    expect((await request("/stop", "owner", "POST", conf.origin, id)).status).toBe(200);
+    expect(calls.filter((x) => x === "stop")).toHaveLength(1);
+    expect(
+      (
+        await fetch(new URL("/api/mattermost/commands", server.url), {
+          headers: { "cf-access-jwt-assertion": "owner@example.org" },
+        })
+      ).status,
+    ).toBe(404);
+  } finally {
+    server.stop(true);
+  }
+});
+test("interactive connection forwards bytes and closes only its own shell", async () => {
+  const { options } = fixture();
+  const upstream = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req, server) {
+      if (req.headers.get("authorization") !== "Bearer sample")
+        return new Response(null, { status: 403 });
+      if (!server.upgrade(req)) return new Response(null, { status: 400 });
+    },
+    websocket: {
+      message(ws, data) {
+        ws.send(data);
+      },
+    },
+  });
+  options.apiUrl = upstream.url.href;
+  const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
+  try {
+    const target = new URL("/api/runs/" + id + "/pty/" + run.status.hand, server.url);
+    target.protocol = "ws:";
+    const result = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(target.href, {
+        headers: { origin: conf.origin, "cf-access-jwt-assertion": "owner@example.org" },
+      } as unknown as string[]);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = () => ws.send(new TextEncoder().encode("example"));
+      ws.onmessage = (event) => {
+        resolve(new TextDecoder().decode(event.data));
+        ws.close();
+      };
+      ws.onerror = () => reject(Error("WebSocket error"));
+    });
+    expect(result).toBe("example");
+  } finally {
+    server.stop(true);
+    upstream.stop(true);
+  }
+});

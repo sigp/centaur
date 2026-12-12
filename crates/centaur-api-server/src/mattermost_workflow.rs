@@ -16,6 +16,7 @@ enum Action {
     Status,
     Stop,
     Attention,
+    Runs,
 }
 
 #[derive(Deserialize)]
@@ -26,6 +27,7 @@ pub(crate) struct Command {
     channel_id: String,
     root_id: Option<String>,
     user_id: Option<String>,
+    expected_run: Option<String>,
 }
 
 pub(crate) fn is_bot(caller: &AuthenticatedCaller) -> bool {
@@ -42,7 +44,7 @@ fn platform_id(value: &str) -> bool {
 impl Command {
     fn validate(&self) -> Result<(), ApiError> {
         let scope = match self.action {
-            Action::Attention => self.root_id.is_none() && self.user_id.is_none(),
+            Action::Attention | Action::Runs => self.root_id.is_none() && self.user_id.is_none(),
             Action::Status | Action::Stop => {
                 self.root_id.as_deref().is_some_and(platform_id)
                     && self.user_id.as_deref().is_some_and(platform_id)
@@ -70,6 +72,9 @@ struct Observation {
     checked: Option<i64>,
     hand: Option<String>,
     hand_state: Option<String>,
+    thread_key: Option<String>,
+    principal: Option<String>,
+    lease_id: Option<String>,
     profile: Option<String>,
     expires: Option<i64>,
     starts: i32,
@@ -88,7 +93,7 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
                extract(epoch FROM coalesce(t.cancelled_at,r.completed_at,r.failed_at))::bigint AS finished,
                CASE WHEN t.state = 'sleeping' THEN extract(epoch FROM r.available_at)::bigint END AS wake,
                c.state AS checkpoint, extract(epoch FROM c.updated_at)::bigint AS checked,
-               h.id AS hand, h.state AS hand_state, coalesce(h.profile,c.state->>'profile') AS profile,
+               h.id AS hand, h.state AS hand_state, h.thread_key, h.principal, h.lease_id, coalesce(h.profile,c.state->>'profile') AS profile,
                extract(epoch FROM least(h.deadline, h.lease_expires_at))::bigint AS expires,
                coalesce(u.starts,0) AS starts
         FROM absurd.t_centaur_workflows t
@@ -99,7 +104,7 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
             ORDER BY updated_at DESC LIMIT 1
         ) c ON true
         LEFT JOIN LATERAL (
-            SELECT id,state,profile,deadline,lease_expires_at FROM hand_boxes
+            SELECT id,state,profile,deadline,lease_expires_at,thread_key,principal,lease_id FROM hand_boxes
             WHERE thread_key='wf:' || replace(t.task_id::text,'-','') || ':agent:' || (t.params->>'workflow_name')
             ORDER BY (state='deleting'),created_at DESC LIMIT 1
         ) h ON true
@@ -110,9 +115,12 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
           AND t.idempotency_key='mattermost.workflow:' || (t.params #>> '{input,mattermost,root_id}')
           AND t.params #>> '{input,mattermost,user_id}' IS NOT NULL
           AND (($3::text IS NOT NULL AND t.idempotency_key='mattermost.workflow:' || $3)
-               OR ($3 IS NULL AND (t.state IN ('pending','running','sleeping') OR h.id IS NOT NULL)))
+               OR ($3 IS NULL AND (t.state IN ('pending','running','sleeping') OR h.id IS NOT NULL
+                 OR ($4 AND t.enqueue_at > now() - interval '7 days'))))
+        ORDER BY t.enqueue_at DESC
+        LIMIT CASE WHEN $4 THEN 64 ELSE NULL END
         "#)
-        .bind(&cmd.workflow_name).bind(&cmd.channel_id).bind(&cmd.root_id)
+        .bind(&cmd.workflow_name).bind(&cmd.channel_id).bind(&cmd.root_id).bind(cmd.action == Action::Runs)
         .fetch_all(pool).await.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
@@ -126,6 +134,17 @@ fn label(value: Option<&str>) -> Option<&str> {
 }
 
 impl Observation {
+    fn attachable(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "sleeping" | "pending")
+            && self.hand_state.as_deref() == Some("leased")
+            && self.deadline().is_some_and(|end| end > self.now)
+            && self.expires.is_some_and(|end| end > self.now)
+            && self.profile.is_some()
+            && self.thread_key.is_some()
+            && self.principal.is_some()
+            && self.lease_id.is_some()
+    }
+
     fn terminal(&self) -> bool {
         matches!(self.state.as_str(), "completed" | "cancelled" | "failed")
     }
@@ -204,6 +223,13 @@ async fn one(pool: &PgPool, cmd: &Command) -> Result<Observation, ApiError> {
         .await?
         .pop()
         .ok_or_else(|| ApiError::NotFound("No matching workflow in this thread".into()))?;
+    if cmd
+        .expected_run
+        .as_ref()
+        .is_some_and(|id| id != &row.run_id)
+    {
+        return Err(ApiError::NotFound("This workflow attempt has ended".into()));
+    }
     if cmd.action == Action::Stop && Some(&row.author) != cmd.user_id.as_ref() {
         return Err(ApiError::Forbidden(
             "Only the workflow starter can cancel".into(),
@@ -222,6 +248,22 @@ pub(crate) async fn command(
     }
     cmd.validate()?;
     let pool = state.pool()?;
+    if cmd.action == Action::Runs {
+        let runs: Vec<_> = lookup(&pool, &cmd)
+            .await?
+            .into_iter()
+            .filter(|r| platform_id(&r.root_id) && platform_id(&r.author))
+            .map(|r| {
+                let limit = r
+                    .profile
+                    .as_deref()
+                    .and_then(|p| state.hands()?.profile_daily_limit(p));
+                json!({"root_id":r.root_id,"author":r.author,"started":r.started,
+                    "attachable":r.attachable(),"status":r.status(limit)})
+            })
+            .collect();
+        return Ok(Json(json!({"runs":runs})));
+    }
     if cmd.action == Action::Attention {
         let alerts: Vec<_> = lookup(&pool, &cmd)
             .await?
@@ -249,6 +291,101 @@ pub(crate) async fn command(
     Ok(Json(row.status(limit)))
 }
 
+/// The ingress binds these IDs to a verified human, never to a caller-supplied
+/// principal or thread. Recheck the concrete attempt and lease while connected.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Attach {
+    workflow_name: String,
+    channel_id: String,
+    root_id: String,
+    user_id: String,
+    run_id: String,
+    hand: String,
+}
+
+pub(crate) struct LiveRun {
+    pool: PgPool,
+    cmd: Command,
+    pub(crate) hand: String,
+    pub(crate) lease: String,
+    pub(crate) principal: String,
+    pub(crate) thread: String,
+    pub(crate) profile: String,
+    pub(crate) author: String,
+}
+
+impl LiveRun {
+    async fn resolve(pool: PgPool, req: Attach) -> Result<Self, ApiError> {
+        let cmd = Command {
+            action: Action::Status,
+            workflow_name: req.workflow_name,
+            channel_id: req.channel_id,
+            root_id: Some(req.root_id),
+            user_id: Some(req.user_id),
+            expected_run: Some(req.run_id),
+        };
+        cmd.validate()?;
+        let row = one(&pool, &cmd).await?;
+        if Some(&row.author) != cmd.user_id.as_ref() {
+            return Err(ApiError::Forbidden(
+                "Only the workflow starter can connect".into(),
+            ));
+        }
+        if !row.attachable() || row.hand.as_ref() != Some(&req.hand) {
+            return Err(ApiError::NotFound("Original worker unavailable".into()));
+        }
+        let missing = || ApiError::NotFound("Missing worker binding".into());
+        Ok(Self {
+            pool,
+            cmd,
+            hand: req.hand,
+            lease: row.lease_id.ok_or_else(missing)?,
+            thread: row.thread_key.ok_or_else(missing)?,
+            principal: row.principal.ok_or_else(missing)?,
+            profile: row.profile.ok_or_else(missing)?,
+            author: row.author,
+        })
+    }
+
+    pub(crate) async fn current(&self) -> bool {
+        one(&self.pool, &self.cmd).await.is_ok_and(|row| {
+            row.attachable()
+                && row.hand.as_ref() == Some(&self.hand)
+                && row.lease_id.as_ref() == Some(&self.lease)
+                && row.author == self.author
+                && row.principal.as_ref() == Some(&self.principal)
+                && row.profile.as_ref() == Some(&self.profile)
+                && row.thread_key.as_ref() == Some(&self.thread)
+        })
+    }
+}
+
+pub(crate) async fn output(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    axum::extract::Query(req): axum::extract::Query<Attach>,
+) -> Result<Json<Value>, ApiError> {
+    if !is_bot(&caller) {
+        return Err(ApiError::Forbidden("Mattermost ingress required".into()));
+    }
+    let run = LiveRun::resolve(state.pool()?, req).await?;
+    crate::hands::workflow_output(state, run).await
+}
+
+pub(crate) async fn attach(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    axum::extract::Query(req): axum::extract::Query<Attach>,
+    ws: axum::extract::WebSocketUpgrade,
+) -> Result<axum::response::Response, ApiError> {
+    if !is_bot(&caller) {
+        return Err(ApiError::Forbidden("Mattermost ingress required".into()));
+    }
+    let run = LiveRun::resolve(state.pool()?, req).await?;
+    crate::hands::watch_workflow(state, run, ws).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +411,7 @@ mod tests {
             root_id: Some(root.clone()),
             action: Action::Status,
             user_id: Some("b".repeat(26)),
+            expected_run: None,
         };
         cmd.validate().unwrap();
         let (task, run): (String, String) = sqlx::query_as(
@@ -300,6 +438,52 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        let request = |user_id: String, id: String| Attach {
+            channel_id: channel.clone(),
+            workflow_name: "test_command".into(),
+            root_id: root.clone(),
+            user_id,
+            run_id: run.clone(),
+            hand: id,
+        };
+        assert!(
+            LiveRun::resolve(pool.clone(), request(author.clone(), hand.clone()))
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE hand_boxes SET principal='prn_test',lease_id=$2,deadline=now()+interval '1 hour',profile='test-profile' WHERE id=$1")
+            .bind(&hand).bind(format!("lease-{root}")).execute(&pool).await.unwrap();
+        assert!(matches!(
+            LiveRun::resolve(pool.clone(), request("b".repeat(26), hand.clone())).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            LiveRun::resolve(pool.clone(), request(author.clone(), "replacement".into()))
+                .await
+                .is_err()
+        );
+        let live = LiveRun::resolve(pool.clone(), request(author.clone(), hand.clone()))
+            .await
+            .unwrap();
+        assert!(live.current().await);
+        let mut stale = request(author.clone(), hand.clone());
+        stale.run_id = "stale".into();
+        assert!(LiveRun::resolve(pool.clone(), stale).await.is_err());
+        let list = Command {
+            action: Action::Runs,
+            workflow_name: cmd.workflow_name.clone(),
+            channel_id: channel.clone(),
+            root_id: None,
+            user_id: None,
+            expected_run: None,
+        };
+        assert!(
+            lookup(&pool, &list)
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.run_id == run)
+        );
         let view = one(&pool, &cmd).await.unwrap().status(Some(4));
         assert_eq!(view["hand"], hand);
         assert_eq!(view["model"], "test-model");
@@ -336,6 +520,7 @@ mod tests {
             .unwrap();
         let mut cancelled = one(&pool, &cmd).await.unwrap();
         assert!(cancelled.terminal());
+        assert!(!live.current().await);
         assert_eq!(cancelled.state, "cancelled");
         assert_eq!(cancelled.attention(), None);
         cancelled.now += 301;

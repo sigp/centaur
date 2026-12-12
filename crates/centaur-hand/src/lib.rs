@@ -152,6 +152,7 @@ pub(crate) struct AppState {
     calls: AtomicU64,
     workspace: PathBuf,
     active_ptys: Arc<AtomicUsize>,
+    job_tail: std::sync::Mutex<String>,
     /// Directory where per-turn credentials/session metadata are materialized
     /// (`$HOME/.centaur`, i.e., `<workspace>/../.centaur`).
     centaur_dir: PathBuf,
@@ -262,6 +263,7 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         calls: AtomicU64::new(0),
         workspace: config.workspace.clone(),
         active_ptys: Arc::new(AtomicUsize::new(0)),
+        job_tail: std::sync::Mutex::new(String::new()),
         centaur_dir,
         turn_auth: Mutex::new(TurnAuthState {
             active_calls: 0,
@@ -311,6 +313,7 @@ fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/tools/{name}", post(call_tool))
         .route("/files", get(get_file).put(put_file))
+        .route("/job-tail", get(job_tail))
         .route("/pty", get(pty::open_pty))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state)
@@ -484,7 +487,60 @@ async fn call_tool(
         Ok(Err(error)) => failure(error.to_string()),
         Err(error) => failure(format!("tool task failed: {error}")),
     };
+    // Observe completed polls. Calling job_wait on behalf of a viewer would
+    // consume the agent's output. Never retain tool inputs or shell traffic.
+    if matches!(name.as_str(), "job_start" | "job_wait" | "job_kill") {
+        let mut tail = state
+            .job_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        append_job_tail(&mut tail, &response);
+    }
     Json(response).into_response()
+}
+
+fn append_job_tail(tail: &mut String, response: &Value) {
+    const LIMIT: usize = 32768;
+    let output = response
+        .get("output")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !output.is_empty() && !tail.ends_with(output) {
+        tail.push_str(output);
+        if !tail.ends_with('\n') {
+            tail.push('\n');
+        }
+    }
+    if let Some(code) = response.get("exit_code").and_then(Value::as_i64) {
+        tail.push_str(&format!("[exit {code}]\n"));
+    }
+    if tail.len() > LIMIT {
+        let cut = tail.ceil_char_boundary(tail.len() - LIMIT);
+        tail.drain(..cut);
+    }
+}
+
+async fn job_tail(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let tail = state
+        .job_tail
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Json(json!({"output":tail.as_str()}))
+}
+
+#[cfg(test)]
+mod job_tail_tests {
+    #[test]
+    fn bounds_output_and_omits_inputs() {
+        let mut tail = String::new();
+        super::append_job_tail(
+            &mut tail,
+            &serde_json::json!({"input":"never","output":"χ".repeat(20000),"exit_code":0}),
+        );
+        assert!(tail.len() <= 32768 && tail.ends_with("[exit 0]\n"));
+        super::append_job_tail(&mut tail, &serde_json::json!({"args":"never"}));
+        assert!(!tail.contains("never"));
+    }
 }
 
 fn parse_tool_input(bytes: &[u8], freeform: bool) -> Result<ToolInput, String> {

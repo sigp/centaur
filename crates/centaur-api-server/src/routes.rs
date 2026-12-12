@@ -50,7 +50,9 @@ use crate::{
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
-    hands::{create_hand_lease, exec_hand_tool, pty_hand_session, release_hand_lease, touch_hand_lease},
+    hands::{
+        create_hand_lease, exec_hand_tool, pty_hand_session, release_hand_lease, touch_hand_lease,
+    },
     mattermost_proxy::mattermost_proxy_router,
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
@@ -380,6 +382,16 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             "/api/workflows/schedules",
             get(list_workflow_schedules),
             [(Method::GET, Capability::WorkflowsRead)],
+        )
+        .methods(
+            "/api/workflows/mattermost/output",
+            get(crate::mattermost_workflow::output),
+            [(Method::GET, Capability::WorkflowsWrite)],
+        )
+        .methods(
+            "/api/workflows/mattermost/pty",
+            get(crate::mattermost_workflow::attach),
+            [(Method::GET, Capability::WorkflowsWrite)],
         )
         .methods(
             "/api/workflows/mattermost/command",

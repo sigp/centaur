@@ -222,6 +222,7 @@ export type MattermostbotOptions = {
    */
   slashWorkflows?: readonly string[];
   /** Direct mentions mapped to fixed workflow names per channel. */
+  runControl?: import("./run-control").Config;
   workflowCommands?: readonly { channel: string; command: string; workflow: string }[];
   /**
    * Whether one-to-one Mattermost direct messages are accepted. Group
@@ -248,6 +249,7 @@ export type Mattermostbot = {
   chat: Chat;
   adapter: MattermostAdapterWithHealth;
   checkWorkflowAlerts: () => Promise<void>;
+  refreshRunCards: () => Promise<void>;
 };
 
 /** The Mattermost adapter plus a probe for its live websocket. */

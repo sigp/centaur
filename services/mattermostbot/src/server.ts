@@ -1,3 +1,5 @@
+import { configFromEnv } from "./run-control";
+import { startRunServer } from "./run-server";
 import { createMattermostbot, type MattermostbotOptions } from "./index";
 import {
   parseChannelDefaults,
@@ -118,6 +120,7 @@ const options: MattermostbotOptions = {
   maxPostChars: optionalNumberEnv("MATTERMOSTBOT_MAX_POST_CHARS"),
   postgresUrl,
   slashCommandTokens: optionalList("MATTERMOSTBOT_SLASH_COMMAND_TOKENS"),
+  runControl: configFromEnv(process.env),
   workflowCommands: parseWorkflowCommands(optionalEnv("MATTERMOSTBOT_WORKFLOW_COMMANDS")),
   slashWorkflows: optionalList("MATTERMOSTBOT_SLASH_WORKFLOWS"),
   stateKeyPrefix: optionalEnv("MATTERMOSTBOT_STATE_KEY_PREFIX"),
@@ -127,7 +130,8 @@ const options: MattermostbotOptions = {
   userName: stringEnv("MATTERMOSTBOT_USER_NAME", "centaur"),
 };
 
-const { app, chat, checkWorkflowAlerts } = createMattermostbot(options);
+const { app, chat, checkWorkflowAlerts, refreshRunCards } = createMattermostbot(options);
+const runServer = options.runControl ? startRunServer(options) : undefined;
 const server = Bun.serve({ port, fetch: app.fetch });
 
 log("info", "mattermostbot_started", {
@@ -142,6 +146,7 @@ const shutdown = async (signal: string): Promise<void> => {
       error: error instanceof Error ? error.message : String(error),
     }),
   );
+  runServer?.stop(true);
   server.stop();
   log("info", "mattermostbot_shutdown_complete", { signal });
   process.exit(0);
@@ -150,6 +155,20 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 
 await chat.initialize();
+if (runServer) {
+  let updating = false;
+  setInterval(async () => {
+    if (updating) return;
+    updating = true;
+    try {
+      await refreshRunCards();
+    } catch {
+      log("warn", "workflow_cards_failed", {});
+    } finally {
+      updating = false;
+    }
+  }, 30_000).unref();
+}
 if (options.workflowCommands?.length) {
   let checking = false;
   setInterval(async () => {
