@@ -247,6 +247,7 @@ export type Mattermostbot = {
   app: Hono;
   chat: Chat;
   adapter: MattermostAdapterWithHealth;
+  checkWorkflowAlerts: () => Promise<void>;
 };
 
 /** The Mattermost adapter plus a probe for its live websocket. */
@@ -255,7 +256,6 @@ export type MattermostAdapterWithHealth = MattermostAdapter & {
 };
 
 export type MattermostbotThreadState = {
-  workflowCommand?: { command: string; runId: string; userId: string };
   activeExecution?: boolean;
   /**
    * Epoch ms when `activeExecution` was last (re)confirmed; the flag is ignored

@@ -59,6 +59,12 @@ pub struct HandsRuntime {
 }
 
 impl HandsRuntime {
+    pub(crate) fn profile_daily_limit(&self, name: &str) -> Option<i32> {
+        self.profiles
+            .get(name)
+            .map(|profile| profile.max_starts_per_day)
+    }
+
     /// Build from api-rs's turn-token signer. The lease routes accept only
     /// tokens with the hands audience, never the Code Mode turn token.
     #[must_use]

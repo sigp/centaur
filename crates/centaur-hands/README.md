@@ -33,6 +33,9 @@ To launch a durable workflow from a direct Mattermost mention, configure
 `MATTERMOSTBOT_WORKFLOW_COMMANDS` on the bot with a JSON array such as
 `[{"channel":"channelid","command":"optimize","workflow":"builder_optimize"}]`.
 Only the named channel can launch that command. Use a new top-level post
-`@centaur !optimize <goal>` and reply `@centaur !optimize stop` as the
-original author to request cancellation. Restrict the workflow's starters
+`@centaur !optimize <goal>`. Reply `@centaur !optimize status` in the
+same thread to see the workflow and current Hand without using the lease.
+The original author can reply `@centaur !optimize stop` to cancel. The
+[bot guide](../../services/mattermostbot/README.md#workflow-commands)
+describes the limits and warnings. Restrict the workflow's starters
 to ingress and verify the destination in its handler.

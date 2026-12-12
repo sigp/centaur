@@ -11,37 +11,104 @@ test("workflow commands require explicit configuration and a leading bot mention
     .toEqual({command:"optimize",goal:"measure\nthen improve"});
 });
 
-import { encodeMattermostThreadKey, handleWorkflowCommand } from "../src/index";
+import { createMemoryState } from "@chat-adapter/state-memory";
+import { checkWorkflowAlerts, encodeMattermostThreadKey, handleWorkflowCommand } from "../src/index";
 
-test("workflow launches and cancellation are scoped to the channel, original post and author", async () => {
-  type Args = Parameters<typeof handleWorkflowCommand>;
-  const calls: [string, unknown][] = [];
-  const state = {};
+type Args = Parameters<typeof handleWorkflowCommand>;
+const rule = { channel: "alpha", command: "optimize", workflow: "fixed" };
+const message = (userId: string, text: string, id = "post1") => ({
+  id, text, author: { userId, isBot: false },
+} as Args[1]);
+
+test("thread commands survive a bot restart, show limits and confirm cancellation", async () => {
+  const calls: [string, Record<string, unknown>][] = [];
+  const replies: string[] = [];
   const thread = {
     id: encodeMattermostThreadKey("alpha", "post1"),
-    state, setState: async (data: object) => Object.assign(state, data),
-    post: async () => {},
-  } as unknown as Args[0];
-  const message = (userId: string, text: string, id = "post1") => ({
-    id, text, author: { userId, isBot: false },
-  } as Args[1]);
+    post: async (text: string) => replies.push(text),
+  } as unknown as Args[0]; // No in-memory state or subscription.
   const options = {
     apiUrl: "http://test.local",
-    workflowCommands: [{ channel: "alpha", command: "optimize", workflow: "fixed" }],
+    workflowCommands: [rule],
     fetch: async (url: URL, args: RequestInit) => {
-      calls.push([url.pathname, JSON.parse(String(args.body))]);
+      const body = JSON.parse(String(args.body));
+      calls.push([url.pathname, body]);
+      if (body.action === "stop" && body.user_id !== "alice") return new Response("", {status:403});
+      if (body.action === "stop") return Response.json({ state: "cancelled", hand: "one", hand_state: "deleting" });
+      if (body.action === "status") return Response.json({
+        state: "sleeping", phase: "WAIT", turns: 12, max_turns: 48, elapsed_seconds: 4500,
+        remaining_seconds: 36000, next_check_seconds: 120, last_check_seconds: 20,
+        model: "example", profile: "fast", hand: "one", hand_state: "leased", starts_left: 2,
+        summary: "@all private",
+      });
       return Response.json({ run_id: "abc" });
     },
   } as unknown as Args[2];
   const start = message("alice", "@centaur !optimize speed");
   expect(await handleWorkflowCommand(thread, start, { ...options, workflowCommands: [] })).toBe(false);
   await handleWorkflowCommand(thread, start, options);
-  await handleWorkflowCommand(thread, message("bob", "@centaur !optimize stop", "post2"), options);
-  await handleWorkflowCommand(thread, message("alice", "@centaur !optimize more", "post3"), options);
-  expect(calls).toEqual([["/api/workflows/runs", {
+  expect(replies.at(-1)).toContain("!optimize status");
+  await handleWorkflowCommand(thread, message("bob", "@centaur !optimize STATUS", "post2"), options);
+  for (const value of ["sleeping", "36/48", "1h 15m", "10h 0m", "2m", "20s", "example", "one", "leased", "2 shared"]) {
+    expect(replies.at(-1)).toContain(value);
+  }
+  expect(replies.at(-1)).not.toContain("private");
+  await handleWorkflowCommand(thread, message("bob", "@centaur !optimize stop", "post3"), options);
+  expect(replies.at(-1)).toContain("Only the person");
+  await handleWorkflowCommand(thread, message("alice", "@centaur !optimize more", "post4"), options);
+  await handleWorkflowCommand(thread, message("alice", "@centaur !optimize stop", "post5"), options);
+  expect(replies.at(-1)).toContain("cancelled");
+  expect(replies.at(-1)).toContain("deleting");
+  expect(calls[0]).toEqual(["/api/workflows/runs", {
     workflow_name: "fixed", idempotency_key: "mattermost.workflow:post1",
     input: { goal: "speed", mattermost: { channel_id: "alpha", root_id: "post1", user_id: "alice" } },
-  }]]);
-  await handleWorkflowCommand(thread, message("alice", "@centaur !optimize stop", "post4"), options);
-  expect(calls[1]?.[0]).toBe("/api/workflows/runs/abc/cancel");
+  }]);
+  expect(calls.slice(1)).toEqual([["status","bob"],["stop","bob"],["stop","alice"]].map(([action, user_id]) =>
+    ["/api/workflows/mattermost/command", { action, user_id, root_id: "post1", channel_id: "alpha", workflow_name: "fixed" }]));
+});
+
+test("top-level status and stop never launch jobs; lookup failures never claim success", async () => {
+  const replies: string[] = [];
+  const thread = { id: encodeMattermostThreadKey("alpha", "post1"),
+    post: async (text: string) => replies.push(text) } as unknown as Args[0];
+  let calls = 0;
+  const options = { apiUrl:"http://api.local", workflowCommands: [rule], fetch: async () => {
+    calls++; return new Response("", {status:503});
+  }} as unknown as Args[2];
+  for (const action of ["status", "stop"]) {
+    await handleWorkflowCommand(thread, message("bob", `@centaur !optimize ${action}`), options);
+    expect(replies.at(-1)).toContain("original");
+  }
+  expect(calls).toBe(0);
+  await handleWorkflowCommand(thread, message("bob", "@centaur !optimize stop", "post2"), options);
+  expect(replies.at(-1)).toContain("Could not confirm");
+  expect(calls).toBe(1);
+});
+
+test("alerts recheck team visibility, ignore unknown reasons and deduplicate across polls", async () => {
+  const state = createMemoryState();
+  await state.connect();
+  const posts: unknown[] = [];
+  const root = "x".repeat(26);
+  const alert = { root_id: root, run_id: "01dbdf44-2fe2-4a4c-8b43-bcd386077852", reason: "stalled" };
+  const options = {
+    workflowCommands: [rule], apiUrl: "http://api.local", baseUrl: "http://alerts.local", teamAllowlist: ["team"],
+    fetch: async (url: string | URL, args: RequestInit) => {
+      if (String(url).includes("/channels/")) return Response.json({ id: rule.channel, team_id: "team", type: "O" });
+      if (String(url).endsWith("/posts")) {
+        posts.push(JSON.parse(String(args.body)));
+        return Response.json({id:"posted"});
+      }
+      return Response.json({alerts: [alert, {...alert,reason:"private"}, {...alert,root_id:""}]});
+    },
+  } as unknown as Args[2];
+  try {
+    await checkWorkflowAlerts({...options, teamAllowlist:[]}, state);
+    expect(posts).toHaveLength(0);
+    await checkWorkflowAlerts(options, state);
+    await checkWorkflowAlerts(options, state);
+    expect(posts).toEqual([{channel_id:"alpha",root_id:root,message:expect.stringContaining("!optimize status")}]);
+  } finally {
+    await state.disconnect();
+  }
 });

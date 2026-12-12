@@ -1,0 +1,350 @@
+//! Narrow projection for a verified chat ingress. Looking never touches a Hand,
+//! opens an execution, reads a transcript, or grants workflow-list access.
+use axum::{Extension, Json, extract::State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+use crate::{
+    ApiError, AppState,
+    auth::{AuthenticatedCaller, CallerClass},
+};
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Status,
+    Stop,
+    Attention,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Command {
+    action: Action,
+    workflow_name: String,
+    channel_id: String,
+    root_id: Option<String>,
+    user_id: Option<String>,
+}
+
+pub(crate) fn is_bot(caller: &AuthenticatedCaller) -> bool {
+    caller.class() == CallerClass::Ingress && caller.identity() == "mattermostbot"
+}
+
+fn platform_id(value: &str) -> bool {
+    value.len() == 26
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+impl Command {
+    fn validate(&self) -> Result<(), ApiError> {
+        let scope = match self.action {
+            Action::Attention => self.root_id.is_none() && self.user_id.is_none(),
+            Action::Status | Action::Stop => {
+                self.root_id.as_deref().is_some_and(platform_id)
+                    && self.user_id.as_deref().is_some_and(platform_id)
+            }
+        };
+        if !scope || !platform_id(&self.channel_id) || self.workflow_name.is_empty() {
+            return Err(ApiError::BadRequest("Invalid workflow origin".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Observation {
+    root_id: String,
+    author: String,
+    run_id: String,
+    state: String,
+    outcome: Option<String>,
+    now: i64,
+    started: i64,
+    finished: Option<i64>,
+    wake: Option<i64>,
+    checkpoint: Option<Value>,
+    checked: Option<i64>,
+    hand: Option<String>,
+    hand_state: Option<String>,
+    profile: Option<String>,
+    expires: Option<i64>,
+    starts: i32,
+}
+
+// The idempotency key and the original input must both match. Follow the
+// task across retries. Only the workflow-owned thread can supply a Hand here.
+async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiError> {
+    sqlx::query_as::<_, Observation>(r#"
+        SELECT t.params #>> '{input,mattermost,root_id}' AS root_id,
+               t.params #>> '{input,mattermost,user_id}' AS author,
+               r.run_id::text AS run_id, t.state,
+               t.completed_payload #>> '{output,status}' AS outcome,
+               extract(epoch FROM now())::bigint AS now,
+               extract(epoch FROM t.enqueue_at)::bigint AS started,
+               extract(epoch FROM coalesce(t.cancelled_at,r.completed_at,r.failed_at))::bigint AS finished,
+               CASE WHEN t.state = 'sleeping' THEN extract(epoch FROM r.available_at)::bigint END AS wake,
+               c.state AS checkpoint, extract(epoch FROM c.updated_at)::bigint AS checked,
+               h.id AS hand, h.state AS hand_state, coalesce(h.profile,c.state->>'profile') AS profile,
+               extract(epoch FROM least(h.deadline, h.lease_expires_at))::bigint AS expires,
+               coalesce(u.starts,0) AS starts
+        FROM absurd.t_centaur_workflows t
+        JOIN absurd.r_centaur_workflows r ON r.run_id=t.last_attempt_run AND r.task_id=t.task_id
+        LEFT JOIN LATERAL (
+            SELECT state, updated_at FROM absurd.c_centaur_workflows
+            WHERE task_id=t.task_id AND checkpoint_name LIKE 'bounded:v1:%' AND status='committed'
+            ORDER BY updated_at DESC LIMIT 1
+        ) c ON true
+        LEFT JOIN LATERAL (
+            SELECT id,state,profile,deadline,lease_expires_at FROM hand_boxes
+            WHERE thread_key='wf:' || replace(t.task_id::text,'-','') || ':agent:' || (t.params->>'workflow_name')
+            ORDER BY (state='deleting'),created_at DESC LIMIT 1
+        ) h ON true
+        LEFT JOIN hand_profile_usage u ON u.profile=coalesce(h.profile,c.state->>'profile')
+             AND u.day=(now() AT TIME ZONE 'UTC')::date
+        WHERE t.task_name='centaur.workflow' AND t.params->>'workflow_name'=$1
+          AND t.params #>> '{input,mattermost,channel_id}'=$2
+          AND t.idempotency_key='mattermost.workflow:' || (t.params #>> '{input,mattermost,root_id}')
+          AND t.params #>> '{input,mattermost,user_id}' IS NOT NULL
+          AND (($3::text IS NOT NULL AND t.idempotency_key='mattermost.workflow:' || $3)
+               OR ($3 IS NULL AND (t.state IN ('pending','running','sleeping') OR h.id IS NOT NULL)))
+        "#)
+        .bind(&cmd.workflow_name).bind(&cmd.channel_id).bind(&cmd.root_id)
+        .fetch_all(pool).await.map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+fn label(value: Option<&str>) -> Option<&str> {
+    value.filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
+    })
+}
+
+impl Observation {
+    fn terminal(&self) -> bool {
+        matches!(self.state.as_str(), "completed" | "cancelled" | "failed")
+    }
+
+    fn number(&self, key: &str) -> Option<i64> {
+        self.checkpoint
+            .as_ref()?
+            .get(key)?
+            .as_i64()
+            .filter(|v| *v >= 0)
+    }
+
+    fn deadline(&self) -> Option<i64> {
+        self.number("deadline")
+            .into_iter()
+            .chain(self.expires)
+            .min()
+    }
+
+    fn next_check(&self) -> Option<i64> {
+        self.wake.or_else(|| self.number("next_check"))
+    }
+
+    fn attention(&self) -> Option<&'static str> {
+        // Allow cleanup and queue jitter. A planned sleep is never a missed
+        // heartbeat. After wake, allow a full 15-minute turn plus five minutes.
+        if self.terminal() {
+            return (self.hand.is_some() && self.finished.is_some_and(|t| self.now - t > 300))
+                .then_some("cleanup");
+        }
+        if self.deadline().is_some_and(|t| self.now - t > 300) {
+            return Some("expired");
+        }
+        let last = self.checked.unwrap_or(self.started);
+        if self.hand.is_none()
+            && self.checkpoint.as_ref().and_then(|c| c["phase"].as_str()) == Some("WAIT")
+            && self.now - last > 300
+        {
+            return Some("worker_missing");
+        }
+        let expected = self.next_check().unwrap_or(last).max(last);
+        (self.now - expected > 1200).then_some("stalled")
+    }
+
+    fn status(&self, daily_limit: Option<i32>) -> Value {
+        let cp = self.checkpoint.as_ref().unwrap_or(&Value::Null);
+        let phase = cp["phase"].as_str().filter(|s| {
+            matches!(
+                *s,
+                "STARTING" | "PROVISIONING" | "CONTINUE" | "WAIT" | "DONE" | "BLOCKED" | "LIMITED"
+            )
+        });
+        let outcome = self
+            .outcome
+            .as_deref()
+            .filter(|s| matches!(*s, "done" | "limited" | "blocked"));
+        let end = self.finished.unwrap_or(self.now);
+        json!({
+            "run_id": self.run_id, "state": self.state, "outcome": outcome,
+            "phase": phase, "model": label(cp["model"].as_str()),
+            "elapsed_seconds": (end - self.started).max(0),
+            "last_check_seconds": self.checked.map(|t| (self.now - t).max(0)),
+            "next_check_seconds": self.next_check().filter(|t| !self.terminal() && *t > self.now).map(|t| t - self.now),
+            "remaining_seconds": self.deadline().filter(|_| !self.terminal()).map(|t| (t - self.now).max(0)),
+            "turns": self.number("turns"), "max_turns": self.number("max_turns"),
+            "hand": label(self.hand.as_deref()), "hand_state": self.hand_state,
+            "profile": label(self.profile.as_deref()),
+            "starts_left": daily_limit.map(|n| (n - self.starts).max(0)),
+            "attention": self.attention()
+        })
+    }
+}
+
+async fn one(pool: &PgPool, cmd: &Command) -> Result<Observation, ApiError> {
+    let row = lookup(pool, cmd)
+        .await?
+        .pop()
+        .ok_or_else(|| ApiError::NotFound("No matching workflow in this thread".into()))?;
+    if cmd.action == Action::Stop && Some(&row.author) != cmd.user_id.as_ref() {
+        return Err(ApiError::Forbidden(
+            "Only the workflow starter can cancel".into(),
+        ));
+    }
+    Ok(row)
+}
+
+pub(crate) async fn command(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Json(cmd): Json<Command>,
+) -> Result<Json<Value>, ApiError> {
+    if !is_bot(&caller) {
+        return Err(ApiError::Forbidden("Mattermost ingress required".into()));
+    }
+    cmd.validate()?;
+    let pool = state.pool()?;
+    if cmd.action == Action::Attention {
+        let alerts: Vec<_> = lookup(&pool, &cmd)
+            .await?
+            .into_iter()
+            .filter_map(|row| {
+                let reason = row.attention()?;
+                platform_id(&row.root_id).then(|| {
+                    json!({
+                        "root_id": row.root_id, "run_id": row.run_id, "reason": reason
+                    })
+                })
+            })
+            .collect();
+        return Ok(Json(json!({"alerts": alerts})));
+    }
+    let mut row = one(&pool, &cmd).await?;
+    if cmd.action == Action::Stop && !row.terminal() {
+        state.workflows()?.cancel_run(&row.run_id).await?;
+        row = one(&pool, &cmd).await?;
+    }
+    let limit = row
+        .profile
+        .as_deref()
+        .and_then(|p| state.hands()?.profile_daily_limit(p));
+    Ok(Json(row.status(limit)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
+
+    #[tokio::test]
+    async fn observes_only_the_original_thread_and_follows_durable_state() {
+        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        PgSessionStore::new(pool.clone())
+            .run_migrations(TextSearchBackend::Postgres)
+            .await
+            .unwrap();
+        let root = uuid::Uuid::new_v4().simple().to_string()[..26].to_string();
+        let channel = "c".repeat(26);
+        let author = "a".repeat(26);
+        let mut cmd = Command {
+            workflow_name: "test_command".into(),
+            channel_id: channel.clone(),
+            root_id: Some(root.clone()),
+            action: Action::Status,
+            user_id: Some("b".repeat(26)),
+        };
+        cmd.validate().unwrap();
+        let (task, run): (String, String) = sqlx::query_as(
+            "SELECT task_id::text, run_id::text FROM absurd.spawn_task('centaur_workflows', 'centaur.workflow', $1, $2)"
+        ).bind(json!({"workflow_name":cmd.workflow_name,"input":{"goal":"private",
+            "mattermost":{"root_id":root, "channel_id":channel, "user_id":author}}}))
+          .bind(json!({"idempotency_key":format!("mattermost.workflow:{root}")}))
+          .fetch_one(&pool).await.unwrap();
+        let row = one(&pool, &cmd).await.unwrap();
+        assert_eq!(row.run_id, run);
+        let deadline = row.now + 3600;
+        sqlx::query("INSERT INTO absurd.c_centaur_workflows (task_id,checkpoint_name,state,updated_at)
+            VALUES ($1::text::uuid,'bounded:v1:trial:5:WAIT',$2,now()-interval '30 minutes')")
+            .bind(&task).bind(json!({"phase":"WAIT","turns":5,"max_turns":12,"model":"test-model",
+                "profile":"test-profile","deadline":deadline,"next_check":row.now+900,"private":"private"}))
+            .execute(&pool).await.unwrap();
+        let hand = format!("hand-{root}");
+        sqlx::query(
+            "INSERT INTO hand_boxes (id, state, thread_key, lease_expires_at)
+            VALUES ($1,'leased',$2,now()+interval '15 minutes')",
+        )
+        .bind(&hand)
+        .bind(format!("wf:{}:agent:test_command", task.replace('-', "")))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let view = one(&pool, &cmd).await.unwrap().status(Some(4));
+        assert_eq!(view["hand"], hand);
+        assert_eq!(view["model"], "test-model");
+        assert_eq!(view["starts_left"], 4);
+        assert_eq!(view["turns"], 5);
+        assert!(view["remaining_seconds"].as_i64().unwrap() <= 900);
+        assert!(!view.to_string().contains("private"));
+        assert!(view["attention"].is_null()); // healthy long sleep
+        cmd.channel_id = "d".repeat(26);
+        assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
+        cmd.channel_id = channel;
+        cmd.root_id = Some("e".repeat(26));
+        assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
+        cmd.root_id = Some(root);
+        cmd.workflow_name = "wrong".into();
+        assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
+        cmd.workflow_name = "test_command".into();
+        cmd.action = Action::Stop;
+        assert!(matches!(
+            one(&pool, &cmd).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        cmd.user_id = Some(author);
+        let mut row = one(&pool, &cmd).await.unwrap();
+        row.now += 1300;
+        assert_eq!(row.attention(), Some("expired"));
+        row.expires = None;
+        row.now += 900;
+        assert_eq!(row.attention(), Some("stalled"));
+        sqlx::query("SELECT absurd.cancel_task('centaur_workflows',$1::text::uuid)")
+            .bind(&task)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut cancelled = one(&pool, &cmd).await.unwrap();
+        assert!(cancelled.terminal());
+        assert_eq!(cancelled.state, "cancelled");
+        assert_eq!(cancelled.attention(), None);
+        cancelled.now += 301;
+        assert_eq!(cancelled.attention(), Some("cleanup"));
+        sqlx::query("DELETE FROM hand_boxes WHERE id=$1")
+            .bind(&hand)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(one(&pool, &cmd).await.unwrap().hand.is_none());
+    }
+}

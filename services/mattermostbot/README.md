@@ -2,6 +2,18 @@
 
 Mattermost chat ingress for the Centaur agent. The service uses Chat SDK's `chat-adapter-mattermost` WebSocket transport, forwards allowlisted mentions and mention-gated subscribed-thread follow-ups to api-rs, and renders each reply in the same Mattermost thread in the background so the thread lock is released while a turn runs.
 
+## Workflow commands
+
+Configure a JSON array in `MATTERMOSTBOT_WORKFLOW_COMMANDS` to bind a channel and command to a workflow. For example, use `[{"channel":"<channel-id>","command":"trial","workflow":"trial_run"}]` with a real channel ID. The workflow must independently check its origin. Team admission and direct mentions still apply.
+
+- Start a top-level post with `@centaur !trial <goal>`. The first post is the durable lookup key.
+- Reply in that thread with `@centaur !trial status`. A member who can see the thread can read the run state and worker details. The status request starts no agent, opens no shell and never renews a lease.
+- Only the starter can use `@centaur !trial stop` in that thread. Check the returned state and worker registration separately. A cancelled task can still have a worker pending cleanup.
+
+The bot uses the ingress-only `POST /api/workflows/mattermost/command` route. The API matches the workflow, channel, root post and launch key, follows the current attempt and returns a limited summary. It never returns the prompt, result text, logs or credentials. Optional committed `bounded:v1:` checkpoints supply phase, configured model, profile, turn limits and Unix-second deadline and next check. The last update measures workflow activity. The daily count is shared across the profile and resets at UTC midnight.
+
+Every three minutes the bot checks configured pairs for missed checks, expired runs, missing workers and delayed cleanup. The first warning allows a full 15-minute turn and five minutes of slack after a scheduled wake. Expiry, missing workers and cleanup get five minutes of grace. Warnings go to the original thread once per attempt and reason per day, with deduplication in the bot state store. They never cancel jobs.
+
 ## Behavior
 
 - Team admission is fail-closed: `MATTERMOSTBOT_TEAM_ALLOWLIST` accepts
@@ -99,6 +111,7 @@ Run one replica per bot token. Two consumers on one Mattermost token receive the
 | `MATTERMOSTBOT_TEAM_ALLOWLIST` | Yes to do anything | Comma/space-separated Mattermost team names or IDs. Empty means inert. |
 | `MATTERMOSTBOT_DIRECT_MESSAGES` | No | Allow one-to-one (`D`) direct-message channels when `true`; group (`G`) messages remain refused. |
 | `MATTERMOSTBOT_SLASH_COMMAND_TOKENS` | No | Comma/space-separated slash-command tokens. Unset or empty disables `/api/mattermost/commands`. Keep secret. |
+| `MATTERMOSTBOT_WORKFLOW_COMMANDS` | No | JSON array of channel, command and workflow bindings. Defaults to disabled. |
 | `MATTERMOSTBOT_SLASH_WORKFLOWS` | No | Comma/space-separated workflow names allowed by `/centaur run`; empty disables `run`. |
 | `MATTERMOSTBOT_TRIGGER_BOT_ALLOWLIST` | No | Comma/space-separated bot author IDs allowed to trigger or append. |
 | `MATTERMOSTBOT_MAX_POST_CHARS` | No | Maximum answer post size; defaults to `16000` (below Mattermost's default `16383` limit). |
