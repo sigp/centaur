@@ -140,12 +140,14 @@ mod tests {
             Ok(None)
         }
 
-        async fn get_principal(
+        async fn get_tool_principal(
             &self,
             principal: &str,
-        ) -> Result<centaur_iron_control::Principal, centaur_iron_control::IronControlError>
-        {
-            Ok(test_principal(principal))
+        ) -> Result<
+            (centaur_iron_control::Principal, Vec<String>),
+            centaur_iron_control::IronControlError,
+        > {
+            Ok((test_principal(principal), Vec::new()))
         }
     }
 

@@ -129,7 +129,15 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
         create_if_missing: bool,
     ) -> Result<Option<Principal>, IronControlError>;
 
-    async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
+    async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+        Ok(self.get_tool_principal(principal).await?.0)
+    }
+
+    /// The principal plus all applicable connector restrictions.
+    async fn get_tool_principal(
+        &self,
+        principal: &str,
+    ) -> Result<(Principal, Vec<String>), IronControlError>;
 }
 
 #[async_trait::async_trait]
@@ -154,6 +162,13 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
         SessionRegistrar::get_principal(self, principal).await
+    }
+
+    async fn get_tool_principal(
+        &self,
+        principal: &str,
+    ) -> Result<(Principal, Vec<String>), IronControlError> {
+        SessionRegistrar::get_tool_principal(self, principal).await
     }
 }
 
@@ -607,6 +622,35 @@ pub struct ToolHostToolFilter {
     pub blocklist: Option<String>,
 }
 
+impl ToolHostToolFilter {
+    /// Intersect with the deployment's allowed connectors, preserving its
+    /// blocklist. Both the signed turn grant and MCP consume this filter.
+    fn restrict_to_roles(&mut self, lists: &[String]) -> Result<(), SessionRuntimeError> {
+        if lists.is_empty() {
+            return Ok(());
+        }
+        let mut policy = codemode_tool_policy(self);
+        for list in lists {
+            let allowed: BTreeSet<_> = list
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && policy.allows(name))
+                .map(str::to_owned)
+                .collect();
+            // Empty CSV means unrestricted to the deployment parser. Never
+            // serialize an empty intersection as an empty string.
+            if allowed.is_empty() {
+                return Err(SessionRuntimeError::BadRequest(
+                    "no connectors allowed by the assigned roles and deployment".to_owned(),
+                ));
+            }
+            policy.allowlist = Some(allowed.into_iter().collect());
+        }
+        self.allowlist = policy.allowlist.map(|names| names.join(","));
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolHostCallPolicy {
     principal_id: String,
@@ -967,32 +1011,27 @@ impl SessionRuntime {
         let harness = self.default_harness();
         let spec =
             (self.sandbox_runtime.spec_factory)(&thread_key, "mcp-tool-catalog", &harness, None);
-        let primary_caps = self
-            .resolve_sandbox_capabilities(Some(principal_id))
-            .await?;
-        let capabilities = match fallback_principal_id
+        let (primary, mut lists) = self.iron_control.get_tool_principal(principal_id).await?;
+        let mut capabilities = sandbox_capabilities_from_principal(&primary);
+        if let Some(fallback_id) = fallback_principal_id
             .map(str::trim)
             .filter(|fb| !fb.is_empty() && *fb != principal_id)
         {
-            Some(fallback_id) => match self.resolve_sandbox_capabilities(Some(fallback_id)).await {
-                Ok(fallback_caps) => union_sandbox_capabilities(primary_caps, fallback_caps),
-                Err(error) => {
-                    warn!(
-                        component = COMPONENT_SESSION_RUNTIME,
-                        event = "session_fallback_capabilities_load_failed",
-                        principal_id = principal_id,
-                        fallback_principal_id = fallback_id,
-                        %error,
-                        "failed to load fallback principal capabilities; continuing with primary only"
-                    );
-                    primary_caps
-                }
-            },
-            None => primary_caps,
-        };
+            // Both identities can supply credentials. Neither can widen the
+            // other's tool access. A failed lookup must not skip a restriction.
+            let (fallback, restrictions) =
+                self.iron_control.get_tool_principal(fallback_id).await?;
+            capabilities = union_sandbox_capabilities(
+                capabilities,
+                sandbox_capabilities_from_principal(&fallback),
+            );
+            lists.extend(restrictions);
+        }
+        let mut tool_filter = tool_host_tool_filter_from_spec(spec, &capabilities);
+        tool_filter.restrict_to_roles(&lists)?;
         Ok(ToolHostCallPolicy {
             principal_id: principal_id.to_owned(),
-            tool_filter: tool_host_tool_filter_from_spec(spec, &capabilities),
+            tool_filter,
             sandbox_capabilities: capabilities,
         })
     }
@@ -4180,7 +4219,14 @@ impl SessionRuntime {
         let Some(principal_id) = iron_control_principal else {
             return Ok(SessionSandboxCapabilities::default_enabled());
         };
-        let principal = self.iron_control.get_principal(principal_id).await?;
+        // This path starts or reuses a legacy shell sandbox. Its tool shims
+        // cannot enforce the per-request Code Mode policy.
+        let (principal, lists) = self.iron_control.get_tool_principal(principal_id).await?;
+        if !lists.is_empty() {
+            return Err(SessionRuntimeError::BadRequest(
+                "a role tool allowlist requires the nanocode harness".to_owned(),
+            ));
+        }
         Ok(sandbox_capabilities_from_principal(&principal))
     }
 
@@ -8807,6 +8853,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_turn_and_mcp_respect_restricted_roles_on_either_identity() {
+        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
+
+        let fake = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake.url(), fake.signer()).unwrap();
+        let (private, public) = testing::pair();
+        let runtime = nanocode_test_runtime(&brain).with_codemode_token_signer(Some(Arc::new(
+            TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+        )));
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+        let thread = nanocode_test_thread_key();
+        let mut session = nanocode_test_session(&thread);
+
+        for (primary, fallback) in [
+            ("prn_public", None),
+            ("prn_public", Some("prn_test")),
+            ("prn_test", Some("prn_public")),
+        ] {
+            session.iron_control_principal = Some(primary.to_owned());
+            let (token, _) = runtime
+                .brain_tool_token(&thread, &session, "turn", None, fallback, None)
+                .await
+                .unwrap();
+            let claims = verifier.verify(&token).unwrap();
+            assert_eq!(claims.tools.allowlist, Some(vec!["github".to_owned()]));
+        }
+        let mcp = runtime
+            .resolve_tool_host_call_policy("prn_public")
+            .await
+            .unwrap();
+        assert_eq!(mcp.tool_filter().allowlist.as_deref(), Some("github"));
+        assert!(
+            runtime
+                .resolve_sandbox_capabilities(Some("prn_public"))
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .resolve_sandbox_capabilities(Some("prn_test"))
+                .await
+                .is_ok()
+        );
+        session.iron_control_principal = Some("prn_public".to_owned());
+        assert!(
+            runtime
+                .brain_tool_token(&thread, &session, "turn", None, Some("prn_other"), None)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn nanocode_turns_carry_a_code_mode_token_for_the_session_principal() {
         use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
 
@@ -9877,6 +9976,44 @@ mod tests {
         assert_eq!(spec.mounts[0].target_path, "/workspace");
         assert_eq!(env_value(&spec, CENTAUR_SKILL_DIRS_ENV), None);
         assert_eq!(env_value(&spec, CENTAUR_PUBLIC_SKILL_DIRS_ENV), None);
+    }
+
+    #[test]
+    fn role_allowlists_only_narrow_deployment_tools() {
+        let original = ToolHostToolFilter {
+            allowlist: Some("github,fetch,internal".to_owned()),
+            blocklist: Some("internal".to_owned()),
+        };
+        let mut filter = original.clone();
+        filter.restrict_to_roles(&[]).unwrap();
+        assert_eq!(filter, original);
+        filter
+            .restrict_to_roles(&[
+                " github,github,internal,other,fetch".to_owned(),
+                "github,other,internal".to_owned(),
+            ])
+            .unwrap();
+        assert_eq!(filter.allowlist.as_deref(), Some("github"));
+        assert_eq!(filter.blocklist, original.blocklist);
+        let policy = codemode_tool_policy(&filter);
+        assert!(policy.allows("github"));
+        for denied in [
+            "fetch",
+            "internal",
+            "other",
+            "github_admin",
+            "centaur_skills",
+        ] {
+            assert!(!policy.allows(denied));
+        }
+        let mut unrestricted = ToolHostToolFilter::default();
+        unrestricted
+            .restrict_to_roles(&["github".to_owned()])
+            .unwrap();
+        assert_eq!(unrestricted.allowlist.as_deref(), Some("github"));
+        for denied in [" , ", "internal", "other", "fetch"] {
+            assert!(filter.restrict_to_roles(&[denied.to_owned()]).is_err());
+        }
     }
 
     #[test]
@@ -11507,7 +11644,10 @@ mod adoption_tests {
             Ok(None)
         }
 
-        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+        async fn get_tool_principal(
+            &self,
+            principal: &str,
+        ) -> Result<(Principal, Vec<String>), IronControlError> {
             let _ = principal;
             Err(IronControlError::ConsoleDb(
                 centaur_console_db::Error::Database(sqlx::Error::PoolTimedOut),
@@ -11543,8 +11683,16 @@ mod adoption_tests {
             Ok(None)
         }
 
-        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
-            Ok(test_principal(principal))
+        async fn get_tool_principal(
+            &self,
+            principal: &str,
+        ) -> Result<(Principal, Vec<String>), IronControlError> {
+            let lists = match principal {
+                "prn_public" => vec!["github".to_owned()],
+                "prn_other" => vec!["calendar".to_owned()],
+                _ => Vec::new(),
+            };
+            Ok((test_principal(principal), lists))
         }
     }
 
@@ -11568,8 +11716,11 @@ mod adoption_tests {
             Ok(None)
         }
 
-        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
-            Ok(test_principal(principal))
+        async fn get_tool_principal(
+            &self,
+            principal: &str,
+        ) -> Result<(Principal, Vec<String>), IronControlError> {
+            Ok((test_principal(principal), Vec::new()))
         }
     }
 
