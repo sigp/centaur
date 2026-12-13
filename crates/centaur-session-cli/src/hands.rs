@@ -58,6 +58,8 @@ pub(crate) struct Run {
     pub max_turns: Option<u64>,
     pub ended: bool,
     pub owner: bool,
+    #[serde(default)]
+    pub can_manage: bool,
     pub attachable: bool,
 }
 
@@ -89,8 +91,11 @@ impl Run {
             hand: hand_id(self.hand.as_deref()?).ok()?,
         })
     }
+    pub fn controls(&self) -> bool {
+        self.owner || self.can_manage
+    }
     pub fn output_target(&self) -> Option<Target> {
-        self.target().filter(|_| self.owner)
+        self.target().filter(|_| self.controls())
     }
     fn check(&self, id: Uuid, expected: Option<&str>) -> Result<Target> {
         self.target()
@@ -274,7 +279,7 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
                 .list()
                 .await?
                 .into_iter()
-                .filter(|r| !r.ended && (r.owner || r.target().is_some()))
+                .filter(|r| !r.ended && (r.controls() || r.target().is_some()))
             {
                 found = true;
                 println!(
@@ -291,10 +296,11 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
             }
         }
         Action::Logs { run, follow } => {
-            let target =
-                gateway.detail(run).await?.output_target().ok_or_else(|| {
-                    eyre!("Job output requires a live Hand on a run you started.")
-                })?;
+            let target = gateway
+                .detail(run)
+                .await?
+                .output_target()
+                .ok_or_else(|| eyre!("Job output requires a live Hand and workflow access."))?;
             logs(&gateway, target, follow).await?
         }
         Action::Attach {
@@ -368,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_access_allows_the_original_shell_but_keeps_output_private() {
+    fn channel_controls_allow_output_on_the_original_live_hand() {
         let mut r = fixture();
         assert!(r.check(r.run_id, r.hand.as_deref()).is_ok());
         assert!(r.check(r.run_id, Some("hnd_ffffffffffff")).is_err());
@@ -378,7 +384,11 @@ mod tests {
         assert!(r.check(r.run_id, r.hand.as_deref()).is_ok());
         assert!(r.check(r.run_id, Some("hnd_ffffffffffff")).is_err());
         assert!(r.output_target().is_none());
+        r.can_manage = true;
+        assert_eq!(r.output_target(), r.target());
+        assert!(r.output_target().is_some());
         r.attachable = false;
+        assert!(r.output_target().is_none());
         assert!(r.target().is_none());
         r = fixture();
         r.ended = true;

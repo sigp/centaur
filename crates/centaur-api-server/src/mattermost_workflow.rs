@@ -62,6 +62,7 @@ struct Observation {
     root_id: String,
     author: String,
     channel_terminal: bool,
+    channel_controls: bool,
     run_id: String,
     state: String,
     outcome: Option<String>,
@@ -88,6 +89,7 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
         SELECT t.params #>> '{input,mattermost,root_id}' AS root_id,
                t.params #>> '{input,mattermost,user_id}' AS author,
                coalesce(t.params #>> '{input,mattermost,terminal_access}' = 'channel', false) AS channel_terminal,
+               coalesce(t.params #>> '{input,mattermost,control_access}' = 'channel', false) AS channel_controls,
                r.run_id::text AS run_id, t.state,
                t.completed_payload #>> '{output,status}' AS outcome,
                extract(epoch FROM now())::bigint AS now,
@@ -140,6 +142,7 @@ impl Observation {
     // enabled at launch, so a policy change cannot expose an existing worker.
     fn permits(&self, cmd: &Command, access: HandAccess) -> bool {
         cmd.user_id.as_ref() == Some(&self.author)
+            || self.channel_controls
             || (access == HandAccess::Terminal && self.channel_terminal)
     }
 
@@ -239,10 +242,12 @@ async fn one(pool: &PgPool, cmd: &Command) -> Result<Observation, ApiError> {
     {
         return Err(ApiError::NotFound("This workflow attempt has ended".into()));
     }
-    if cmd.action == Action::Stop && Some(&row.author) != cmd.user_id.as_ref() {
-        return Err(ApiError::Forbidden(
-            "Only the workflow starter can cancel".into(),
-        ));
+    // Only the gateway's confirmed, attempt-bound stop can use shared rights.
+    if cmd.action == Action::Stop
+        && Some(&row.author) != cmd.user_id.as_ref()
+        && !(row.channel_controls && cmd.expected_run.is_some())
+    {
+        return Err(ApiError::Forbidden("Workflow cancellation denied".into()));
     }
     Ok(row)
 }
@@ -268,7 +273,8 @@ pub(crate) async fn command(
                     .as_deref()
                     .and_then(|p| state.hands()?.profile_daily_limit(p));
                 json!({"root_id":r.root_id,"author":r.author,"started":r.started,
-                    "attachable":r.attachable(),"channel_terminal":r.channel_terminal,"status":r.status(limit)})
+                    "attachable":r.attachable(),"channel_terminal":r.channel_terminal,
+                    "channel_controls":r.channel_controls,"status":r.status(limit)})
             })
             .collect();
         return Ok(Json(json!({"runs":runs})));
@@ -540,7 +546,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let mut stale = request(member, hand.clone());
+        let mut stale = request(member.clone(), hand.clone());
         stale.run_id = "stale".into();
         assert!(
             LiveRun::resolve(pool.clone(), stale, HandAccess::Terminal)
@@ -572,14 +578,38 @@ mod tests {
         assert!(view["attention"].is_null()); // healthy long sleep
         cmd.channel_id = "d".repeat(26);
         assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
-        cmd.channel_id = channel;
+        cmd.channel_id = channel.clone();
         cmd.root_id = Some("e".repeat(26));
         assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
-        cmd.root_id = Some(root);
+        cmd.root_id = Some(root.clone());
         cmd.workflow_name = "wrong".into();
         assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
         cmd.workflow_name = "test_command".into();
         cmd.action = Action::Stop;
+        assert!(matches!(
+            one(&pool, &cmd).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        cmd.expected_run = Some(run.clone());
+        assert!(matches!(
+            one(&pool, &cmd).await,
+            Err(ApiError::Forbidden(_))
+        ));
+        sqlx::query("UPDATE absurd.t_centaur_workflows SET params=jsonb_set(params, '{input,mattermost,control_access}', to_jsonb('channel'::text)) WHERE task_id=$1::text::uuid")
+            .bind(&task).execute(&pool).await.unwrap();
+        let output = LiveRun::resolve(
+            pool.clone(),
+            request(member.clone(), hand.clone()),
+            HandAccess::Output,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.requester(), Some(member.as_str()));
+        assert!(output.current().await);
+        assert_eq!(one(&pool, &cmd).await.unwrap().author, author);
+        cmd.expected_run = Some("stale".into());
+        assert!(matches!(one(&pool, &cmd).await, Err(ApiError::NotFound(_))));
+        cmd.expected_run = None;
         assert!(matches!(
             one(&pool, &cmd).await,
             Err(ApiError::Forbidden(_))
@@ -600,6 +630,7 @@ mod tests {
         assert!(cancelled.terminal());
         assert!(!live.current().await);
         assert!(!shared.current().await);
+        assert!(!output.current().await);
         assert_eq!(cancelled.state, "cancelled");
         assert_eq!(cancelled.attention(), None);
         cancelled.now += 301;

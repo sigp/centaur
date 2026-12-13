@@ -35,7 +35,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
-import { stage, duration, title, stop, useOutput, liveHand, type Run } from "./api";
+import { stage, duration, title, stop, useOutput, liveHand, canManage, type Run } from "./api";
 
 const Terminal = lazy(() => import("./Terminal"));
 const warnings: Record<string, string> = {
@@ -93,19 +93,19 @@ function Output({ id, hand }: { id: string; hand: string }) {
 
 type Action = "stop" | "terminal" | "rex";
 export function intent(hash: string, run: Run): Action | "expired" | null {
-  if (hash === "#stop") return run.owner && !run.ended ? "stop" : "expired";
+  if (hash === "#stop") return canManage(run) && !run.ended ? "stop" : "expired";
   const match = /^#(rex|terminal)-(.+)$/.exec(hash);
   if (!match) return null;
   return match[2] === liveHand(run) ? (match[1] as Action) : "expired";
 }
 
 function Summary({ run, thread }: { run: Run; thread: string }) {
-  const shared = !run.owner && liveHand(run) !== null;
+  const shared = !canManage(run) && liveHand(run) !== null;
   const description = run.ended
     ? "Review the final update and results in the original Mattermost thread."
     : shared
       ? "Open a terminal here or in Rex. Your shell shares files and processes with the agent. Only the starter can use Job output or Stop."
-      : !run.owner
+      : !canManage(run)
         ? "Follow progress in the thread. There’s no terminal available to you on this run."
         : "Output and the terminal will be available while the original Hand is leased.";
   return (
@@ -114,7 +114,7 @@ function Summary({ run, thread }: { run: Run; thread: string }) {
         <MessageSquare className="size-6 text-muted-foreground" />
       ) : shared ? (
         <SquareTerminal className="size-6 text-muted-foreground" />
-      ) : !run.owner ? (
+      ) : !canManage(run) ? (
         <LockKeyhole className="size-6 text-muted-foreground" />
       ) : (
         <Cpu className="size-6 text-muted-foreground" />
@@ -124,7 +124,7 @@ function Summary({ run, thread }: { run: Run; thread: string }) {
           ? `Run ${run.state}`
           : shared
             ? "Channel terminal available"
-            : !run.owner
+            : !canManage(run)
               ? "Channel view"
               : stage(run)}
       </h2>
@@ -195,7 +195,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
               <ArrowUpRight />
             </a>
           </Button>
-          {run.owner && !run.ended && (
+          {canManage(run) && !run.ended && (
             <Button
               size="sm"
               variant="outline"
@@ -286,7 +286,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
             </div>
           )}
         </div>
-        {!hand || (!run.owner && !connected) ? (
+        {!hand || (!canManage(run) && !connected) ? (
           <Summary run={run} thread={thread} />
         ) : (
           <>
@@ -351,7 +351,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
               variant={isStop ? "destructive" : "default"}
-              disabled={isStop ? !run.owner || run.ended || cancel.pending : !hand}
+              disabled={isStop ? !canManage(run) || run.ended || cancel.pending : !hand}
               onClick={() => {
                 if (isStop) void cancel.run(run.run_id).then(refresh, refresh);
                 else if (hand && isRex) window.location.href = `centaur-hand://attach/${run.run_id}/${hand}`;

@@ -16,7 +16,7 @@ import {
 } from "./run-control";
 
 type Subject = { email: string; expires: number };
-type Binding = { rule: Rule; run: Run; user: string; shared: boolean };
+type Binding = { rule: Rule; run: Run; user: string; canManage: boolean; canAttach: boolean };
 type SocketData = {
   upstream: WebSocket;
   valid: () => Promise<boolean>;
@@ -42,7 +42,7 @@ function reply(body: unknown, status = 200) {
 function assertAccess(ok: unknown, code = 403, message = "Permission denied"): asserts ok {
   if (!ok) throw new ControlError(code, message);
 }
-function snapshot({ rule, run, user, shared }: Binding) {
+function snapshot({ rule, run, user, canManage, canAttach }: Binding) {
   return {
     ...run.status,
     root: run.root_id,
@@ -50,12 +50,13 @@ function snapshot({ rule, run, user, shared }: Binding) {
     workflow: rule.workflow,
     started: run.started,
     owner: run.author === user,
-    attachable: run.attachable && !ended(run) && (run.author === user || shared),
+    can_manage: canManage,
+    attachable: run.attachable && !ended(run) && canAttach,
     ended: ended(run),
   };
 }
 function handUrl(o: MattermostbotOptions, b: Binding, op: "pty" | "output", expected: string) {
-  assertAccess(b.run.author === b.user || (op === "pty" && b.shared));
+  assertAccess(op === "pty" ? b.canAttach : b.canManage);
   assertAccess(
     handId.test(expected) && b.run.status.hand === expected && b.run.attachable && !ended(b.run),
     409,
@@ -78,11 +79,18 @@ async function findRuns(o: MattermostbotOptions, user: string) {
     (o.workflowCommands ?? []).map(async (rule) => {
       if (!(await isMember(o, rule, user))) return undefined;
       const rows = await recent(o, rule);
-      const shared = rows.some((r) => r.author !== user && r.channel_terminal === true && r.attachable)
+      const shared = rows.some((r) => r.author !== user && (r.channel_controls || r.channel_terminal))
         && await privateChannel(o, rule).catch(() => false);
       return {
         rule,
-        runs: rows.map((run) => ({ rule, run, user, shared: shared && run.channel_terminal === true })),
+        runs: rows.map((run) => {
+          // A queued run can be cancelled before it has a Hand.
+          const canManage = run.author === user ||
+            (shared && rule.channel_controls === true && run.channel_controls === true);
+          const canAttach = canManage ||
+            (shared && rule.channel_terminal === true && run.channel_terminal === true);
+          return { rule, run, user, canManage, canAttach };
+        }),
       };
     }),
   );
@@ -145,7 +153,7 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         const b = runs.find((x) => x.run.status.run_id === id);
         assertAccess(runId.test(id) && b, 404, "Run unavailable");
         if (!action) return reply({ run: snapshot(b), site: o.baseUrl });
-        assertAccess(user === b.run.author || (action === "pty" && b.shared));
+        assertAccess(action === "pty" ? b.canAttach : b.canManage);
         if (action === "stop") {
           assertAccess(!expected && !ended(b.run), 409, "Run has already finished");
           const view = await command(o, b.rule, "stop", {

@@ -11,6 +11,7 @@ export interface Run {
   started: number;
   attachable: boolean;
   channel_terminal?: boolean;
+  channel_controls?: boolean;
   status: { run_id: string; state: string; hand?: string; [key: string]: unknown };
 }
 export interface Config {
@@ -114,9 +115,9 @@ export async function isMember(o: MattermostbotOptions, rule: Rule, id: string) 
 }
 
 // Read the live channel, bypassing the chat adapter's metadata cache. A
-// channel made public or archived must lose shared shell access promptly.
+// channel made public or archived must lose shared access promptly.
 export async function privateChannel(o: MattermostbotOptions, rule: Rule) {
-  if (rule.channel_terminal !== true) return false;
+  if (rule.channel_terminal !== true && rule.channel_controls !== true) return false;
   const channel = await mm<{ id: string; team_id: string; type: string; delete_at: number }>(
     o, "channels/" + rule.channel,
   );
@@ -131,7 +132,8 @@ export function workflowInput(rule: Rule, goal: string, user: string, root: stri
       channel_id: rule.channel,
       user_id: user,
       root_id: root,
-      ...(rule.channel_terminal === true ? { terminal_access: "channel" } : {}),
+      ...(rule.channel_terminal === true || rule.channel_controls === true ? { terminal_access: "channel" } : {}),
+      ...(rule.channel_controls === true ? { control_access: "channel" } : {}),
     },
   };
 }
@@ -178,12 +180,14 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
   const state = run?.status.state ?? "pending";
   const done = run && ended(run);
   const url = conf.origin + "/runs/" + id;
-  const activity =
-    workflowStatusText(run?.status ?? { state }, "", false)
-      ?.split("\n")
-      .filter((s) => !s.includes("starter can reply"))
-      .join("\n") ?? "Starting workflow…";
-  const shared = rule.channel_terminal === true && (!run || run.channel_terminal === true);
+  const activity = workflowStatusText(run?.status ?? { state }, "", false) ?? "Starting workflow…";
+  const controls = rule.channel_controls === true && (!run || run.channel_controls === true);
+  const shell = rule.channel_terminal === true && (!run || run.channel_terminal === true);
+  const access = controls
+    ? "While this channel is private, members can open a shell, view Job output and stop this run."
+    : shell
+      ? "Channel members can open a shell while this channel is private. Only the starter can use Job output or Stop."
+      : "";
   const hand = run?.status.hand;
   const links = [`[Open run](${url})`];
   if (run?.attachable && hand && handId.test(hand)) {
@@ -217,9 +221,7 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
       attachments: [
         {
           fallback: `${rule.workflow} · ${state}`,
-          text: shared && !done
-            ? activity + "\nChannel members can open a shell while this channel is private. Only the starter can use Job output or Stop."
-            : activity,
+          text: access && !done ? activity + "\n" + access : activity,
           color: state === "failed" ? "#cc4a43" : done ? "#67728a" : "#087c70",
           actions,
         },
@@ -277,7 +279,7 @@ export async function runAction(o: MattermostbotOptions, body: unknown) {
   const prefix = "@" + (o.userName ?? "centaur") + " !" + rule.command;
   if (action === "stop")
     return {
-      ephemeral_text: `[Confirm cancellation in Centaur](${o.runControl!.origin}/runs/${id}#stop) · Only the starter can cancel.`,
+      ephemeral_text: `[Confirm cancellation in Centaur](${o.runControl!.origin}/runs/${id}#stop)`,
     };
   return { ephemeral_text: workflowStatusText(view, prefix, false) ?? "Status unavailable." };
 }

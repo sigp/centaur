@@ -30,17 +30,18 @@ const conf = {
   audience: "test",
   callbacks: "http://bot:3001",
 };
-function fixture(shared = false) {
+function fixture(shared = false, controls = false) {
+  const actors: string[] = [];
   const calls: string[] = [];
   const channel = { id: rule.channel, type: "P", team_id: "team", delete_at: 0 };
   const member = { active: true };
-  const row = { ...run, channel_terminal: shared };
+  const row = { ...run, channel_terminal: shared, channel_controls: controls };
   const options = {
     baseUrl: "https://chat.example.org",
     botToken: "dummy",
     apiKey: "sample",
     apiUrl: "http://internal",
-    workflowCommands: [{ ...rule, channel_terminal: shared }],
+    workflowCommands: [{ ...rule, channel_terminal: shared, channel_controls: controls }],
     teamAllowlist: ["team"],
     runControl: conf,
     userName: "helper",
@@ -51,11 +52,13 @@ function fixture(shared = false) {
         calls.push(cmd.action);
         if (cmd.action === "runs") return Response.json({ runs: [row] });
         expect(cmd.expected_run).toBe(id);
+        if (cmd.action === "stop") actors.push(cmd.user_id);
         return Response.json({ ...run.status, state: cmd.action === "stop" ? "cancelled" : "running" });
       }
       if (url.pathname.endsWith("/output")) {
         expect(url.searchParams.get("hand")).toBe(run.status.hand!);
-        expect(url.searchParams.get("user_id")).toBe(user);
+        actors.push(url.searchParams.get("user_id")!);
+        expect(url.searchParams.get("run_id")).toBe(id);
         return Response.json({ output: "build complete" });
       }
       if (url.pathname.endsWith("/users/me")) return Response.json({ id: bot });
@@ -83,7 +86,7 @@ function fixture(shared = false) {
       throw Error("unexpected path");
     },
   } as unknown as MattermostbotOptions;
-  return { options, calls, channel, member, row };
+  return { options, calls, channel, member, row, actors };
 }
 test("binding requires a verified active identity and strict origins", async () => {
   expect(configFromEnv({})).toBeUndefined();
@@ -103,7 +106,7 @@ test("card action is scoped to its signed context and stop can only link to conf
   ).rejects.toThrow();
 });
 test("workflow listener checks owner, origin, explicit confirmation and Hand ID", async () => {
-  const { options, calls } = fixture();
+  const { options, calls, actors } = fixture();
   const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
   const request = (path: string, subject = "owner", method = "GET", origin = conf.origin, confirm = "") =>
     fetch(new URL("/api/runs/" + id + path, server.url), {
@@ -128,6 +131,7 @@ test("workflow listener checks owner, origin, explicit confirmation and Hand ID"
     expect((await request("/stop", "owner", "POST")).status).toBe(403);
     expect((await request("/stop", "owner", "POST", conf.origin, id)).status).toBe(200);
     expect(calls.filter((x) => x === "stop")).toHaveLength(1);
+    expect(actors).toEqual([user, user]);
     expect(
       (
         await fetch(new URL("/api/mattermost/commands", server.url), {
@@ -139,7 +143,57 @@ test("workflow listener checks owner, origin, explicit confirmation and Hand ID"
     server.stop(true);
   }
 });
-test("only currently enabled private channel runs allow members to attach, never stop or read output", async () => {
+test("channel controls require live private membership, launch policy and a confirmed exact attempt", async () => {
+  const { options, channel, member, row, actors } = fixture(true, true);
+  const policy = options.workflowCommands![0]!;
+  const access = card(options, policy, root, id, row).props.attachments[0]!.text;
+  expect(access).toContain("view Job output and stop this run");
+  expect(access).not.toContain("Only the starter");
+  const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
+  const request = (path = "", confirm = id, origin = conf.origin) =>
+    fetch(new URL("/api/runs/" + id + path, server.url), {
+      method: path === "/stop" ? "POST" : "GET",
+      headers: { "cf-access-jwt-assertion": "member@example.org", origin, "x-centaur-confirm": confirm },
+    });
+  const output = "/output/" + run.status.hand;
+  async function denied(status = 403) {
+    expect((await request(output)).status).toBe(status);
+    expect((await request("/stop")).status).toBe(status);
+  }
+  try {
+    expect(await (await request()).json()).toMatchObject({ run: { owner: false, can_manage: true, attachable: true } });
+    expect((await request("/stop", "")).status).toBe(403);
+    expect((await request("/stop", "stale")).status).toBe(403);
+    expect((await request("/stop", id, "https://other.example.org")).status).toBe(403);
+    expect((await request("/output/hnd_cccccccccccc")).status).toBe(409);
+    expect(await (await request(output)).json()).toEqual({ output: "build complete" });
+    row.attachable = false;
+    expect((await request(output)).status).toBe(409);
+    expect((await request("/stop")).status).toBe(200);
+    row.attachable = true;
+    row.channel_controls = false;
+    await denied();
+    row.channel_controls = true;
+    options.workflowCommands = [{ ...policy, channel_controls: false }];
+    await denied();
+    options.workflowCommands = [policy];
+    channel.type = "O";
+    await denied();
+    channel.type = "P";
+    channel.delete_at = 1;
+    await denied();
+    channel.delete_at = 0;
+    channel.team_id = "different-team";
+    await denied();
+    channel.team_id = "team";
+    member.active = false;
+    await denied(404);
+    expect(actors).toEqual(["x".repeat(26), "x".repeat(26)]);
+  } finally {
+    server.stop(true);
+  }
+});
+test("terminal-only private runs allow members to attach, never stop or read output", async () => {
   const { options, channel, member, row, calls } = fixture(true);
   const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
   const request = (path = "") => fetch(new URL("/api/runs/" + id + path, server.url), {

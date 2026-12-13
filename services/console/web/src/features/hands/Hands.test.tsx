@@ -65,8 +65,12 @@ it("keeps output as text and never opens a shell on arrival", async () => {
   expect(ws).not.toHaveBeenCalled();
 });
 
-it("only sends a stop after explicit confirmation for the selected run", async () => {
-  const fetch = page([run], id + "#stop");
+it.each([
+  run,
+  { ...run, owner: false, can_manage: true },
+  { ...run, owner: false, can_manage: true, hand: null, attachable: false, state: "pending" },
+])("requires explicit Stop confirmation for owner=$owner, state=$state", async (selected) => {
+  const fetch = page([selected], id + "#stop");
   const button = await screen.findByRole("button", { name: "Stop run" });
   expect(fetch.mock.calls.some(([p]) => p.endsWith("/stop"))).toBe(false);
   fireEvent.click(button);
@@ -76,6 +80,16 @@ it("only sends a stop after explicit confirmation for the selected run", async (
       expect.objectContaining({ method: "POST", headers: { "x-centaur-confirm": run.run_id } }),
     ),
   );
+});
+
+it("shows shared output, both terminals and Stop while crediting the actual starter", async () => {
+  page([{ ...run, owner: false, can_manage: true }], id + "#output");
+  expect(await screen.findByText("<img onerror=alert(1)>")).toBeVisible();
+  expect(screen.getByText("Channel run")).toBeVisible();
+  expect(screen.queryByText("You started this")).toBeNull();
+  for (const name of ["Terminal", "Open in Rex", "Stop"]) {
+    expect(screen.getByRole("button", { name })).toBeVisible();
+  }
 });
 
 it("shows a member the thread without fetching job output", async () => {

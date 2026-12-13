@@ -221,7 +221,7 @@ async function startHarness(
     slashCommandTokens: config.slashTokens ?? ["slash-token"],
     slashWorkflows: ["deploy"],
     ...(config.controls ? {
-      workflowCommands: [{ channel: CHANNEL_ID, workflow: "offline", command: "optimize", channel_terminal: true }],
+      workflowCommands: [{ channel: CHANNEL_ID, workflow: "offline", command: "optimize", channel_terminal: true, channel_controls: true }],
       runControl: { origin: "https://work.example.org", issuer: "https://work.cloudflareaccess.com",
         callbacks: "http://bot:3001", audience: "audience", port: 3002 },
     } : {}),
@@ -444,11 +444,11 @@ describe("Mattermost workflow routes", () => {
     const root = "r".repeat(26);
     expect(harness.runs).toEqual([{
       workflow_name: "offline",
-      input: { goal: "speed", mattermost: { channel_id: CHANNEL_ID, root_id: root, user_id: "u".repeat(26), terminal_access: "channel" } },
+      input: { goal: "speed", mattermost: { channel_id: CHANNEL_ID, root_id: root, user_id: "u".repeat(26), terminal_access: "channel", control_access: "channel" } },
       idempotency_key: "mattermost.workflow:" + root,
     }]);
     expect(harness.posts[1]).toMatchObject({ root_id: root, props: { centaur_run_id: GROUP_ID } });
-    expect(JSON.stringify(harness.posts[1])).toContain("Channel members can open a shell");
+    expect(JSON.stringify(harness.posts[1])).toContain("members can open a shell, view Job output and stop this run");
     expect((await invoke("status", root)).text).toContain(GROUP_ID);
     expect((await invoke("stop", root)).text).toContain(GROUP_ID + "#stop");
     expect(harness.interrupts).toHaveLength(0);

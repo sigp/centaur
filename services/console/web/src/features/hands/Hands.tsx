@@ -291,6 +291,8 @@ export function Hands() {
                 ":" +
                 current.owner +
                 ":" +
+                current.can_manage +
+                ":" +
                 current.ended
               }
               run={current}

@@ -1,4 +1,4 @@
-import { isMember, mmId, postCard, runAction, updateCards, workflowInput } from "./run-control";
+import { isMember, mmId, postCard, runAction, runId as workflowRunId, updateCards, workflowInput } from "./run-control";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   harnessToChatSdkStream,
@@ -1417,11 +1417,18 @@ export async function handleWorkflowCommand(
       await thread.post(`Reply to the original workflow post with \`${prefix} ${action}\`.`);
       return true;
     }
+    // Use the same signed-in, run-specific confirmation as the card and slash command.
+    const confirm = action === "stop" && rule.channel_controls === true && options.runControl;
     const response = await apiRequest(options, "/api/workflows/mattermost/command", {
-      action, workflow_name: rule.workflow, channel_id: channelId, root_id: rootPostId, user_id: userId,
+      action: confirm ? "status" : action, workflow_name: rule.workflow,
+      channel_id: channelId, root_id: rootPostId, user_id: userId,
     }).catch(() => undefined);
     const data: unknown = response?.ok ? await response.json().catch(() => undefined) : undefined;
-    const status = isJsonObject(data) ? workflowStatusText(data, prefix, action === "stop") : undefined;
+    if (confirm && isJsonObject(data) && typeof data.run_id === "string" && workflowRunId.test(data.run_id)) {
+      await thread.post(`[Confirm cancellation in Centaur](${confirm.origin}/runs/${data.run_id}#stop)`);
+      return true;
+    }
+    const status = !confirm && isJsonObject(data) ? workflowStatusText(data, prefix, action === "stop") : undefined;
     const error = response?.status === 403 && action === "stop"
       ? "Only the person who started this workflow can stop it."
       : response?.status === 404 ? "No matching workflow in this thread."
@@ -1450,7 +1457,7 @@ export async function handleWorkflowCommand(
     (await postCard(options, state, rule, message.id, runId).catch(() => false))
   )
     return true;
-  await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`${prefix} status\` to check progress. The starter can cancel with \`${prefix} stop\`.`);
+  await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`${prefix} status\` to check progress. Request cancellation with \`${prefix} stop\`.`);
   return true;
 }
 

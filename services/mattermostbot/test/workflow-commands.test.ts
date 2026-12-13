@@ -5,6 +5,7 @@ test("workflow commands require explicit configuration and a leading bot mention
   expect(parseWorkflowCommands()).toEqual([]);
   expect(() => parseWorkflowCommands('[{"channel":"*","command":"x","workflow":"wf"}]')).toThrow();
   expect(() => parseWorkflowCommands('[{"channel":"a","command":"x","workflow":"wf","channel_terminal":"true"}]')).toThrow();
+  expect(() => parseWorkflowCommands('[{"channel":"a","command":"x","workflow":"wf","channel_controls":"true"}]')).toThrow();
   expect(parseWorkflowMention("@centaur optimize x", "centaur")).toBeUndefined();
   expect(parseWorkflowMention("quote @centaur !optimize x", "centaur")).toBeUndefined();
   expect(parseWorkflowMention("@another !optimize x", "centaur")).toBeUndefined();
@@ -81,6 +82,30 @@ test("mentions take the terminal policy from the configured binding", async () =
   expect(inputs).toEqual([{ goal: "speed", mattermost: {
     channel_id: "alpha", user_id: "alice", root_id: "post1", terminal_access: "channel",
   } }]);
+});
+
+test("shared mentions stamp the policy and send both users to the exact run for confirmation", async () => {
+  const replies: string[] = [];
+  const thread = { id: encodeMattermostThreadKey("alpha", "post1"),
+    post: async (text: string) => replies.push(text) } as unknown as Args[0];
+  const id = "123e4567-e89b-12d3-a456-426614174000";
+  const requests: Record<string, unknown>[] = [];
+  const options = { apiUrl: "http://test.local", workflowCommands: [{ ...rule, channel_controls: true }],
+    runControl: { origin: "https://hands.example.org" },
+    fetch: async (_url: URL, args: RequestInit) => {
+      requests.push(JSON.parse(String(args.body)));
+      return Response.json({ run_id: id, state: "running" });
+    } } as unknown as Args[2];
+  await handleWorkflowCommand(thread, message("alice", "@centaur !optimize speed"), options);
+  expect(requests[0]?.input).toMatchObject({
+    mattermost: { user_id: "alice", terminal_access: "channel", control_access: "channel" },
+  });
+  for (const user of ["bob", "alice"]) {
+    await handleWorkflowCommand(thread, message(user, "@centaur !optimize stop", "post2"), options);
+    expect(replies.at(-1)).toContain("https://hands.example.org/runs/" + id + "#stop");
+    expect(requests.at(-1)).toMatchObject({ action: "status", user_id: user, root_id: "post1" });
+  }
+  expect(requests).toHaveLength(3);
 });
 
 test("top-level status and stop never launch jobs; lookup failures never claim success", async () => {

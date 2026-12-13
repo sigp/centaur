@@ -229,6 +229,7 @@ export type MattermostbotOptions = {
     command: string;
     workflow: string;
     channel_terminal?: boolean;
+    channel_controls?: boolean;
   }[];
   /**
    * Whether one-to-one Mattermost direct messages are accepted. Group

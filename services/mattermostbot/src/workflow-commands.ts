@@ -7,6 +7,7 @@ export function parseWorkflowCommands(raw?: string): MattermostbotOptions["workf
     typeof rule?.channel === "string" && /^[a-z0-9]+$/.test(rule.channel) &&
     (rule.channel_name === undefined || (typeof rule.channel_name === "string" && /^[a-z0-9_-]+$/.test(rule.channel_name))) &&
     (rule.channel_terminal === undefined || typeof rule.channel_terminal === "boolean") &&
+    (rule.channel_controls === undefined || typeof rule.channel_controls === "boolean") &&
     typeof rule.command === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.command) &&
     typeof rule.workflow === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.workflow)
   )) throw new Error("Invalid MATTERMOSTBOT_WORKFLOW_COMMANDS");
@@ -83,7 +84,7 @@ export function workflowStatusText(
   if (warning) lines.push(warning);
   if (!finished) {
     if (stopping) lines.push("Cancellation is unconfirmed. Check status again.");
-    lines.push(`The starter can reply \`${mention} stop\`.`);
+    if (mention) lines.push(`Reply \`${mention} stop\` to request cancellation.`);
   }
   return lines.join("\n");
 }

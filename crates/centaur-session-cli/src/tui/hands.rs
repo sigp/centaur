@@ -173,9 +173,9 @@ impl Picker {
                 }
                 let hint = if r.ended {
                     "Run finished. See the thread for results."
-                } else if !r.owner && r.target().is_some() {
+                } else if !r.controls() && r.target().is_some() {
                     "Channel shell available. Only the starter can view job output."
-                } else if !r.owner {
+                } else if !r.controls() {
                     "No channel shell available for this run."
                 } else if r.target().is_none() {
                     "Waiting for the original Hand."
@@ -312,7 +312,7 @@ impl Picker {
                     if key.code == KeyCode::Enter {
                         self.confirm = Some(t)
                     } else if self.current().and_then(Run::output_target).is_none() {
-                        self.notice = "Only the starter can view job output.".into()
+                        self.notice = "Job output is unavailable for this run.".into()
                     } else {
                         self.show_logs = !self.show_logs;
                         self.output.clear();
@@ -406,11 +406,16 @@ mod tests {
     }
 
     #[test]
-    fn channel_shell_does_not_keep_output_on_ownership_change() {
+    fn channel_shell_clears_output_when_controls_are_revoked() {
         let mut app = Picker::default();
         app.replace(vec![fixture()], None);
         app.show_logs = true;
         app.output.push("owner output".into());
+        let mut shared = fixture();
+        shared.owner = false;
+        shared.can_manage = true;
+        app.replace(vec![shared], None);
+        assert!(app.show_logs && !app.output.is_empty());
         let mut shared = fixture();
         shared.owner = false;
         app.replace(vec![shared], None);

@@ -9,6 +9,7 @@ export interface Run {
   state: string;
   ended: boolean;
   owner: boolean;
+  can_manage?: boolean;
   attachable: boolean;
   hand?: string | null;
   profile?: string | null;
@@ -101,6 +102,10 @@ export function stage(run: Run) {
     DONE: "Preparing report",
   };
   return labels[run.phase ?? ""] ?? run.state;
+}
+
+export function canManage(run: Run) {
+  return run.owner || run.can_manage === true;
 }
 
 export function liveHand(run: Run) {
