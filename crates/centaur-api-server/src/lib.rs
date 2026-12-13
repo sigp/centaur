@@ -16,6 +16,7 @@ mod slack_external_teams;
 mod slack_proxy;
 mod tool_discovery;
 pub mod types;
+mod workflow_worker;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
 pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
@@ -161,6 +162,15 @@ mod tests {
             labels: Default::default(),
             sandbox_observability_enabled: true,
         }
+    }
+
+    pub(crate) fn test_router_with_pool(pool: PgPool, auth: ApiAuthConfig) -> axum::Router {
+        build_router_with_iron_control(
+            PgSessionStore::new(pool),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            TestSessionPrincipalRegistrar,
+            auth,
+        )
     }
 
     fn build_router_with_runtime(
@@ -610,6 +620,135 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(reply.status(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_worker_and_output_routes_are_admin_only_and_validate_queries() {
+        let run_id = "00000000-0000-0000-0000-000000000001";
+        let worker_uri =
+            format!("/api/workflows/runs/{run_id}/worker?thread_key=slipway%3A1&principal=prn_1");
+        let output_uri = format!(
+            "/api/workflows/runs/{run_id}/output?hand=hnd_1&thread_key=slipway%3A1&principal=prn_1"
+        );
+        let api_client_token = test_auth()
+            .mint_api_client_token(
+                "client_1",
+                "fp_1",
+                &["sessions:read".to_owned(), "sessions:write".to_owned()],
+                1_700_000_000,
+            )
+            .unwrap();
+
+        for uri in [&worker_uri, &output_uri] {
+            // Anonymous requests are rejected with 401 before the handler.
+            let anon = build_router_with_app_state(AppState::unready(test_auth()))
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(anon.status(), StatusCode::UNAUTHORIZED, "{uri}");
+
+            // Ingress bots (Slack and Mattermost) never receive access.
+            let slack = build_router_with_app_state(AppState::unready(test_auth_with_slack()))
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, "Bearer test-slackbot-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(slack.status(), StatusCode::FORBIDDEN, "slack {uri}");
+
+            let mattermost =
+                build_router_with_app_state(AppState::unready(test_auth_with_mattermost()))
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, "Bearer test-mattermostbot-key")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            assert_eq!(
+                mattermost.status(),
+                StatusCode::FORBIDDEN,
+                "mattermost {uri}"
+            );
+
+            // API client bearer tokens and old principal JWTs are rejected.
+            let api_client = build_router_with_app_state(AppState::unready(test_auth()))
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {api_client_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    api_client.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "api client {uri}: {}",
+                api_client.status()
+            );
+
+            let principal = build_router_with_app_state(AppState::unready(test_auth()))
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Bearer {}", principal_token("prn_sandbox")),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(principal.status(), StatusCode::UNAUTHORIZED, "jwt {uri}");
+
+            // Admin passes auth and hits the unready DB check (503).
+            let admin = build_router_with_app_state(AppState::unready(test_auth()))
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                admin.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin {uri}"
+            );
+        }
+
+        // Invalid run_id or missing/invalid query params return 400 for Admin.
+        for bad_uri in [
+            "/api/workflows/runs/not-a-uuid/worker?thread_key=slipway%3A1&principal=prn_1",
+            "/api/workflows/runs/00000000-0000-0000-0000-000000000001/worker",
+            "/api/workflows/runs/00000000-0000-0000-0000-000000000001/output?hand=../bad&thread_key=slipway%3A1&principal=prn_1",
+            "/api/workflows/runs/00000000-0000-0000-0000-000000000001/output?thread_key=slipway%3A1&principal=prn_1",
+        ] {
+            let reply = build_router_with_app_state(AppState::unready(test_auth()))
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{bad_uri}");
         }
     }
 
@@ -1134,6 +1273,16 @@ mod tests {
             Request::builder()
                 .method(Method::GET)
                 .uri("/api/workflows/runs/run-1")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/workflows/runs/00000000-0000-0000-0000-000000000001/worker?thread_key=wf%3Atest&principal=prn_test")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/workflows/runs/00000000-0000-0000-0000-000000000001/output?hand=hnd_1&thread_key=wf%3Atest&principal=prn_test")
                 .body(Body::empty())
                 .unwrap(),
             Request::builder()
