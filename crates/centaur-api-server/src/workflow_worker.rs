@@ -1,13 +1,20 @@
-//! Admin-only workflow worker status and bounded `/job-tail` output reader.
+//! Admin-only workflow worker status, bounded `/job-tail` output reader, and
+//! watch-mode PTY bridge.
 //!
-//! Lets trusted application backends (such as Slipway) inspect an active
-//! workflow run's worker status and recent 32 KiB job output without inferring
-//! state from a Mattermost channel and without ever provisioning a Hand,
-//! renewing a lease, consuming `job_wait` output, or invoking a model.
+//! Lets trusted application backends inspect an active workflow run's worker
+//! status, read recent 32 KiB job output, and attach a watch-mode interactive
+//! PTY without inferring state from a chat channel and without ever
+//! provisioning a Hand, renewing a lease, consuming `job_wait` output, minting
+//! turn credentials, or invoking a model.
 
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State, rejection::QueryRejection},
+    extract::{
+        Path, Query, State,
+        rejection::QueryRejection,
+        ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
+    },
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,12 +24,24 @@ use uuid::Uuid;
 use crate::{
     ApiError, AppState,
     auth::{AuthenticatedCaller, CallerClass},
-    mattermost_workflow::{bounded_number, bounded_outcome, bounded_phase, label},
+    workflow_hand::{
+        HandBinding, HandSnapshot, WorkflowPtyOptions, WorkflowWatch,
+        bounded_checkpoint_lateral_sql, bounded_number, bounded_outcome, bounded_phase,
+        effective_deadline, elapsed_seconds, hand_box_columns_sql, hand_box_order_sql,
+        is_terminal_state, label, last_check_seconds, next_check, next_check_seconds,
+        remaining_seconds,
+    },
 };
 
 const MAX_QUERY_TEXT_CHARS: usize = 256;
 const MAX_HAND_ID_LEN: usize = 128;
 const MAX_PROFILE_LEN: usize = 128;
+const MAX_CWD_CHARS: usize = 512;
+const MIN_PTY_COLS: u16 = 10;
+const MAX_PTY_COLS: u16 = 500;
+const MIN_PTY_ROWS: u16 = 4;
+const MAX_PTY_ROWS: u16 = 200;
+const DEFAULT_PTY_CWD: &str = "/work";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +66,26 @@ pub(crate) struct OutputQuery {
     profile: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PtyQuery {
+    hand: String,
+    thread_key: String,
+    principal: String,
+    #[serde(default)]
+    workflow_name: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    requester: Option<String>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ValidatedWorkerQuery {
     run_id: String,
@@ -64,6 +103,37 @@ struct ValidatedOutputQuery {
     principal: String,
     workflow_name: Option<String>,
     profile: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedPtyQuery {
+    run_id: String,
+    hand: String,
+    thread_key: String,
+    principal: String,
+    workflow_name: Option<String>,
+    profile: Option<String>,
+    requester: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    cwd: Option<String>,
+}
+
+impl ValidatedPtyQuery {
+    fn effective_cwd(&self) -> String {
+        self.cwd
+            .clone()
+            .unwrap_or_else(|| DEFAULT_PTY_CWD.to_owned())
+    }
+
+    fn to_pty_options(&self) -> WorkflowPtyOptions {
+        WorkflowPtyOptions {
+            cols: self.cols,
+            rows: self.rows,
+            cwd: Some(self.effective_cwd()),
+            requester: self.requester.clone(),
+        }
+    }
 }
 
 fn require_admin(caller: &AuthenticatedCaller) -> Result<(), ApiError> {
@@ -134,6 +204,22 @@ fn validate_optional_profile(value: Option<String>) -> Result<Option<String>, Ap
     }
 }
 
+fn validate_optional_cwd(value: Option<String>) -> Result<Option<String>, ApiError> {
+    match value {
+        None => Ok(None),
+        Some(raw) if raw.is_empty() => Ok(None),
+        Some(raw) => {
+            if raw.trim().is_empty()
+                || raw.chars().count() > MAX_CWD_CHARS
+                || raw.chars().any(|ch| ch.is_control() || ch == '\0')
+            {
+                return Err(ApiError::BadRequest("invalid cwd".into()));
+            }
+            Ok(Some(raw))
+        }
+    }
+}
+
 impl WorkerQuery {
     fn validate(self, run_id: &str) -> Result<ValidatedWorkerQuery, ApiError> {
         Ok(ValidatedWorkerQuery {
@@ -175,6 +261,31 @@ impl OutputQuery {
     }
 }
 
+impl PtyQuery {
+    fn validate(self, run_id: &str) -> Result<ValidatedPtyQuery, ApiError> {
+        Ok(ValidatedPtyQuery {
+            run_id: parse_run_id(run_id)?,
+            hand: validate_hand_id(&self.hand)?,
+            thread_key: validate_required_text(
+                &self.thread_key,
+                MAX_QUERY_TEXT_CHARS,
+                "thread_key",
+            )?,
+            principal: validate_required_text(&self.principal, MAX_QUERY_TEXT_CHARS, "principal")?,
+            workflow_name: validate_optional_text(
+                self.workflow_name,
+                MAX_QUERY_TEXT_CHARS,
+                "workflow_name",
+            )?,
+            profile: validate_optional_profile(self.profile)?,
+            requester: validate_optional_text(self.requester, MAX_QUERY_TEXT_CHARS, "requester")?,
+            cols: self.cols.map(|c| c.clamp(MIN_PTY_COLS, MAX_PTY_COLS)),
+            rows: self.rows.map(|r| r.clamp(MIN_PTY_ROWS, MAX_PTY_ROWS)),
+            cwd: validate_optional_cwd(self.cwd)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct WorkerObservation {
     run_id: String,
@@ -199,7 +310,7 @@ struct WorkerObservation {
 
 impl WorkerObservation {
     fn terminal(&self) -> bool {
-        matches!(self.state.as_str(), "completed" | "cancelled" | "failed")
+        is_terminal_state(&self.state)
     }
 
     fn number(&self, key: &str) -> Option<i64> {
@@ -207,18 +318,31 @@ impl WorkerObservation {
     }
 
     fn effective_deadline(&self) -> Option<i64> {
-        [
-            self.number("deadline"),
+        effective_deadline(
+            self.checkpoint.as_ref(),
             self.hand_deadline,
             self.hand_lease_expires_at,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        )
     }
 
     fn next_check(&self) -> Option<i64> {
-        self.wake.or_else(|| self.number("next_check"))
+        next_check(self.wake, self.checkpoint.as_ref())
+    }
+
+    fn hand_snapshot(&self) -> HandSnapshot<'_> {
+        HandSnapshot {
+            workflow_state: &self.state,
+            now: self.now,
+            checkpoint_deadline: self.number("deadline"),
+            hand: self.hand.as_deref(),
+            hand_state: self.hand_state.as_deref(),
+            thread_key: self.hand_thread_key.as_deref(),
+            principal: self.hand_principal.as_deref(),
+            lease_id: self.lease_id.as_deref(),
+            profile: self.hand_profile.as_deref(),
+            lease_expires_at: self.hand_lease_expires_at,
+            deadline: self.hand_deadline,
+        }
     }
 
     fn attachable(
@@ -227,33 +351,19 @@ impl WorkerObservation {
         expected_principal: &str,
         requested_profile: Option<&str>,
     ) -> bool {
-        let non_final = matches!(self.state.as_str(), "pending" | "running" | "sleeping");
-        let hand_leased = self.hand_state.as_deref() == Some("leased")
-            && self.hand.as_deref().is_some_and(|id| !id.is_empty())
-            && self.lease_id.as_deref().is_some_and(|id| !id.is_empty());
-        let owner_matches = self.hand_thread_key.as_deref() == Some(expected_thread_key)
-            && self.hand_principal.as_deref() == Some(expected_principal);
-        let lease_valid = self.hand_lease_expires_at.is_some_and(|end| end > self.now);
-        // Postgres enforces `(profile IS NULL AND deadline IS NULL) OR
-        // (profile IS NOT NULL AND deadline IS NOT NULL)` on `hand_boxes`.
-        let hand_deadline_valid = match self.hand_profile.as_deref() {
-            Some(_) => self.hand_deadline.is_some_and(|end| end > self.now),
-            None => self.hand_deadline.is_none_or(|end| end > self.now),
-        };
-        let checkpoint_deadline_valid = self.number("deadline").is_none_or(|end| end > self.now);
-        let profile_matches = match requested_profile {
-            Some(expected) => self.hand_profile.as_deref() == Some(expected),
-            None => true,
-        };
-        non_final
-            && hand_leased
-            && owner_matches
-            && lease_valid
-            && hand_deadline_valid
-            && checkpoint_deadline_valid
-            && profile_matches
+        self.hand_snapshot().is_attachable_for_owner(
+            expected_thread_key,
+            expected_principal,
+            requested_profile,
+            false,
+        )
     }
 
+    fn matches_hand_binding(&self, binding: &HandBinding) -> bool {
+        self.hand_snapshot().matches_binding(binding, false)
+    }
+
+    #[cfg(test)]
     fn matches_binding(
         &self,
         thread_key: &str,
@@ -262,12 +372,15 @@ impl WorkerObservation {
         lease_id: &str,
         expected_profile: Option<&str>,
     ) -> bool {
-        self.attachable(thread_key, principal, expected_profile)
-            && self.hand.as_deref() == Some(hand)
-            && self.lease_id.as_deref() == Some(lease_id)
-            && self.hand_principal.as_deref() == Some(principal)
-            && self.hand_profile.as_deref() == expected_profile
-            && self.hand_thread_key.as_deref() == Some(thread_key)
+        let binding = HandBinding {
+            hand: hand.to_owned(),
+            lease_id: lease_id.to_owned(),
+            thread_key: thread_key.to_owned(),
+            principal: principal.to_owned(),
+            profile: expected_profile.map(ToOwned::to_owned),
+            requester: None,
+        };
+        self.matches_hand_binding(&binding)
     }
 
     fn reported_profile(&self) -> Option<&str> {
@@ -290,7 +403,7 @@ impl WorkerObservation {
         requested_profile: Option<&str>,
     ) -> Value {
         let cp = self.checkpoint.as_ref().unwrap_or(&Value::Null);
-        let end = self.finished.unwrap_or(self.now);
+        let terminal = self.terminal();
         json!({
             "run_id": self.run_id,
             "workflow_name": self.workflow_name,
@@ -301,16 +414,10 @@ impl WorkerObservation {
             "max_turns": self.number("max_turns"),
             "model": label(cp["model"].as_str()),
             "profile": self.reported_profile(),
-            "elapsed_seconds": (end - self.started).max(0),
-            "remaining_seconds": self
-                .effective_deadline()
-                .filter(|_| !self.terminal())
-                .map(|t| (t - self.now).max(0)),
-            "last_check_seconds": self.checked.map(|t| (self.now - t).max(0)),
-            "next_check_seconds": self
-                .next_check()
-                .filter(|t| !self.terminal() && *t > self.now)
-                .map(|t| t - self.now),
+            "elapsed_seconds": elapsed_seconds(self.started, self.finished, self.now),
+            "remaining_seconds": remaining_seconds(terminal, self.effective_deadline(), self.now),
+            "last_check_seconds": last_check_seconds(self.checked, self.now),
+            "next_check_seconds": next_check_seconds(terminal, self.next_check(), self.now),
             "hand": label(self.hand.as_deref()),
             "hand_state": self.hand_state,
             "attachable": self.attachable(
@@ -329,7 +436,7 @@ async fn lookup(
     principal: &str,
     workflow_name: Option<&str>,
 ) -> Result<Option<WorkerObservation>, ApiError> {
-    sqlx::query_as::<_, WorkerObservation>(
+    sqlx::query_as::<_, WorkerObservation>(concat!(
         r#"
         SELECT r.run_id::text AS run_id,
                coalesce(t.params->>'workflow_name', '') AS workflow_name,
@@ -365,28 +472,25 @@ async fn lookup(
         JOIN absurd.t_centaur_workflows t ON t.task_id = r.task_id
         LEFT JOIN absurd.r_centaur_workflows latest
             ON latest.run_id = t.last_attempt_run AND latest.task_id = t.task_id
+        "#,
+        bounded_checkpoint_lateral_sql!(),
+        r#"
         LEFT JOIN LATERAL (
-            SELECT state, updated_at
-            FROM absurd.c_centaur_workflows
-            WHERE task_id = t.task_id
-              AND checkpoint_name LIKE 'bounded:v1:%'
-              AND status = 'committed'
-            ORDER BY updated_at DESC
-            LIMIT 1
-        ) c ON true
-        LEFT JOIN LATERAL (
-            SELECT id, state, profile, deadline, lease_expires_at, thread_key, principal, lease_id
+            SELECT "#,
+        hand_box_columns_sql!(),
+        r#"
             FROM hand_boxes
             WHERE thread_key = $2
               AND (principal IS NULL OR principal = $3)
-            ORDER BY (state = 'deleting'), created_at DESC
-            LIMIT 1
+            "#,
+        hand_box_order_sql!(),
+        r#"
         ) h ON true
         WHERE r.run_id = $1::text::uuid
           AND t.task_name = 'centaur.workflow'
           AND ($4::text IS NULL OR t.params->>'workflow_name' = $4)
-        "#,
-    )
+        "#
+    ))
     .bind(run_id)
     .bind(thread_key)
     .bind(principal)
@@ -394,6 +498,78 @@ async fn lookup(
     .fetch_optional(pool)
     .await
     .map_err(|error| ApiError::Internal(error.to_string()))
+}
+
+pub(crate) struct LiveWorkerBinding {
+    pool: PgPool,
+    run_id: String,
+    workflow_name: Option<String>,
+    binding: HandBinding,
+}
+
+impl LiveWorkerBinding {
+    pub(crate) fn binding(&self) -> &HandBinding {
+        &self.binding
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve(
+        pool: PgPool,
+        run_id: String,
+        workflow_name: Option<String>,
+        hand: String,
+        thread_key: String,
+        principal: String,
+        profile: Option<String>,
+        requester: Option<String>,
+    ) -> Result<Self, ApiError> {
+        let row = lookup(
+            &pool,
+            &run_id,
+            &thread_key,
+            &principal,
+            workflow_name.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| ApiError::NotFound("workflow run not found".into()))?;
+        let lease_id = row
+            .lease_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ApiError::NotFound("Original worker unavailable".into()))?
+            .to_owned();
+        let binding = HandBinding {
+            hand,
+            lease_id,
+            thread_key,
+            principal,
+            profile,
+            requester,
+        };
+        if row.run_id != run_id || !row.matches_hand_binding(&binding) {
+            return Err(ApiError::NotFound("Original worker unavailable".into()));
+        }
+        Ok(Self {
+            pool,
+            run_id,
+            workflow_name,
+            binding,
+        })
+    }
+
+    pub(crate) async fn current(&self) -> bool {
+        lookup(
+            &self.pool,
+            &self.run_id,
+            &self.binding.thread_key,
+            &self.binding.principal,
+            self.workflow_name.as_deref(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|row| row.run_id == self.run_id && row.matches_hand_binding(&self.binding))
+    }
 }
 
 pub(crate) async fn worker(
@@ -431,67 +607,53 @@ pub(crate) async fn output(
     require_admin(&caller)?;
     let Query(raw) = query.map_err(|_| ApiError::BadRequest("invalid query parameters".into()))?;
     let req = raw.validate(&run_id)?;
-    let pool = state.pool()?;
-    let row = lookup(
-        &pool,
-        &req.run_id,
-        &req.thread_key,
-        &req.principal,
-        req.workflow_name.as_deref(),
-    )
-    .await?
-    .ok_or_else(|| ApiError::NotFound("workflow run not found".into()))?;
-    let expected_profile = req.profile.as_deref();
-    let lease_id = row
-        .lease_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .ok_or_else(|| ApiError::NotFound("Original worker unavailable".into()))?
-        .to_owned();
-    if !row.matches_binding(
-        &req.thread_key,
-        &req.principal,
-        &req.hand,
-        &lease_id,
-        expected_profile,
-    ) {
-        return Err(ApiError::NotFound("Original worker unavailable".into()));
-    }
-    let output = crate::hands::read_existing_hand_output(
-        &state,
-        &req.thread_key,
-        &req.principal,
-        &req.hand,
-        &lease_id,
-        expected_profile,
+    let live = LiveWorkerBinding::resolve(
+        state.pool()?,
+        req.run_id,
+        req.workflow_name,
+        req.hand,
+        req.thread_key,
+        req.principal,
+        req.profile,
+        None,
     )
     .await?;
-    let still_live = lookup(
-        &pool,
-        &req.run_id,
-        &req.thread_key,
-        &req.principal,
-        req.workflow_name.as_deref(),
-    )
-    .await
-    .ok()
-    .flatten()
-    .is_some_and(|current| {
-        current.matches_binding(
-            &req.thread_key,
-            &req.principal,
-            &req.hand,
-            &lease_id,
-            expected_profile,
-        )
-    });
-    if !still_live {
-        return Err(ApiError::NotFound("Workflow ended".into()));
-    }
+    let hand = live.binding().hand.clone();
+    let output = crate::hands::read_workflow_output(&state, &WorkflowWatch::Worker(live)).await?;
     Ok(Json(json!({
-        "hand": req.hand,
+        "hand": hand,
         "output": output,
     })))
+}
+
+pub(crate) async fn pty(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    Path(run_id): Path<String>,
+    query: Result<Query<PtyQuery>, QueryRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    require_admin(&caller)?;
+    let Query(raw) = query.map_err(|_| ApiError::BadRequest("invalid query parameters".into()))?;
+    let req = raw.validate(&run_id)?;
+    let pool = state.pool()?;
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    let options = req.to_pty_options();
+    let live = LiveWorkerBinding::resolve(
+        pool,
+        req.run_id,
+        req.workflow_name,
+        req.hand,
+        req.thread_key,
+        req.principal,
+        req.profile,
+        req.requester,
+    )
+    .await?;
+    crate::hands::watch_workflow(state, WorkflowWatch::Worker(live), options, ws).await
 }
 
 #[cfg(test)]
@@ -502,7 +664,6 @@ mod tests {
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
     };
-    use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
     use tower::ServiceExt;
 
     const SAMPLE_RUN_ID: &str = "00000000-0000-0000-0000-000000000042";
@@ -767,10 +928,7 @@ mod tests {
             return;
         };
         let pool = PgPool::connect(&url).await.unwrap();
-        PgSessionStore::new(pool.clone())
-            .run_migrations(TextSearchBackend::Postgres)
-            .await
-            .unwrap();
+        crate::tests::ensure_test_migrations(&pool).await;
 
         let suffix = Uuid::new_v4().simple().to_string();
         let workflow_name = format!("slipway_worker_test_{}", &suffix[..8]);
@@ -1023,6 +1181,507 @@ mod tests {
 
         sqlx::query("DELETE FROM hand_boxes WHERE id = $1")
             .bind(&std_hand)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn require_admin_rejects_every_non_admin_caller_class_even_with_workflows_write() {
+        let admin = AuthenticatedCaller::new(
+            CallerClass::Admin,
+            "api-rs-admin",
+            [Capability::WorkflowsWrite],
+            None,
+            None,
+        );
+        assert!(require_admin(&admin).is_ok());
+
+        for class in [
+            CallerClass::Console,
+            CallerClass::Ingress,
+            CallerClass::Principal,
+            CallerClass::ApiClient,
+        ] {
+            let caller = AuthenticatedCaller::new(
+                class,
+                "non-admin",
+                [Capability::WorkflowsWrite],
+                None,
+                None,
+            );
+            assert!(
+                matches!(require_admin(&caller), Err(ApiError::Forbidden(_))),
+                "{class:?} must be forbidden even with WorkflowsWrite"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_pty_query_parameters_and_rejects_unknown_fields() {
+        let minimal: PtyQuery =
+            serde_urlencoded::from_str("hand=hnd_1&thread_key=app%3Arun%3A1&principal=prn_worker")
+                .unwrap();
+        let validated = minimal.validate(SAMPLE_RUN_ID).unwrap();
+        assert_eq!(validated.run_id, SAMPLE_RUN_ID);
+        assert_eq!(validated.hand, "hnd_1");
+        assert_eq!(validated.thread_key, "app:run:1");
+        assert_eq!(validated.principal, "prn_worker");
+        assert_eq!(validated.workflow_name, None);
+        assert_eq!(validated.profile, None);
+        assert_eq!(validated.requester, None);
+        assert_eq!(validated.cols, None);
+        assert_eq!(validated.rows, None);
+        assert_eq!(validated.cwd, None);
+        assert_eq!(validated.effective_cwd(), "/work");
+        assert_eq!(validated.to_pty_options().cwd.as_deref(), Some("/work"));
+
+        // Empty optional fields normalize to None; cols/rows clamp to bounds.
+        let clamped = PtyQuery {
+            hand: "hnd_abc.1-2".into(),
+            thread_key: "app:run:2".into(),
+            principal: "prn_worker".into(),
+            workflow_name: Some("".into()),
+            profile: Some("".into()),
+            requester: Some("".into()),
+            cols: Some(2),
+            rows: Some(999),
+            cwd: Some("".into()),
+        }
+        .validate(SAMPLE_RUN_ID)
+        .unwrap();
+        assert_eq!(clamped.workflow_name, None);
+        assert_eq!(clamped.profile, None);
+        assert_eq!(clamped.requester, None);
+        assert_eq!(clamped.cols, Some(10));
+        assert_eq!(clamped.rows, Some(200));
+        assert_eq!(clamped.cwd, None);
+        assert_eq!(clamped.effective_cwd(), "/work");
+
+        let full = PtyQuery {
+            hand: "hnd_abc".into(),
+            thread_key: "app:run:3".into(),
+            principal: "prn_worker".into(),
+            workflow_name: Some("demo_build".into()),
+            profile: Some("worker-build".into()),
+            requester: Some("operator@example.org".into()),
+            cols: Some(999),
+            rows: Some(1),
+            cwd: Some("/work/repo".into()),
+        }
+        .validate(SAMPLE_RUN_ID)
+        .unwrap();
+        assert_eq!(full.cols, Some(500));
+        assert_eq!(full.rows, Some(4));
+        assert_eq!(full.cwd.as_deref(), Some("/work/repo"));
+        assert_eq!(full.effective_cwd(), "/work/repo");
+        assert_eq!(full.requester.as_deref(), Some("operator@example.org"));
+
+        // Exactly 512 chars cwd is allowed; 513 chars is rejected.
+        let max_cwd = format!("/{}", "a".repeat(511));
+        assert!(
+            PtyQuery {
+                hand: "hnd_abc".into(),
+                thread_key: "app:run:3".into(),
+                principal: "prn_worker".into(),
+                workflow_name: None,
+                profile: None,
+                requester: None,
+                cols: None,
+                rows: None,
+                cwd: Some(max_cwd),
+            }
+            .validate(SAMPLE_RUN_ID)
+            .is_ok()
+        );
+
+        // Unknown fields rejected by deny_unknown_fields.
+        assert!(
+            serde_urlencoded::from_str::<PtyQuery>(
+                "hand=hnd_1&thread_key=app%3Arun%3A1&principal=prn_worker&extra=1"
+            )
+            .is_err()
+        );
+
+        // Invalid run_id rejected.
+        assert!(matches!(
+            PtyQuery {
+                hand: "hnd_1".into(),
+                thread_key: "app:run:1".into(),
+                principal: "prn_worker".into(),
+                workflow_name: None,
+                profile: None,
+                requester: None,
+                cols: None,
+                rows: None,
+                cwd: None,
+            }
+            .validate("not-a-uuid"),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        // Invalid hand, cwd, requester, and profile rejected.
+        for bad_cwd in [
+            "   ".to_owned(),
+            "/work\n/evil".to_owned(),
+            "/work\0/evil".to_owned(),
+            "/work\x1b[2J".to_owned(),
+            format!("/{}", "a".repeat(512)),
+        ] {
+            assert!(
+                matches!(
+                    PtyQuery {
+                        hand: "hnd_1".into(),
+                        thread_key: "app:run:1".into(),
+                        principal: "prn_worker".into(),
+                        workflow_name: None,
+                        profile: None,
+                        requester: None,
+                        cols: None,
+                        rows: None,
+                        cwd: Some(bad_cwd.clone()),
+                    }
+                    .validate(SAMPLE_RUN_ID),
+                    Err(ApiError::BadRequest(_))
+                ),
+                "cwd {bad_cwd:?} should be rejected"
+            );
+        }
+
+        for bad_requester in ["   ".to_owned(), "bad\nuser".to_owned(), "u".repeat(257)] {
+            assert!(matches!(
+                PtyQuery {
+                    hand: "hnd_1".into(),
+                    thread_key: "app:run:1".into(),
+                    principal: "prn_worker".into(),
+                    workflow_name: None,
+                    profile: None,
+                    requester: Some(bad_requester),
+                    cols: None,
+                    rows: None,
+                    cwd: None,
+                }
+                .validate(SAMPLE_RUN_ID),
+                Err(ApiError::BadRequest(_))
+            ));
+        }
+
+        for bad_hand in ["", "../escape", "hnd/1", "hnd space", &"h".repeat(129)] {
+            assert!(matches!(
+                PtyQuery {
+                    hand: bad_hand.into(),
+                    thread_key: "app:run:1".into(),
+                    principal: "prn_worker".into(),
+                    workflow_name: None,
+                    profile: None,
+                    requester: None,
+                    cols: None,
+                    rows: None,
+                    cwd: None,
+                }
+                .validate(SAMPLE_RUN_ID),
+                Err(ApiError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_live_worker_binding_ws_enforces_watch_invariants_and_revocation() {
+        use axum::{Router, extract::ws::Message as AxumWsMessage, routing::get};
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message as ClientWsMessage;
+
+        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        crate::tests::ensure_test_migrations(&pool).await;
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let workflow_name = format!("worker_pty_test_{}", &suffix[..8]);
+        let thread_key = format!("app:pty:{suffix}");
+        let principal = "prn_worker_pty_test";
+        let hand_id = format!("hnd_pty_{}", &suffix[..8]);
+        let lease_id = format!("hls_pty_{}", &suffix[..8]);
+
+        let (task_id, run_id): (String, String) = sqlx::query_as(
+            "SELECT task_id::text, run_id::text
+             FROM absurd.spawn_task('centaur_workflows', 'centaur.workflow', $1, $2)",
+        )
+        .bind(json!({ "workflow_name": workflow_name, "input": {} }))
+        .bind(json!({ "idempotency_key": format!("worker_pty_test:{suffix}") }))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO hand_boxes (id, state, thread_key, principal, lease_id, lease_expires_at)
+             VALUES ($1, 'leased', $2, $3, $4, now() + interval '15 minutes')",
+        )
+        .bind(&hand_id)
+        .bind(&thread_key)
+        .bind(principal)
+        .bind(&lease_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let initial_expiry: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM lease_expires_at)::bigint FROM hand_boxes WHERE id = $1",
+        )
+        .bind(&hand_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        // Wrong profile or hand is rejected.
+        assert!(
+            LiveWorkerBinding::resolve(
+                pool.clone(),
+                run_id.clone(),
+                Some(workflow_name.clone()),
+                hand_id.clone(),
+                thread_key.clone(),
+                principal.to_owned(),
+                Some("unexpected-profile".into()),
+                None,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            LiveWorkerBinding::resolve(
+                pool.clone(),
+                run_id.clone(),
+                Some(workflow_name.clone()),
+                "hnd_wrong".into(),
+                thread_key.clone(),
+                principal.to_owned(),
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+
+        let saw_turn_header = Arc::new(AtomicBool::new(false));
+        let received_text = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let upstream_closed = Arc::new(tokio::sync::Notify::new());
+
+        let mock_hand = Router::new().route(
+            "/pty",
+            get({
+                let saw_turn_header = Arc::clone(&saw_turn_header);
+                let received_text = Arc::clone(&received_text);
+                let upstream_closed = Arc::clone(&upstream_closed);
+                move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                    let saw_turn_header = Arc::clone(&saw_turn_header);
+                    let received_text = Arc::clone(&received_text);
+                    let upstream_closed = Arc::clone(&upstream_closed);
+                    async move {
+                        if headers.contains_key("x-centaur-turn-token") {
+                            saw_turn_header.store(true, Ordering::SeqCst);
+                        }
+                        ws.on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                match msg {
+                                    AxumWsMessage::Binary(data) => {
+                                        if socket.send(AxumWsMessage::Binary(data)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    AxumWsMessage::Text(text) => {
+                                        received_text.lock().unwrap().push(text.to_string());
+                                    }
+                                    AxumWsMessage::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                            upstream_closed.notify_one();
+                        })
+                    }
+                }
+            }),
+        );
+        let hand_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hand_url = format!("http://{}", hand_listener.local_addr().unwrap());
+        let hand_server = tokio::spawn(async move {
+            axum::serve(hand_listener, mock_hand).await.unwrap();
+        });
+
+        let proxy_app = Router::new().route(
+            "/pty",
+            get({
+                let pool = pool.clone();
+                let hand_url = hand_url.clone();
+                let run_id = run_id.clone();
+                let workflow_name = workflow_name.clone();
+                let hand_id = hand_id.clone();
+                let thread_key = thread_key.clone();
+                move |ws: WebSocketUpgrade| {
+                    let pool = pool.clone();
+                    let hand_url = hand_url.clone();
+                    let run_id = run_id.clone();
+                    let workflow_name = workflow_name.clone();
+                    let hand_id = hand_id.clone();
+                    let thread_key = thread_key.clone();
+                    async move {
+                        let live = LiveWorkerBinding::resolve(
+                            pool,
+                            run_id,
+                            Some(workflow_name),
+                            hand_id.clone(),
+                            thread_key,
+                            principal.to_owned(),
+                            None,
+                            Some("operator-1".into()),
+                        )
+                        .await?;
+                        let lease = centaur_hands::HandLease {
+                            lease_id: live.binding().lease_id.clone(),
+                            hand_id,
+                            principal: principal.to_owned(),
+                            url: hand_url,
+                            token: "hand-secret".to_owned(),
+                            expires_at: time::OffsetDateTime::now_utc()
+                                + time::Duration::minutes(15),
+                        };
+                        let options = WorkflowPtyOptions {
+                            cols: Some(100),
+                            rows: Some(30),
+                            cwd: Some("/work".into()),
+                            requester: Some("operator-1".into()),
+                        };
+                        crate::hands::test_watch_workflow_proxy(
+                            lease,
+                            WorkflowWatch::Worker(live),
+                            options,
+                            ws,
+                            Duration::from_millis(50),
+                        )
+                        .await
+                    }
+                }
+            }),
+        );
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_ws_url = format!("ws://{}/pty", proxy_listener.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        // Session 1: verify relay, auth stripping, no lease touch, and disconnect on lease replacement.
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(&proxy_ws_url)
+            .await
+            .unwrap();
+        client_ws
+            .send(ClientWsMessage::Binary(b"ping-1".to_vec().into()))
+            .await
+            .unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, ClientWsMessage::Binary(b"ping-1".to_vec().into()));
+
+        client_ws
+            .send(ClientWsMessage::Text(
+                r#"{"type":"auth","turn_token":"forged"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        client_ws
+            .send(ClientWsMessage::Text(
+                r#"{"type":"resize","cols":110,"rows":40}"#.into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        // Replace lease_id on the Hand -> live watch must disconnect both sides immediately.
+        let replacement_lease = format!("hls_replaced_{}", &suffix[..8]);
+        sqlx::query("UPDATE hand_boxes SET lease_id = $2 WHERE id = $1")
+            .bind(&hand_id)
+            .bind(&replacement_lease)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = client_ws.next().await {
+                if matches!(msg, Ok(ClientWsMessage::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client must disconnect when Hand lease changes");
+        tokio::time::timeout(Duration::from_secs(2), upstream_closed.notified())
+            .await
+            .expect("upstream must disconnect when Hand lease changes");
+
+        // Session 2: reconnect against replacement lease, then cancel the workflow.
+        let (mut client_ws2, _) = tokio_tungstenite::connect_async(&proxy_ws_url)
+            .await
+            .unwrap();
+        client_ws2
+            .send(ClientWsMessage::Binary(b"ping-2".to_vec().into()))
+            .await
+            .unwrap();
+        let echoed2 = tokio::time::timeout(Duration::from_secs(2), client_ws2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed2, ClientWsMessage::Binary(b"ping-2".to_vec().into()));
+
+        sqlx::query("SELECT absurd.cancel_task('centaur_workflows', $1::text::uuid)")
+            .bind(&task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = client_ws2.next().await {
+                if matches!(msg, Ok(ClientWsMessage::Close(_)) | Err(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("client must disconnect when workflow is cancelled");
+        tokio::time::timeout(Duration::from_secs(2), upstream_closed.notified())
+            .await
+            .expect("upstream must disconnect when workflow is cancelled");
+
+        // Verify lease expiry was NEVER touched, no turn-token header/frame was ever sent,
+        // and forged client auth frame was stripped.
+        let final_expiry: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM lease_expires_at)::bigint FROM hand_boxes WHERE id = $1",
+        )
+        .bind(&hand_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            final_expiry, initial_expiry,
+            "watch PTY must never touch or extend hand lease_expires_at"
+        );
+        assert!(!saw_turn_header.load(Ordering::SeqCst));
+        assert_eq!(
+            received_text.lock().unwrap().as_slice(),
+            &[r#"{"type":"resize","cols":110,"rows":40}"#.to_owned()]
+        );
+
+        proxy_server.abort();
+        hand_server.abort();
+        sqlx::query("DELETE FROM hand_boxes WHERE id = $1")
+            .bind(&hand_id)
             .execute(&pool)
             .await
             .unwrap();

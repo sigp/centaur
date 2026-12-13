@@ -449,6 +449,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::GET, Capability::WorkflowsRead)],
         )
         .methods(
+            "/api/workflows/runs/{run_id}/pty",
+            get(crate::workflow_worker::pty),
+            [(Method::GET, Capability::WorkflowsWrite)],
+        )
+        .methods(
             "/api/workflows/runs/{run_id}/cancel",
             post(cancel_workflow_run),
             [(Method::POST, Capability::WorkflowsWrite)],

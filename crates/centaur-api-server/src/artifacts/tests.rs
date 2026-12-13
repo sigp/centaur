@@ -63,7 +63,7 @@ async fn scoped_upload_download_replay_and_expiry() {
         .await
         .unwrap();
     sqlx::raw_sql(include_str!(
-        "../../../centaur-session-sqlx/migrations/0064_run_artifacts.sql"
+        "../../../centaur-session-sqlx/migrations/1002_run_artifacts.sql"
     ))
     .execute(&db)
     .await

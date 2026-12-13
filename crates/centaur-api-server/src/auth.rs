@@ -463,6 +463,27 @@ impl ApiAuthConfig {
         self
     }
 
+    /// Adds a custom static caller for capability/class authorization tests.
+    #[cfg(test)]
+    pub(crate) fn with_test_caller(
+        mut self,
+        identity: &str,
+        class: CallerClass,
+        key: &str,
+        capabilities: impl IntoIterator<Item = Capability>,
+    ) -> Self {
+        let mut callers = self.static_callers.as_ref().clone();
+        callers.push(static_caller(
+            identity,
+            class,
+            key.to_owned(),
+            capabilities,
+            None,
+        ));
+        self.static_callers = Arc::new(callers);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn testing_with_slack_ingress(
         slack_key: impl Into<String>,

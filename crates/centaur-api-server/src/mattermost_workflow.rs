@@ -8,6 +8,12 @@ use sqlx::PgPool;
 use crate::{
     ApiError, AppState,
     auth::{AuthenticatedCaller, CallerClass},
+    workflow_hand::{
+        HandBinding, HandSnapshot, WorkflowPtyOptions, WorkflowWatch,
+        bounded_checkpoint_lateral_sql, bounded_number, bounded_outcome, bounded_phase,
+        elapsed_seconds, hand_box_columns_sql, hand_box_order_sql, is_terminal_state, label,
+        last_check_seconds, next_check, next_check_seconds, remaining_seconds,
+    },
 };
 
 #[derive(Deserialize, PartialEq)]
@@ -78,7 +84,10 @@ struct Observation {
     thread_key: Option<String>,
     principal: Option<String>,
     lease_id: Option<String>,
+    hand_profile: Option<String>,
     profile: Option<String>,
+    hand_lease_expires_at: Option<i64>,
+    hand_deadline: Option<i64>,
     expires: Option<i64>,
     starts: i32,
 }
@@ -86,7 +95,8 @@ struct Observation {
 // The idempotency key and the original input must both match. Follow the
 // task across retries. Only the workflow-owned thread can supply a Hand here.
 async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiError> {
-    sqlx::query_as::<_, Observation>(r#"
+    sqlx::query_as::<_, Observation>(concat!(
+        r#"
         SELECT t.params #>> '{input,mattermost,root_id}' AS root_id,
                t.params #>> '{input,mattermost,user_id}' AS author,
                coalesce(t.params #>> '{input,mattermost,terminal_access}' = 'channel', false) AS channel_terminal,
@@ -98,20 +108,26 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
                extract(epoch FROM coalesce(t.cancelled_at,r.completed_at,r.failed_at))::bigint AS finished,
                CASE WHEN t.state = 'sleeping' THEN extract(epoch FROM r.available_at)::bigint END AS wake,
                c.state AS checkpoint, extract(epoch FROM c.updated_at)::bigint AS checked,
-               h.id AS hand, h.state AS hand_state, h.thread_key, h.principal, h.lease_id, coalesce(h.profile,c.state->>'profile') AS profile,
+               h.id AS hand, h.state AS hand_state, h.thread_key, h.principal, h.lease_id,
+               h.profile AS hand_profile,
+               coalesce(h.profile,c.state->>'profile') AS profile,
+               extract(epoch FROM h.lease_expires_at)::bigint AS hand_lease_expires_at,
+               extract(epoch FROM h.deadline)::bigint AS hand_deadline,
                extract(epoch FROM least(h.deadline, h.lease_expires_at))::bigint AS expires,
                coalesce(u.starts,0) AS starts
         FROM absurd.t_centaur_workflows t
         JOIN absurd.r_centaur_workflows r ON r.run_id=t.last_attempt_run AND r.task_id=t.task_id
+        "#,
+        bounded_checkpoint_lateral_sql!(),
+        r#"
         LEFT JOIN LATERAL (
-            SELECT state, updated_at FROM absurd.c_centaur_workflows
-            WHERE task_id=t.task_id AND checkpoint_name LIKE 'bounded:v1:%' AND status='committed'
-            ORDER BY updated_at DESC LIMIT 1
-        ) c ON true
-        LEFT JOIN LATERAL (
-            SELECT id,state,profile,deadline,lease_expires_at,thread_key,principal,lease_id FROM hand_boxes
+            SELECT "#,
+        hand_box_columns_sql!(),
+        r#" FROM hand_boxes
             WHERE thread_key='wf:' || replace(t.task_id::text,'-','') || ':agent:' || (t.params->>'workflow_name')
-            ORDER BY (state='deleting'),created_at DESC LIMIT 1
+            "#,
+        hand_box_order_sql!(),
+        r#"
         ) h ON true
         LEFT JOIN hand_profile_usage u ON u.profile=coalesce(h.profile,c.state->>'profile')
              AND u.day=(now() AT TIME ZONE 'UTC')::date
@@ -125,35 +141,15 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
                    OR EXISTS (SELECT FROM visible_run_artifacts a WHERE a.scope = 'workflow:' || t.task_id::text))))))
         ORDER BY t.enqueue_at DESC
         LIMIT CASE WHEN $4 THEN 64 ELSE NULL END
-        "#)
-        .bind(&cmd.workflow_name).bind(&cmd.channel_id).bind(&cmd.root_id).bind(cmd.action == Action::Runs)
-        .fetch_all(pool).await.map_err(|e| ApiError::Internal(e.to_string()))
-}
-
-pub(crate) fn label(value: Option<&str>) -> Option<&str> {
-    value.filter(|s| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
-    })
-}
-
-pub(crate) fn bounded_phase(checkpoint: Option<&Value>) -> Option<&str> {
-    checkpoint?.get("phase")?.as_str().filter(|s| {
-        matches!(
-            *s,
-            "STARTING" | "PROVISIONING" | "CONTINUE" | "WAIT" | "DONE" | "BLOCKED" | "LIMITED"
-        )
-    })
-}
-
-pub(crate) fn bounded_outcome(outcome: Option<&str>) -> Option<&str> {
-    outcome.filter(|s| matches!(*s, "done" | "limited" | "blocked"))
-}
-
-pub(crate) fn bounded_number(checkpoint: Option<&Value>, key: &str) -> Option<i64> {
-    checkpoint?.get(key)?.as_i64().filter(|v| *v >= 0)
+        "#
+    ))
+    .bind(&cmd.workflow_name)
+    .bind(&cmd.channel_id)
+    .bind(&cmd.root_id)
+    .bind(cmd.action == Action::Runs)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 impl Observation {
@@ -165,19 +161,28 @@ impl Observation {
             || (access == HandAccess::Terminal && self.channel_terminal)
     }
 
+    fn hand_snapshot(&self) -> HandSnapshot<'_> {
+        HandSnapshot {
+            workflow_state: &self.state,
+            now: self.now,
+            checkpoint_deadline: self.number("deadline"),
+            hand: self.hand.as_deref(),
+            hand_state: self.hand_state.as_deref(),
+            thread_key: self.thread_key.as_deref(),
+            principal: self.principal.as_deref(),
+            lease_id: self.lease_id.as_deref(),
+            profile: self.hand_profile.as_deref(),
+            lease_expires_at: self.hand_lease_expires_at,
+            deadline: self.hand_deadline,
+        }
+    }
+
     fn attachable(&self) -> bool {
-        matches!(self.state.as_str(), "running" | "sleeping" | "pending")
-            && self.hand_state.as_deref() == Some("leased")
-            && self.deadline().is_some_and(|end| end > self.now)
-            && self.expires.is_some_and(|end| end > self.now)
-            && self.profile.is_some()
-            && self.thread_key.is_some()
-            && self.principal.is_some()
-            && self.lease_id.is_some()
+        self.hand_snapshot().is_attachable(true)
     }
 
     fn terminal(&self) -> bool {
-        matches!(self.state.as_str(), "completed" | "cancelled" | "failed")
+        is_terminal_state(&self.state)
     }
 
     fn number(&self, key: &str) -> Option<i64> {
@@ -192,7 +197,7 @@ impl Observation {
     }
 
     fn next_check(&self) -> Option<i64> {
-        self.wake.or_else(|| self.number("next_check"))
+        next_check(self.wake, self.checkpoint.as_ref())
     }
 
     fn attention(&self) -> Option<&'static str> {
@@ -220,14 +225,14 @@ impl Observation {
         let cp = self.checkpoint.as_ref().unwrap_or(&Value::Null);
         let phase = bounded_phase(self.checkpoint.as_ref());
         let outcome = bounded_outcome(self.outcome.as_deref());
-        let end = self.finished.unwrap_or(self.now);
+        let terminal = self.terminal();
         json!({
             "run_id": self.run_id, "state": self.state, "outcome": outcome,
             "phase": phase, "model": label(cp["model"].as_str()),
-            "elapsed_seconds": (end - self.started).max(0),
-            "last_check_seconds": self.checked.map(|t| (self.now - t).max(0)),
-            "next_check_seconds": self.next_check().filter(|t| !self.terminal() && *t > self.now).map(|t| t - self.now),
-            "remaining_seconds": self.deadline().filter(|_| !self.terminal()).map(|t| (t - self.now).max(0)),
+            "elapsed_seconds": elapsed_seconds(self.started, self.finished, self.now),
+            "last_check_seconds": last_check_seconds(self.checked, self.now),
+            "next_check_seconds": next_check_seconds(terminal, self.next_check(), self.now),
+            "remaining_seconds": remaining_seconds(terminal, self.deadline(), self.now),
             "turns": self.number("turns"), "max_turns": self.number("max_turns"),
             "hand": label(self.hand.as_deref()), "hand_state": self.hand_state,
             "profile": label(self.profile.as_deref()),
@@ -380,18 +385,19 @@ pub(crate) async fn artifacts(
 pub(crate) struct LiveRun {
     pool: PgPool,
     cmd: Command,
-    pub(crate) hand: String,
-    pub(crate) lease: String,
-    pub(crate) principal: String,
-    pub(crate) thread: String,
-    pub(crate) profile: String,
+    binding: HandBinding,
     author: String,
     access: HandAccess,
 }
 
 impl LiveRun {
+    pub(crate) fn binding(&self) -> &HandBinding {
+        &self.binding
+    }
+
+    #[cfg(test)]
     pub(crate) fn requester(&self) -> Option<&str> {
-        self.cmd.user_id.as_deref()
+        self.binding.requester.as_deref()
     }
 
     async fn resolve(pool: PgPool, req: Attach, access: HandAccess) -> Result<Self, ApiError> {
@@ -408,18 +414,22 @@ impl LiveRun {
         if !row.permits(&cmd, access) {
             return Err(ApiError::Forbidden("Workflow access denied".into()));
         }
-        if !row.attachable() || row.hand.as_ref() != Some(&req.hand) {
+        let missing = || ApiError::NotFound("Missing worker binding".into());
+        let binding = HandBinding {
+            hand: req.hand,
+            lease_id: row.lease_id.clone().ok_or_else(missing)?,
+            thread_key: row.thread_key.clone().ok_or_else(missing)?,
+            principal: row.principal.clone().ok_or_else(missing)?,
+            profile: Some(row.hand_profile.clone().ok_or_else(missing)?),
+            requester: cmd.user_id.clone(),
+        };
+        if !row.hand_snapshot().matches_binding(&binding, true) {
             return Err(ApiError::NotFound("Original worker unavailable".into()));
         }
-        let missing = || ApiError::NotFound("Missing worker binding".into());
         Ok(Self {
             pool,
             cmd,
-            hand: req.hand,
-            lease: row.lease_id.ok_or_else(missing)?,
-            thread: row.thread_key.ok_or_else(missing)?,
-            principal: row.principal.ok_or_else(missing)?,
-            profile: row.profile.ok_or_else(missing)?,
+            binding,
             author: row.author,
             access,
         })
@@ -428,13 +438,8 @@ impl LiveRun {
     pub(crate) async fn current(&self) -> bool {
         one(&self.pool, &self.cmd).await.is_ok_and(|row| {
             row.permits(&self.cmd, self.access)
-                && row.attachable()
-                && row.hand.as_ref() == Some(&self.hand)
-                && row.lease_id.as_ref() == Some(&self.lease)
                 && row.author == self.author
-                && row.principal.as_ref() == Some(&self.principal)
-                && row.profile.as_ref() == Some(&self.profile)
-                && row.thread_key.as_ref() == Some(&self.thread)
+                && row.hand_snapshot().matches_binding(&self.binding, true)
         })
     }
 }
@@ -448,7 +453,9 @@ pub(crate) async fn output(
         return Err(ApiError::Forbidden("Mattermost ingress required".into()));
     }
     let run = LiveRun::resolve(state.pool()?, req, HandAccess::Output).await?;
-    crate::hands::workflow_output(state, run).await
+    let output =
+        crate::hands::read_workflow_output(&state, &WorkflowWatch::Mattermost(run)).await?;
+    Ok(Json(json!({ "output": output })))
 }
 
 pub(crate) async fn attach(
@@ -461,13 +468,18 @@ pub(crate) async fn attach(
         return Err(ApiError::Forbidden("Mattermost ingress required".into()));
     }
     let run = LiveRun::resolve(state.pool()?, req, HandAccess::Terminal).await?;
-    crate::hands::watch_workflow(state, run, ws).await
+    crate::hands::watch_workflow(
+        state,
+        WorkflowWatch::Mattermost(run),
+        WorkflowPtyOptions::default(),
+        ws,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
 
     #[tokio::test]
     async fn observes_only_the_original_thread_and_follows_durable_state() {
@@ -476,10 +488,7 @@ mod tests {
             return;
         };
         let pool = PgPool::connect(&url).await.unwrap();
-        PgSessionStore::new(pool.clone())
-            .run_migrations(TextSearchBackend::Postgres)
-            .await
-            .unwrap();
+        crate::tests::ensure_test_migrations(&pool).await;
         let root = uuid::Uuid::new_v4().simple().to_string()[..26].to_string();
         let channel = "c".repeat(26);
         let author = "a".repeat(26);

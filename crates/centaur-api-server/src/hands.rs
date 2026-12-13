@@ -36,6 +36,7 @@ use crate::{
     ApiError, AppState,
     api_clients::{ApiClientContext, select_principal},
     auth::{AuthenticatedCaller, CallerClass},
+    workflow_hand::{HandBinding, WorkflowPtyOptions, WorkflowWatch},
 };
 
 const ALLOWED_EXEC_TOOLS: &[&str] = &[
@@ -301,6 +302,7 @@ fn default_exec_args() -> Value {
 
 const PTY_PING_INTERVAL: Duration = Duration::from_secs(25);
 const PTY_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const PTY_WORKFLOW_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct HandPtyQuery {
@@ -384,7 +386,12 @@ fn sign_hand_turn_token(
     Ok(token)
 }
 
-fn hand_pty_ws_url(base_url: &str, query: &HandPtyQuery) -> Result<String, ApiError> {
+fn hand_pty_ws_url(
+    base_url: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    cwd: Option<&str>,
+) -> Result<String, ApiError> {
     let trimmed = base_url.trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("http://") {
         format!("ws://{rest}")
@@ -397,20 +404,16 @@ fn hand_pty_ws_url(base_url: &str, query: &HandPtyQuery) -> Result<String, ApiEr
     };
     let mut url = url::Url::parse(&format!("{ws_base}/pty"))
         .map_err(|error| ApiError::Internal(format!("invalid hand pty url: {error}")))?;
-    {
+    let cwd = cwd.map(str::trim).filter(|s| !s.is_empty());
+    if cols.is_some() || rows.is_some() || cwd.is_some() {
         let mut pairs = url.query_pairs_mut();
-        if let Some(cols) = query.cols {
+        if let Some(cols) = cols {
             pairs.append_pair("cols", &cols.to_string());
         }
-        if let Some(rows) = query.rows {
+        if let Some(rows) = rows {
             pairs.append_pair("rows", &rows.to_string());
         }
-        if let Some(cwd) = query
-            .cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(cwd) = cwd {
             pairs.append_pair("cwd", cwd);
         }
     }
@@ -569,7 +572,7 @@ pub(crate) async fn pty_hand_session(
         requester.as_deref(),
         "hand-pty",
     )?;
-    let ws_url = hand_pty_ws_url(&lease.url, &query)?;
+    let ws_url = hand_pty_ws_url(&lease.url, query.cols, query.rows, query.cwd.as_deref())?;
     let mut upstream_req = ws_url
         .into_client_request()
         .map_err(|error| ApiError::Internal(format!("building hand pty request: {error}")))?;
@@ -605,7 +608,7 @@ pub(crate) async fn pty_hand_session(
             client_ws,
             upstream_ws,
             PtyContext {
-                hands,
+                hands: Some(hands),
                 lease,
                 thread_key,
                 principal,
@@ -618,34 +621,36 @@ pub(crate) async fn pty_hand_session(
 }
 
 struct PtyContext {
-    hands: HandsRuntime,
+    hands: Option<HandsRuntime>,
     lease: HandLease,
     thread_key: ThreadKey,
     principal: String,
     requester: Option<String>,
-    workflow: Option<crate::mattermost_workflow::LiveRun>,
+    workflow: Option<WorkflowWatch>,
 }
 
-async fn current_lease(
+async fn resolve_existing_lease(
     state: &AppState,
-    run: &crate::mattermost_workflow::LiveRun,
+    binding: &HandBinding,
 ) -> Result<(HandsRuntime, HandLease), ApiError> {
     let hands = hands(state)?;
-    hands
-        .authorize_profile(state, &run.profile, &run.principal)
-        .await?;
+    if let Some(profile) = binding.profile.as_deref() {
+        hands
+            .authorize_profile(state, profile, &binding.principal)
+            .await?;
+    }
     let lease = hands
         .pool
         .existing(
             LeaseRequest {
-                thread_key: &run.thread,
-                principal: &run.principal,
+                thread_key: &binding.thread_key,
+                principal: &binding.principal,
             },
-            &run.hand,
-            Some(&run.profile),
+            &binding.hand,
+            binding.profile.as_deref(),
         )
         .await?;
-    if lease.lease_id != run.lease {
+    if lease.lease_id != binding.lease_id {
         return Err(ApiError::NotFound("Workflow lease changed".into()));
     }
     Ok((hands, lease))
@@ -688,75 +693,35 @@ async fn fetch_job_tail_with_client(
     Ok(output.to_owned())
 }
 
-/// Read the bounded `/job-tail` ring buffer of a pinned, already-leased Hand
-/// without provisioning a Hand, renewing its lease, consuming `job_wait`
-/// output, or calling a model.
-pub(crate) async fn read_existing_hand_output(
+/// Read the bounded `/job-tail` ring buffer of a pinned, already-leased
+/// workflow Hand without provisioning a Hand, renewing its lease, consuming
+/// `job_wait` output, or calling a model. Re-verifies the workflow binding
+/// after fetching so ended runs never leak output.
+pub(crate) async fn read_workflow_output(
     state: &AppState,
-    thread_key: &str,
-    principal: &str,
-    hand_id: &str,
-    lease_id: &str,
-    profile: Option<&str>,
+    watch: &WorkflowWatch,
 ) -> Result<String, ApiError> {
-    let hands = hands(state)?;
-    if let Some(profile_name) = profile {
-        hands
-            .authorize_profile(state, profile_name, principal)
-            .await?;
-    }
-    let lease = hands
-        .pool
-        .existing(
-            LeaseRequest {
-                thread_key,
-                principal,
-            },
-            hand_id,
-            profile,
-        )
-        .await?;
-    if lease.lease_id != lease_id {
-        return Err(ApiError::NotFound("Workflow lease changed".into()));
-    }
-    fetch_job_tail(&hands, &lease).await
-}
-
-pub(crate) async fn workflow_output(
-    state: AppState,
-    run: crate::mattermost_workflow::LiveRun,
-) -> Result<Json<Value>, ApiError> {
-    let output = read_existing_hand_output(
-        &state,
-        &run.thread,
-        &run.principal,
-        &run.hand,
-        &run.lease,
-        Some(&run.profile),
-    )
-    .await?;
-    if !run.current().await {
+    let (hands, lease) = resolve_existing_lease(state, watch.binding()).await?;
+    let output = fetch_job_tail(&hands, &lease).await?;
+    if !watch.current().await {
         return Err(ApiError::NotFound("Workflow ended".into()));
     }
-    Ok(Json(json!({"output": output})))
+    Ok(output)
 }
 
-/// Unlike a Slipway session this shell cannot issue a fresh turn credential
-/// or keep its worker alive. The workflow owns the workspace lifetime.
-pub(crate) async fn watch_workflow(
-    state: AppState,
-    run: crate::mattermost_workflow::LiveRun,
-    ws: WebSocketUpgrade,
-) -> Result<Response, ApiError> {
-    let (hands, lease) = current_lease(&state, &run).await?;
-    let query = HandPtyQuery {
-        principal: run.principal.clone(),
-        requester: None,
-        cols: None,
-        rows: None,
-        cwd: None,
-    };
-    let url = hand_pty_ws_url(&lease.url, &query)?;
+async fn connect_watch_upstream(
+    lease: &HandLease,
+    options: &WorkflowPtyOptions,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ApiError,
+> {
+    let url = hand_pty_ws_url(
+        &lease.url,
+        options.cols,
+        options.rows,
+        options.cwd.as_deref(),
+    )?;
     let mut req = url
         .into_client_request()
         .map_err(|_| ApiError::Internal("invalid hand request".into()))?;
@@ -771,16 +736,38 @@ pub(crate) async fn watch_workflow(
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Worker did not respond".into()))?
     .map_err(|_| ApiError::ServiceUnavailable("Worker unavailable".into()))?;
-    if !run.current().await {
+    Ok(upstream)
+}
+
+/// Unlike an interactive Hand PTY session, a workflow watch shell never
+/// provisions a Hand, never extends its lease, and never mints or refreshes
+/// turn credentials. The workflow owns the workspace lifetime.
+pub(crate) async fn watch_workflow(
+    state: AppState,
+    watch: WorkflowWatch,
+    options: WorkflowPtyOptions,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let binding = watch.binding();
+    let thread_key = ThreadKey::try_from(binding.thread_key.clone())?;
+    let principal = binding.principal.clone();
+    let requester = options
+        .requester
+        .clone()
+        .or_else(|| binding.requester.clone());
+    let (_hands, lease) = resolve_existing_lease(&state, binding).await?;
+    let mut upstream = connect_watch_upstream(&lease, &options).await?;
+    if !watch.current().await {
+        let _ = tokio::time::timeout(Duration::from_millis(500), upstream.close(None)).await;
         return Err(ApiError::NotFound("Workflow ended".into()));
     }
     let ctx = PtyContext {
-        hands,
+        hands: None,
         lease,
-        thread_key: ThreadKey::try_from(run.thread.clone())?,
-        principal: run.principal.clone(),
-        requester: run.requester().map(str::to_owned),
-        workflow: Some(run),
+        thread_key,
+        principal,
+        requester,
+        workflow: Some(watch),
     };
     Ok(ws
         .max_message_size(65536)
@@ -791,6 +778,25 @@ async fn proxy_hand_pty<S>(
     client_ws: AxumWebSocket,
     upstream_ws: tokio_tungstenite::WebSocketStream<S>,
     ctx: PtyContext,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    proxy_hand_pty_with_intervals(
+        client_ws,
+        upstream_ws,
+        ctx,
+        PTY_PING_INTERVAL,
+        PTY_WORKFLOW_RECHECK_INTERVAL,
+    )
+    .await;
+}
+
+async fn proxy_hand_pty_with_intervals<S>(
+    client_ws: AxumWebSocket,
+    upstream_ws: tokio_tungstenite::WebSocketStream<S>,
+    ctx: PtyContext,
+    ping_interval: Duration,
+    workflow_recheck_interval: Duration,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -817,12 +823,12 @@ async fn proxy_hand_pty<S>(
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut upstream_tx, mut upstream_rx) = upstream_ws.split();
 
-    let mut ping_tick = tokio::time::interval(PTY_PING_INTERVAL);
+    let mut ping_tick = tokio::time::interval(ping_interval);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_tick.tick().await;
 
     let mut refresh_tick = tokio::time::interval(if workflow.is_some() {
-        Duration::from_secs(5)
+        workflow_recheck_interval
     } else {
         PTY_LEASE_REFRESH_INTERVAL
     });
@@ -890,12 +896,28 @@ async fn proxy_hand_pty<S>(
                 }
             }
             _ = refresh_tick.tick() => {
-                if let Some(run) = &workflow {
-                    if !tokio::time::timeout(Duration::from_secs(4),run.current()).await.unwrap_or(false) {
+                if let Some(watch) = &workflow {
+                    if !tokio::time::timeout(Duration::from_secs(4), watch.current())
+                        .await
+                        .unwrap_or(false)
+                    {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            client_tx.send(AxumWsMessage::Close(None)),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            upstream_tx.send(UpstreamWsMessage::Close(None)),
+                        )
+                        .await;
                         break;
                     }
                     continue;
                 }
+                let Some(hands) = &hands else {
+                    break;
+                };
                 if let Err(error) = hands.pool.touch(&lease.lease_id, thread_key.as_str(), &principal).await {
                     tracing::warn!(
                         component = "api_server",
@@ -906,7 +928,7 @@ async fn proxy_hand_pty<S>(
                     );
                 }
                 match sign_hand_turn_token(
-                    &hands,
+                    hands,
                     &thread_key,
                     &principal,
                     requester.as_deref(),
@@ -954,9 +976,49 @@ fn hands(state: &AppState) -> Result<HandsRuntime, ApiError> {
 }
 
 #[cfg(test)]
+pub(crate) async fn test_watch_workflow_proxy(
+    lease: HandLease,
+    watch: WorkflowWatch,
+    options: WorkflowPtyOptions,
+    ws: WebSocketUpgrade,
+    recheck_interval: Duration,
+) -> Result<Response, ApiError> {
+    let binding = watch.binding();
+    let thread_key = ThreadKey::try_from(binding.thread_key.clone())?;
+    let principal = binding.principal.clone();
+    let requester = options
+        .requester
+        .clone()
+        .or_else(|| binding.requester.clone());
+    let mut upstream = connect_watch_upstream(&lease, &options).await?;
+    if !watch.current().await {
+        let _ = tokio::time::timeout(Duration::from_millis(500), upstream.close(None)).await;
+        return Err(ApiError::NotFound("Workflow ended".into()));
+    }
+    let ctx = PtyContext {
+        hands: None,
+        lease,
+        thread_key,
+        principal,
+        requester,
+        workflow: Some(watch),
+    };
+    Ok(ws.max_message_size(65536).on_upgrade(move |client| {
+        proxy_hand_pty_with_intervals(
+            client,
+            upstream,
+            ctx,
+            Duration::from_secs(60),
+            recheck_interval,
+        )
+    }))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn test_lease(url: String) -> HandLease {
         HandLease {
@@ -967,6 +1029,221 @@ mod tests {
             token: "hand-secret".to_owned(),
             expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
         }
+    }
+
+    #[test]
+    fn hand_pty_ws_url_forwards_cols_rows_and_cwd() {
+        let url =
+            hand_pty_ws_url("http://127.0.0.1:7070/", Some(132), Some(42), Some("/work")).unwrap();
+        assert_eq!(url, "ws://127.0.0.1:7070/pty?cols=132&rows=42&cwd=%2Fwork");
+
+        let bare = hand_pty_ws_url("https://hand.example", None, None, Some("   ")).unwrap();
+        assert_eq!(bare, "wss://hand.example/pty");
+    }
+
+    #[tokio::test]
+    async fn watch_workflow_pty_relays_strips_auth_never_touches_lease_and_disconnects_on_revocation()
+     {
+        let received_query = Arc::new(std::sync::Mutex::new(String::new()));
+        let received_auth = Arc::new(std::sync::Mutex::new(None::<String>));
+        let saw_turn_header = Arc::new(AtomicBool::new(false));
+        let saw_thread_header = Arc::new(AtomicBool::new(false));
+        let received_text = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let upstream_closed = Arc::new(tokio::sync::Notify::new());
+
+        let mock_hand = Router::new().route(
+            "/pty",
+            get({
+                let received_query = Arc::clone(&received_query);
+                let received_auth = Arc::clone(&received_auth);
+                let saw_turn_header = Arc::clone(&saw_turn_header);
+                let saw_thread_header = Arc::clone(&saw_thread_header);
+                let received_text = Arc::clone(&received_text);
+                let upstream_closed = Arc::clone(&upstream_closed);
+                move |uri: axum::http::Uri, headers: HeaderMap, ws: WebSocketUpgrade| {
+                    let received_query = Arc::clone(&received_query);
+                    let received_auth = Arc::clone(&received_auth);
+                    let saw_turn_header = Arc::clone(&saw_turn_header);
+                    let saw_thread_header = Arc::clone(&saw_thread_header);
+                    let received_text = Arc::clone(&received_text);
+                    let upstream_closed = Arc::clone(&upstream_closed);
+                    async move {
+                        *received_query.lock().unwrap() =
+                            uri.query().unwrap_or_default().to_owned();
+                        *received_auth.lock().unwrap() = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        if headers.contains_key("x-centaur-turn-token") {
+                            saw_turn_header.store(true, Ordering::SeqCst);
+                        }
+                        if headers.contains_key("x-centaur-thread") {
+                            saw_thread_header.store(true, Ordering::SeqCst);
+                        }
+                        ws.on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(msg)) = socket.recv().await {
+                                match msg {
+                                    AxumWsMessage::Binary(data) => {
+                                        let mut echoed = b"echo:".to_vec();
+                                        echoed.extend_from_slice(&data);
+                                        if socket
+                                            .send(AxumWsMessage::Binary(echoed.into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    AxumWsMessage::Text(text) => {
+                                        received_text.lock().unwrap().push(text.to_string());
+                                    }
+                                    AxumWsMessage::Close(_) => break,
+                                    _ => {}
+                                }
+                            }
+                            upstream_closed.notify_one();
+                        })
+                    }
+                }
+            }),
+        );
+        let hand_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hand_url = format!("http://{}", hand_listener.local_addr().unwrap());
+        let hand_server = tokio::spawn(async move {
+            axum::serve(hand_listener, mock_hand).await.unwrap();
+        });
+
+        let live = Arc::new(AtomicBool::new(true));
+        let lease = test_lease(hand_url);
+
+        let proxy_app = Router::new().route(
+            "/watch",
+            get({
+                let lease = lease.clone();
+                let live = Arc::clone(&live);
+                move |ws: WebSocketUpgrade| {
+                    let lease = lease.clone();
+                    let live = Arc::clone(&live);
+                    async move {
+                        let watch = WorkflowWatch::Callback {
+                            binding: HandBinding {
+                                hand: lease.hand_id.clone(),
+                                lease_id: lease.lease_id.clone(),
+                                thread_key: "workflow:test:1".to_owned(),
+                                principal: lease.principal.clone(),
+                                profile: None,
+                                requester: Some("user-1".to_owned()),
+                            },
+                            check: Arc::new(move || live.load(Ordering::SeqCst)),
+                        };
+                        let options = WorkflowPtyOptions {
+                            cols: Some(132),
+                            rows: Some(42),
+                            cwd: Some("/work/sub".to_owned()),
+                            requester: Some("user-1".to_owned()),
+                        };
+                        test_watch_workflow_proxy(
+                            lease,
+                            watch,
+                            options,
+                            ws,
+                            Duration::from_millis(40),
+                        )
+                        .await
+                    }
+                }
+            }),
+        );
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_ws_url = format!("ws://{}/watch", proxy_listener.local_addr().unwrap());
+        let proxy_server = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(&proxy_ws_url)
+            .await
+            .unwrap();
+
+        // 1. Binary relay works end-to-end.
+        client_ws
+            .send(UpstreamWsMessage::Binary(b"hello\n".to_vec().into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply,
+            UpstreamWsMessage::Binary(b"echo:hello\n".to_vec().into())
+        );
+
+        // 2. Resize control frame is forwarded, while forged internal auth frames are stripped.
+        client_ws
+            .send(UpstreamWsMessage::Text(
+                r#"{"type":"auth","turn_token":"forged-token"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        client_ws
+            .send(UpstreamWsMessage::Text(
+                r#"{"type":"resize","cols":120,"rows":36}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+        // Wait across multiple watch recheck ticks so we verify no turn-token auth frame is
+        // emitted and no lease touch is attempted while the watch remains live.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        client_ws
+            .send(UpstreamWsMessage::Binary(b"still-live".to_vec().into()))
+            .await
+            .unwrap();
+        let reply2 = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply2,
+            UpstreamWsMessage::Binary(b"echo:still-live".to_vec().into())
+        );
+
+        // 3. Flipping watch state immediately disconnects both client and upstream.
+        live.store(false, Ordering::SeqCst);
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = client_ws.next().await {
+                if matches!(msg, Ok(UpstreamWsMessage::Close(_)) | Err(_)) {
+                    return true;
+                }
+            }
+            true
+        })
+        .await
+        .unwrap();
+        assert!(closed, "client WebSocket should close when watch ends");
+        tokio::time::timeout(Duration::from_secs(2), upstream_closed.notified())
+            .await
+            .expect("upstream mock Hand WebSocket should close when watch ends");
+
+        assert_eq!(
+            received_query.lock().unwrap().as_str(),
+            "cols=132&rows=42&cwd=%2Fwork%2Fsub"
+        );
+        assert_eq!(
+            received_auth.lock().unwrap().as_deref(),
+            Some("Bearer hand-secret")
+        );
+        assert!(!saw_turn_header.load(Ordering::SeqCst));
+        assert!(!saw_thread_header.load(Ordering::SeqCst));
+        assert_eq!(
+            received_text.lock().unwrap().as_slice(),
+            &[r#"{"type":"resize","cols":120,"rows":36}"#.to_owned()]
+        );
+
+        proxy_server.abort();
+        hand_server.abort();
     }
 
     #[tokio::test]

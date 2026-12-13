@@ -2,7 +2,7 @@
 use std::{
     env,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -28,6 +28,9 @@ pub(crate) enum Action {
     Hands {
         #[arg(long)]
         tui: bool,
+        /// Named workflow gateway configured under ~/.config/centaur/workflow-origins/<name>.
+        #[arg(long, value_parser = gateway_name)]
+        gateway: Option<String>,
     },
     /// Open a separate shell on a running Hand, or choose one interactively.
     Attach {
@@ -35,6 +38,9 @@ pub(crate) enum Action {
         /// Require the original lease from a link.
         #[arg(long, requires = "run", value_parser = hand_id)]
         hand: Option<String>,
+        /// Named workflow gateway configured under ~/.config/centaur/workflow-origins/<name>.
+        #[arg(long, value_parser = gateway_name)]
+        gateway: Option<String>,
     },
     /// List files saved by a workflow or download one to a new file.
     Artifacts {
@@ -43,13 +49,30 @@ pub(crate) enum Action {
         download: Option<Uuid>,
         #[arg(long, requires = "download")]
         output: Option<PathBuf>,
+        /// Named workflow gateway configured under ~/.config/centaur/workflow-origins/<name>.
+        #[arg(long, value_parser = gateway_name)]
+        gateway: Option<String>,
     },
     /// Read the latest background job output. Use -f for updates.
     Logs {
         run: Uuid,
         #[arg(short, long)]
         follow: bool,
+        /// Named workflow gateway configured under ~/.config/centaur/workflow-origins/<name>.
+        #[arg(long, value_parser = gateway_name)]
+        gateway: Option<String>,
     },
+}
+
+impl Action {
+    fn gateway(&self) -> Option<&str> {
+        match self {
+            Self::Hands { gateway, .. }
+            | Self::Attach { gateway, .. }
+            | Self::Artifacts { gateway, .. }
+            | Self::Logs { gateway, .. } => gateway.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +112,21 @@ fn hand_id(s: &str) -> std::result::Result<String, String> {
     }
 }
 
+pub(crate) fn gateway_name(s: &str) -> std::result::Result<String, String> {
+    let bytes = s.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= 32
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    if valid {
+        Ok(s.to_owned())
+    } else {
+        Err("Expected a gateway name matching [a-z0-9][a-z0-9-]{0,31}".into())
+    }
+}
+
 impl Run {
     pub fn target(&self) -> Option<Target> {
         if !self.attachable || self.ended {
@@ -125,9 +163,18 @@ struct Output {
     output: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GatewayUrl {
+    pub(crate) bare_origin: String,
+    pub(crate) runs_base_path: String,
+    pub(crate) custom_prefix: bool,
+}
+
 pub(crate) struct Gateway {
-    origin: String,
-    cookie: HeaderValue,
+    pub(super) origin: String,
+    pub(super) runs_base_path: String,
+    custom_prefix: bool,
+    pub(super) cookie: HeaderValue,
     http: Client,
 }
 
@@ -138,6 +185,82 @@ fn origin(value: &str) -> Result<String> {
         "Expected a bare HTTPS origin without a path or credentials"
     );
     Ok(value.to_owned())
+}
+
+pub(crate) fn parse_gateway_url(value: &str) -> Result<GatewayUrl> {
+    ensure!(
+        !value.is_empty()
+            && !value
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '?' | '#')),
+        "Expected an HTTPS gateway URL without query, fragment, or control characters"
+    );
+    let rest = value
+        .strip_prefix("https://")
+        .ok_or_else(|| eyre!("Expected an https:// gateway URL"))?;
+    let (raw_authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    ensure!(
+        !raw_authority.is_empty() && !raw_authority.contains('@'),
+        "Expected an HTTPS gateway URL without credentials"
+    );
+    let url = url::Url::parse(value).wrap_err("Invalid workflow gateway URL")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.host_str().is_some(),
+        "Expected an HTTPS gateway URL without credentials, query, or fragment"
+    );
+    let bare_origin = url.origin().ascii_serialization();
+    ensure!(
+        bare_origin.starts_with("https://"),
+        "Expected a valid HTTPS gateway origin"
+    );
+    if raw_path.is_empty() || raw_path == "/" {
+        return Ok(GatewayUrl {
+            bare_origin,
+            runs_base_path: "/api/runs".to_owned(),
+            custom_prefix: false,
+        });
+    }
+    let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    ensure!(
+        trimmed.starts_with('/') && trimmed.len() > 1,
+        "Invalid gateway path prefix"
+    );
+    for segment in trimmed[1..].split('/') {
+        ensure!(
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+            "Invalid gateway path segment"
+        );
+    }
+    let parsed_path = url.path().strip_suffix('/').unwrap_or(url.path());
+    ensure!(parsed_path == trimmed, "Invalid gateway path prefix");
+    Ok(GatewayUrl {
+        bare_origin,
+        runs_base_path: format!("{trimmed}/runs"),
+        custom_prefix: true,
+    })
+}
+
+fn gateway_config_path(home: &Path, gateway: Option<&str>) -> Result<PathBuf> {
+    match gateway {
+        None => Ok(home.join(".config/centaur/workflow-origin")),
+        Some(name) => {
+            let valid = gateway_name(name).map_err(|msg| eyre!(msg))?;
+            Ok(home.join(".config/centaur/workflow-origins").join(valid))
+        }
+    }
 }
 
 async fn token(origin: &str) -> Result<Option<String>> {
@@ -166,29 +289,39 @@ async fn token(origin: &str) -> Result<Option<String>> {
 }
 
 impl Gateway {
-    async fn new() -> Result<Self> {
+    async fn new(gateway: Option<&str>) -> Result<Self> {
         let home = env::var_os("HOME").ok_or_else(|| eyre!("HOME is unset"))?;
-        let config = PathBuf::from(home).join(".config/centaur/workflow-origin");
-        let origin = origin(
-            std::fs::read_to_string(config)
-                .wrap_err("Configure the workflow origin with contrib/workflow-client/install.py")?
-                .trim(),
-        )?;
-        let jwt = match token(&origin).await? {
+        let config = gateway_config_path(Path::new(&home), gateway)?;
+        let raw = std::fs::read_to_string(&config).wrap_err_with(|| match gateway {
+            None => "Configure the workflow origin with contrib/workflow-client/install.py"
+                .to_owned(),
+            Some(name) => format!(
+                "Configure gateway '{name}' with contrib/workflow-client/install.py --gateway {name} <url>"
+            ),
+        })?;
+        let parsed = match gateway {
+            None => GatewayUrl {
+                bare_origin: origin(raw.trim())?,
+                runs_base_path: "/api/runs".to_owned(),
+                custom_prefix: false,
+            },
+            Some(_) => parse_gateway_url(raw.trim())?,
+        };
+        let jwt = match token(&parsed.bare_origin).await? {
             Some(token) => token,
             None => {
                 eprintln!("Sign in to Centaur in your browser.");
                 let status = timeout(
                     Duration::from_secs(180),
                     Command::new("cloudflared")
-                        .args(["access", "login", "--quiet", "--app", &origin])
+                        .args(["access", "login", "--quiet", "--app", &parsed.bare_origin])
                         .stdout(Stdio::null())
                         .kill_on_drop(true)
                         .status(),
                 )
                 .await??;
                 ensure!(status.success(), "Access sign-in did not complete");
-                token(&origin)
+                token(&parsed.bare_origin)
                     .await?
                     .ok_or_else(|| eyre!("Access sign-in did not return a token"))?
             }
@@ -200,7 +333,9 @@ impl Gateway {
             .timeout(Duration::from_secs(20))
             .build()?;
         Ok(Self {
-            origin,
+            origin: parsed.bare_origin,
+            runs_base_path: parsed.runs_base_path,
+            custom_prefix: parsed.custom_prefix,
             cookie,
             http,
         })
@@ -240,7 +375,7 @@ impl Gateway {
             .ok_or_else(|| eyre!("Artifact unavailable"))?;
         let mut res = self
             .http
-            .get(format!("{}/api/runs{path}/{id}", self.origin))
+            .get(format!("{}{}{path}/{id}", self.origin, self.runs_base_path))
             .header(COOKIE, self.cookie.clone())
             .timeout(Duration::from_secs(4 * 3600))
             .send()
@@ -270,7 +405,7 @@ impl Gateway {
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let res = self
             .http
-            .get(format!("{}/api/runs{path}", self.origin))
+            .get(format!("{}{}{path}", self.origin, self.runs_base_path))
             .header(COOKIE, self.cookie.clone())
             .send()
             .await?;
@@ -300,6 +435,9 @@ impl Gateway {
     }
 
     pub fn page(&self, run: Option<Uuid>) -> String {
+        if self.custom_prefix {
+            return self.origin.clone();
+        }
         run.map(|r| format!("{}/runs/{r}", self.origin))
             .unwrap_or_else(|| self.origin.clone())
     }
@@ -333,21 +471,27 @@ async fn logs(gateway: &Gateway, target: Target, follow: bool) -> Result<()> {
 }
 
 pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
-    if tui || matches!(action, Action::Attach { .. } | Action::Hands { tui: true }) {
+    if tui
+        || matches!(
+            action,
+            Action::Attach { .. } | Action::Hands { tui: true, .. }
+        )
+    {
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
             "An interactive terminal is required."
         );
     }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let gateway = Gateway::new().await?;
+    let gateway = Gateway::new(action.gateway()).await?;
     match action {
         Action::Artifacts {
             run,
             download,
             output,
+            ..
         } => gateway.artifacts(run, download, output).await?,
-        Action::Hands { tui: false } if !tui => {
+        Action::Hands { tui: false, .. } if !tui => {
             let mut found = false;
             for r in gateway
                 .list()
@@ -369,7 +513,7 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
                 println!("No active workflows for your account. {}", gateway.origin);
             }
         }
-        Action::Logs { run, follow } => {
+        Action::Logs { run, follow, .. } => {
             let target = gateway
                 .detail(run)
                 .await?
@@ -380,6 +524,7 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
         Action::Attach {
             run: Some(id),
             hand,
+            ..
         } => {
             let target = gateway.detail(id).await?.check(id, hand.as_deref())?;
             shell::interact(&gateway, &target).await?;
@@ -487,5 +632,148 @@ mod tests {
             assert!(origin(value).is_err())
         }
         assert_eq!(safe("line\x1b[2J\n\u{009b}\u{202e}ok"), "line[2J\nok");
+    }
+
+    #[test]
+    fn gateway_flag_validates_names_across_all_workflow_subcommands() {
+        let id = fixture().run_id.to_string();
+        let max_name = "a".repeat(32);
+        for args in [
+            vec!["hands", "--gateway", "app-1"],
+            vec!["hands", "--tui", "--gateway", &max_name],
+            vec!["attach", "--gateway", "a"],
+            vec![
+                "attach",
+                &id,
+                "--hand",
+                "hnd_0123456789ab",
+                "--gateway",
+                "0-gw",
+            ],
+            vec!["logs", &id, "-f", "--gateway", "team-gw"],
+            vec!["artifacts", &id, "--gateway", "team-gw"],
+        ] {
+            let parsed = crate::Args::try_parse_from(std::iter::once("centaur").chain(args))
+                .unwrap()
+                .workflow
+                .unwrap();
+            assert!(parsed.gateway().is_some());
+        }
+
+        let too_long = "a".repeat(33);
+        for bad in [
+            "",
+            "-leading",
+            "Upper",
+            "under_score",
+            "dot.name",
+            "../escape",
+            "a/b",
+            &too_long,
+        ] {
+            assert!(
+                crate::Args::try_parse_from(["centaur", "hands", "--gateway", bad]).is_err(),
+                "gateway name {bad:?} should be rejected"
+            );
+            assert!(
+                gateway_config_path(Path::new("/tmp/home"), Some(bad)).is_err(),
+                "config path should reject {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            gateway_config_path(Path::new("/tmp/home"), None).unwrap(),
+            PathBuf::from("/tmp/home/.config/centaur/workflow-origin")
+        );
+        assert_eq!(
+            gateway_config_path(Path::new("/tmp/home"), Some("team-gw")).unwrap(),
+            PathBuf::from("/tmp/home/.config/centaur/workflow-origins/team-gw")
+        );
+    }
+
+    #[test]
+    fn parse_gateway_url_accepts_clean_origins_and_prefixes_and_rejects_malicious_inputs() {
+        let bare = parse_gateway_url("https://hands.example.org").unwrap();
+        assert_eq!(bare.bare_origin, "https://hands.example.org");
+        assert_eq!(bare.runs_base_path, "/api/runs");
+        assert!(!bare.custom_prefix);
+
+        let bare_slash = parse_gateway_url("https://hands.example.org/").unwrap();
+        assert_eq!(bare_slash, bare);
+
+        let bare_port = parse_gateway_url("https://hands.example.org:8443").unwrap();
+        assert_eq!(bare_port.bare_origin, "https://hands.example.org:8443");
+        assert_eq!(bare_port.runs_base_path, "/api/runs");
+        assert!(!bare_port.custom_prefix);
+
+        let prefixed = parse_gateway_url("https://app.example.org/api/hands").unwrap();
+        assert_eq!(prefixed.bare_origin, "https://app.example.org");
+        assert_eq!(prefixed.runs_base_path, "/api/hands/runs");
+        assert!(prefixed.custom_prefix);
+
+        let prefixed_slash = parse_gateway_url("https://app.example.org/api/hands/").unwrap();
+        assert_eq!(prefixed_slash, prefixed);
+
+        let nested = parse_gateway_url("https://app.example.org:8443/v1.0/team_hands").unwrap();
+        assert_eq!(nested.bare_origin, "https://app.example.org:8443");
+        assert_eq!(nested.runs_base_path, "/v1.0/team_hands/runs");
+        assert!(nested.custom_prefix);
+
+        for bad in [
+            "",
+            "http://app.example.org",
+            "http://app.example.org/api/hands",
+            "https://user@app.example.org/api/hands",
+            "https://user:pass@app.example.org/api/hands",
+            "https://@app.example.org/api/hands",
+            "https://app.example.org/api/hands?foo=1",
+            "https://app.example.org/api/hands?",
+            "https://app.example.org/api/hands#frag",
+            "https://app.example.org/api/hands#",
+            "https://app.example.org/api/../admin",
+            "https://app.example.org/api/./hands",
+            "https://app.example.org/..",
+            "https://app.example.org/.",
+            "https://app.example.org//",
+            "https://app.example.org/api//hands",
+            "https://app.example.org/api/hands//",
+            "https://app.example.org/api/%2e%2e/hands",
+            "https://app.example.org/api\\hands",
+            "https://app.example.org/api/hands\n",
+            "https://app.example.org/api/hands\0",
+            "https://app.example.org/api/my hands",
+        ] {
+            assert!(
+                parse_gateway_url(bad).is_err(),
+                "gateway URL {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_page_formats_root_and_custom_prefix_urls() {
+        let id = fixture().run_id;
+        let root = Gateway {
+            origin: "https://hands.example.org".into(),
+            runs_base_path: "/api/runs".into(),
+            custom_prefix: false,
+            cookie: HeaderValue::from_static("CF_Authorization=a.b.c"),
+            http: Client::new(),
+        };
+        assert_eq!(
+            root.page(Some(id)),
+            format!("https://hands.example.org/runs/{id}")
+        );
+        assert_eq!(root.page(None), "https://hands.example.org");
+
+        let custom = Gateway {
+            origin: "https://app.example.org".into(),
+            runs_base_path: "/api/hands/runs".into(),
+            custom_prefix: true,
+            cookie: HeaderValue::from_static("CF_Authorization=a.b.c"),
+            http: Client::new(),
+        };
+        assert_eq!(custom.page(Some(id)), "https://app.example.org");
+        assert_eq!(custom.page(None), "https://app.example.org");
     }
 }
