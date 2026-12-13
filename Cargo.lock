@@ -913,9 +913,15 @@ dependencies = [
  "crossterm",
  "eyre",
  "futures-util",
+ "libc",
  "ratatui",
+ "reqwest",
+ "rustls",
+ "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
  "uuid",
 ]
 
@@ -7398,7 +7404,11 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.30.0",
 ]
 
@@ -7661,6 +7671,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.4",
+ "rustls",
+ "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
 ]

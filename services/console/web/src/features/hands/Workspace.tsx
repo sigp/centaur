@@ -1,0 +1,357 @@
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router";
+import { useSubmit } from "@/lib/use-submit";
+import {
+  ArrowUpRight,
+  ArrowDownToLine,
+  Clock3,
+  Cpu,
+  Laptop,
+  LockKeyhole,
+  Maximize2,
+  Minimize2,
+  MessageSquare,
+  PlugZap,
+  Power,
+  ScrollText,
+  Square,
+  SquareTerminal,
+  Timer,
+  Waypoints,
+} from "lucide-react";
+
+import { ErrorAlert, WarningAlert } from "@/components/alerts";
+import { CopyButton } from "@/components/copy-button";
+import { WorkflowStatusPill } from "@/features/automation/sections/workflow-cells";
+import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { cn } from "@/lib/utils";
+import { stage, duration, title, stop, useOutput, liveHand, type Run } from "./api";
+
+const Terminal = lazy(() => import("./Terminal"));
+const warnings: Record<string, string> = {
+  stalled: "A scheduled check is over 20 minutes late.",
+  expired: "The workflow is past its time or lease limit.",
+  worker_missing: "The original Hand disappeared. It can’t be replaced from here.",
+  cleanup: "The workflow ended but its worker is still registered.",
+};
+
+function Output({ id, hand }: { id: string; hand: string }) {
+  const output = useOutput(id, hand);
+  const target = useRef<HTMLPreElement>(null);
+  const [follow, setFollow] = useState(true);
+  useEffect(() => {
+    if (follow && target.current) target.current.scrollTop = target.current.scrollHeight;
+  }, [follow, output.data]);
+  if (output.error || !output.data?.output)
+    return (
+      <div className="grid h-full place-content-center justify-items-center gap-3 p-5 text-center text-sm text-zinc-400">
+        <ScrollText className="size-6" />
+        <p role="status">
+          {output.error?.message ??
+            (output.isPending ? "Loading output…" : "Waiting for the first background job check")}
+        </p>
+        {output.error && (
+          <Button variant="secondary" size="sm" onClick={() => void output.refetch()}>
+            Try again
+          </Button>
+        )}
+      </div>
+    );
+  return (
+    <>
+      <pre
+        ref={target}
+        tabIndex={0}
+        aria-label="Job output"
+        onScroll={(e) => {
+          const p = e.currentTarget;
+          setFollow(p.scrollHeight - p.scrollTop - p.clientHeight < 24);
+        }}
+        className="h-full overflow-auto font-mono text-[13px] leading-6 break-words whitespace-pre-wrap selection:bg-primary/30"
+      >
+        {output.data.output}
+      </pre>
+      {!follow && (
+        <Button size="sm" className="absolute right-6 bottom-4" onClick={() => setFollow(true)}>
+          <ArrowDownToLine />
+          Follow output
+        </Button>
+      )}
+    </>
+  );
+}
+
+type Action = "stop" | "terminal" | "rex";
+export function intent(hash: string, run: Run): Action | "expired" | null {
+  if (hash === "#stop") return run.owner && !run.ended ? "stop" : "expired";
+  const match = /^#(rex|terminal)-(.+)$/.exec(hash);
+  if (!match) return null;
+  return match[2] === liveHand(run) ? (match[1] as Action) : "expired";
+}
+
+function Summary({ run, thread }: { run: Run; thread: string }) {
+  const description = run.ended
+    ? "Review the final update and results in the original Mattermost thread."
+    : !run.owner
+      ? "You can follow this run. Only the person who started it can see output, open a shell or stop the workflow."
+      : "Output and the terminal will be available while the original Hand is leased.";
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-muted/20 p-8 text-center">
+      {run.ended ? (
+        <MessageSquare className="size-6 text-muted-foreground" />
+      ) : !run.owner ? (
+        <LockKeyhole className="size-6 text-muted-foreground" />
+      ) : (
+        <Cpu className="size-6 text-muted-foreground" />
+      )}
+      <h2 className="text-lg font-semibold first-letter:uppercase">
+        {run.ended ? `Run ${run.state}` : !run.owner ? "Channel view" : stage(run)}
+      </h2>
+      <p className="max-w-sm text-sm leading-6 text-muted-foreground">{description}</p>
+      <Button asChild variant="outline" className="mt-2">
+        <a href={thread} target="_blank" rel="noreferrer">
+          View thread
+          <ArrowUpRight />
+        </a>
+      </Button>
+    </div>
+  );
+}
+
+export function Workspace({ run, site, refresh }: { run: Run; site: string; refresh: () => void }) {
+  const { hash, pathname } = useLocation();
+  const navigate = useNavigate();
+  const hand = liveHand(run);
+  const [action, setAction] = useState(() => intent(hash, run));
+  const [connected, setConnected] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const cancel = useSubmit(stop);
+  const thread = site + "/_redirect/pl/" + run.root;
+  const command = `centaur attach ${run.run_id} --hand ${hand}`;
+  useEffect(() => {
+    if (hash) void navigate(pathname, { replace: true });
+  }, [hash, pathname, navigate]);
+  const isStop = action === "stop";
+  const isRex = action === "rex";
+  const used = run.elapsed_seconds;
+  const left = run.remaining_seconds;
+  const progress = used != null && left != null && used + left > 0 ? (100 * used) / (used + left) : null;
+  const warning = warnings[run.attention ?? ""];
+  const stats = [
+    { name: "Elapsed", icon: Clock3, value: duration(used) },
+    { name: "Time left", icon: Timer, value: duration(left) },
+    { name: "Turns", icon: Waypoints, value: run.max_turns ? `${run.turns ?? 0} / ${run.max_turns}` : "—" },
+    { name: "Hand profile", icon: Cpu, value: run.profile ?? "—" },
+  ];
+  return (
+    <div className="mx-auto flex min-h-full max-w-[92rem] flex-col gap-5 p-4 sm:gap-6 sm:p-7 xl:p-9">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0 space-y-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-2xl font-semibold tracking-tight sm:text-[28px]">{title(run)}</h1>
+            <WorkflowStatusPill status={run.state} />
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span className="font-mono" title={run.run_id}>
+              {run.run_id.slice(0, 8)}
+            </span>
+            ·<span>{run.owner ? "You started this" : "Channel run"}</span>·
+            <time dateTime={new Date(run.started * 1000).toISOString()}>
+              {new Date(run.started * 1000).toLocaleString(undefined, {
+                month: "short",
+                day: "numeric",
+                hour: "numeric",
+                minute: "2-digit",
+              })}
+            </time>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button asChild variant="outline" size="sm">
+            <a href={thread} target="_blank" rel="noreferrer">
+              <MessageSquare />
+              Thread
+              <ArrowUpRight />
+            </a>
+          </Button>
+          {run.owner && !run.ended && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="text-destructive hover:text-destructive"
+              onClick={() => setAction("stop")}
+            >
+              <Square className="size-3" />
+              Stop
+            </Button>
+          )}
+        </div>
+      </div>
+      {warning && <WarningAlert>{warning}</WarningAlert>}
+      {action === "expired" && (
+        <WarningAlert>This action is no longer available for the original Hand or your account.</WarningAlert>
+      )}
+      {cancel.error instanceof Error && <ErrorAlert>{cancel.error.message}</ErrorAlert>}
+      <div>
+        <dl className="grid grid-cols-2 gap-y-5 sm:grid-cols-4">
+          {stats.map(({ name, icon: Icon, value }) => (
+            <div
+              key={name}
+              className="min-w-0 pl-4 odd:pl-0 even:border-l sm:border-l sm:pl-5 sm:odd:pl-5 sm:first:border-0 sm:first:pl-0"
+            >
+              <dt className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Icon className="size-3.5" />
+                {name}
+              </dt>
+              <dd className="mt-1.5 truncate pr-2 text-lg font-medium tracking-tight tabular-nums" title={value}>
+                {value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+        {progress != null && (
+          <div
+            role="progressbar"
+            aria-label="Time budget used"
+            aria-valuenow={Math.round(progress)}
+            className="mt-5 h-1 overflow-hidden rounded-full bg-muted"
+          >
+            <div className="h-full rounded-full bg-primary" style={{ width: progress + "%" }} />
+          </div>
+        )}
+      </div>
+      <section
+        aria-label="Hand workspace"
+        className={cn(
+          "flex min-h-80 flex-1 flex-col overflow-hidden border bg-card shadow-sm",
+          expanded ? "fixed inset-0 z-30" : "rounded-xl",
+        )}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2 text-sm font-medium">
+            <span className={cn("size-2 rounded-full", hand ? "bg-primary" : "bg-muted-foreground")} />
+            <span className="truncate first-letter:uppercase">{stage(run)}</span>
+            {run.hand && (
+              <span className="hidden font-mono text-xs font-normal text-muted-foreground xl:inline">/ {run.hand}</span>
+            )}
+          </div>
+          {hand && (
+            <div className="flex items-center gap-1.5">
+              {connected ? (
+                <Button size="sm" variant="outline" onClick={() => setConnected(false)}>
+                  <Power />
+                  Detach
+                </Button>
+              ) : (
+                <>
+                  <Button variant="ghost" size="sm" onClick={() => setAction("rex")}>
+                    <Laptop />
+                    Open in Rex
+                  </Button>
+                  <Button size="sm" onClick={() => setAction("terminal")}>
+                    <SquareTerminal />
+                    Terminal
+                  </Button>
+                </>
+              )}
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label={expanded ? "Restore workspace" : "Expand workspace"}
+                onClick={() => setExpanded(!expanded)}
+              >
+                {expanded ? <Minimize2 /> : <Maximize2 />}
+              </Button>
+            </div>
+          )}
+        </div>
+        {!hand ? (
+          <Summary run={run} thread={thread} />
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-4 py-2.5 text-xs text-zinc-400">
+              <div className="flex items-center gap-2 font-medium text-zinc-200">
+                {connected ? <PlugZap className="size-4" /> : <ScrollText className="size-4" />}
+                {connected ? "Shared shell" : "Job output"}
+              </div>
+              <span>{connected ? "Detaching keeps the run active" : "Latest 32 KiB · Refreshes every 10s"}</span>
+            </div>
+            <div className="relative min-h-64 flex-1 bg-zinc-950 text-zinc-200">
+              <div className="absolute inset-3 sm:inset-5">
+                {connected ? (
+                  <Suspense fallback="Loading terminal…">
+                    <Terminal id={run.run_id} hand={hand} />
+                  </Suspense>
+                ) : (
+                  <Output id={run.run_id} hand={hand} />
+                )}
+              </div>
+            </div>
+          </>
+        )}
+        <footer className="flex flex-wrap justify-between gap-2 border-t px-4 py-3 text-xs text-muted-foreground">
+          <div className="flex flex-wrap gap-3">
+            {run.model && <span>{run.model}</span>}
+            {run.hand_state && <span>Hand {run.hand_state}</span>}
+          </div>
+          <div className="flex flex-wrap gap-3">
+            {run.last_check_seconds != null && <span>Last update {duration(run.last_check_seconds)} ago</span>}
+            {run.next_check_seconds != null && !run.ended && (
+              <span>Next check in {duration(run.next_check_seconds)}</span>
+            )}
+          </div>
+        </footer>
+      </section>
+      <AlertDialog
+        open={!!action && action !== "expired"}
+        onOpenChange={(v) => {
+          if (!v) setAction(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {isStop ? "Stop this workflow?" : isRex ? "Open this Hand in Rex?" : "Open a shared shell?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {isStop
+                ? "Stopping releases the workspace. Save any results first."
+                : `You’ll share the agent’s files and processes on ${hand}. Your commands can affect the run. Closing the shell leaves it running.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {isRex && (
+            <div className="space-y-3 rounded-lg bg-muted p-3 text-sm">
+              <p>Use the Rex helper or paste this in a terminal.</p>
+              <code className="block break-all text-xs">{command}</code>
+              <CopyButton value={command} label="Copy command" />
+            </div>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant={isStop ? "destructive" : "default"}
+              disabled={isStop ? !run.owner || run.ended || cancel.pending : !hand}
+              onClick={() => {
+                if (isStop) void cancel.run(run.run_id).then(refresh, refresh);
+                else if (hand && isRex) window.location.href = `centaur-hand://attach/${run.run_id}/${hand}`;
+                else if (hand) setConnected(true);
+              }}
+            >
+              {isStop ? "Stop run" : isRex ? "Launch Rex" : "Connect"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}

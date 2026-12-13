@@ -20,6 +20,8 @@ Set `WORKFLOW_WEB_ORIGIN` to the HTTPS origin of the run page, `WORKFLOW_ACCESS_
 
 Register `/centaur` as a POST command with its token in `MATTERMOSTBOT_SLASH_COMMAND_TOKENS`. Use `/centaur runs` for the list, `/centaur trial <goal>` in the configured channel to start a thread, and `/centaur status` or `/centaur stop` inside it. The bot refreshes a single card in the thread. A channel member can view recent summaries. Only the starter can confirm cancellation, read the last 32 KiB of observed background job output or open a separate shell in a live, leased Hand. The shell shares files and processes with the agent. Disconnecting leaves the run alone. Connecting never starts a new Hand or extends a lease.
 
+The [Hands workspace](../console/web/src/features/hands/) is built into this image. The directory returns commands only for channels the caller belongs to. An optional `channel_name` on a binding and a single team slug in `MATTERMOSTBOT_TEAM_ALLOWLIST` enable direct channel links. Permissions always use the channel ID. The [Centaur TUI](../../contrib/workflow-client/) uses the same gateway and Access sign-in.
+
 ## Behavior
 
 - Team admission is fail-closed: `MATTERMOSTBOT_TEAM_ALLOWLIST` accepts

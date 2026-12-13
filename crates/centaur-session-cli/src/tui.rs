@@ -1,3 +1,5 @@
+pub(crate) mod hands;
+
 use std::{
     io,
     sync::{

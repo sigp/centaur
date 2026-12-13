@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { card, configFromEnv, identity, runAction, type Run } from "../src/run-control";
-import { startRunServer } from "../src/run-server";
+import { startRunServer, webAsset } from "../src/run-server";
 import type { MattermostbotOptions } from "../src/types";
 
 const rule = { command: "optimize", channel: "c".repeat(26), workflow: "offline" };
@@ -90,9 +90,7 @@ test("card action is scoped to its signed context and stop can only link to conf
   const body = { context, channel_id: rule.channel, user_id: user, post_id: post };
   expect((await runAction(options, body)).ephemeral_text).toContain("#stop");
   expect(calls).toEqual(["status"]);
-  await expect(
-    runAction(options, { ...body, context: { ...context, action: "status" } }),
-  ).rejects.toThrow();
+  await expect(runAction(options, { ...body, context: { ...context, action: "status" } })).rejects.toThrow();
   await expect(
     runAction(options, { ...body, context: { ...context, root: "a".repeat(26) } }),
   ).rejects.toThrow();
@@ -100,13 +98,7 @@ test("card action is scoped to its signed context and stop can only link to conf
 test("workflow listener checks owner, origin, explicit confirmation and Hand ID", async () => {
   const { options, calls } = fixture();
   const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
-  const request = (
-    path: string,
-    subject = "owner",
-    method = "GET",
-    origin = conf.origin,
-    confirm = "",
-  ) =>
+  const request = (path: string, subject = "owner", method = "GET", origin = conf.origin, confirm = "") =>
     fetch(new URL("/api/runs/" + id + path, server.url), {
       method,
       headers: {
@@ -146,8 +138,7 @@ test("interactive connection forwards bytes and closes only its own shell", asyn
     port: 0,
     hostname: "127.0.0.1",
     fetch(req, server) {
-      if (req.headers.get("authorization") !== "Bearer sample")
-        return new Response(null, { status: 403 });
+      if (req.headers.get("authorization") !== "Bearer sample") return new Response(null, { status: 403 });
       if (!server.upgrade(req)) return new Response(null, { status: 400 });
     },
     websocket: {
@@ -177,5 +168,38 @@ test("interactive connection forwards bytes and closes only its own shell", asyn
   } finally {
     server.stop(true);
     upstream.stop(true);
+  }
+});
+
+test("staff assets exclude source maps, internal files, and traversal", () => {
+  expect(webAsset("/runs/" + id)).toEndWith("/web/hands.html");
+  expect(webAsset("/spa/assets/theme-boot-Ab_123.js")).toEndWith("/web/assets/theme-boot-Ab_123.js");
+  for (const path of [
+    "/spa/assets/../src/server.ts",
+    "/spa/assets/file.js.map",
+    "/spa/assets/a/b.js",
+    "/app.js",
+    "/api/health",
+  ])
+    expect(webAsset(path)).toBeUndefined();
+});
+test("commands for empty channels are visible only to members", async () => {
+  const { options } = fixture();
+  options.workflowCommands = [
+    { ...rule, channel_name: "dev" },
+    { ...rule, channel: "d".repeat(26), command: "private" },
+  ];
+  options.teamAllowlist = ["work"];
+  const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
+  try {
+    const response = await fetch(new URL("/api/runs", server.url), {
+      headers: { "cf-access-jwt-assertion": "owner@example.org" },
+    });
+    const data = (await response.json()) as { commands: unknown[] };
+    expect(data.commands).toEqual([
+      { command: "optimize", channel: "dev", team: "work", mention: "@helper !optimize" },
+    ]);
+  } finally {
+    server.stop(true);
   }
 });

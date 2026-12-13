@@ -15,6 +15,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod hands;
 mod tui;
 
 const DEFAULT_MESSAGE: &str = "Reply with exactly PONG and nothing else.";
@@ -22,13 +23,24 @@ const DEFAULT_MESSAGE: &str = "Reply with exactly PONG and nothing else.";
 pub(crate) type SseFrame = ApiSseEvent;
 
 #[derive(Debug, Parser)]
-#[command(about = "Create, execute, or attach to a Centaur session")]
+#[command(
+    about = "Work with Centaur sessions and workflow Hands",
+    subcommand_negates_reqs = true
+)]
 struct Args {
+    #[command(subcommand)]
+    workflow: Option<hands::Action>,
+
     #[arg(long, env = "CENTAUR_API_URL", default_value = "http://127.0.0.1:8080")]
     api_url: ApiBaseUrl,
 
-    #[arg(long, env = "CENTAUR_API_TOKEN", hide_env_values = true)]
-    api_token: String,
+    #[arg(
+        long,
+        env = "CENTAUR_API_TOKEN",
+        hide_env_values = true,
+        required = true
+    )]
+    api_token: Option<String>,
 
     #[arg(long)]
     thread_key: Option<ThreadKeyArg>,
@@ -75,17 +87,21 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(action) = args.workflow.take() {
+        return hands::run(action, args.tui).await;
+    }
     let attach_mode = attach_mode(&args);
     validate_mode(&args, attach_mode)?;
     let (thread_key, generated_thread_key) = thread_key_arg(&args, attach_mode)?;
     if generated_thread_key {
         eprintln!("thread_key={}", thread_key.as_str());
     }
-    if args.api_token.trim().is_empty() {
+    let token = args.api_token.as_deref().unwrap_or_default();
+    if token.trim().is_empty() {
         bail!("CENTAUR_API_TOKEN must not be empty");
     }
-    let client = CentaurClient::with_bearer_token(args.api_url.as_str(), &args.api_token)
+    let client = CentaurClient::with_bearer_token(args.api_url.as_str(), token)
         .wrap_err("configure API authentication")?;
 
     if attach_mode {

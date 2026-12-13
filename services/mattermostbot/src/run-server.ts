@@ -23,21 +23,17 @@ type SocketData = {
 };
 type Verify = (jwt: string) => Promise<Subject>;
 const publicDir = join(import.meta.dir, "../web");
-const xterm = join(import.meta.dir, "../node_modules/@xterm");
-const assets = new Map([
-  ["/", join(publicDir, "index.html")],
-  ["/app.js", join(publicDir, "app.js")],
-  ["/style.css", join(publicDir, "style.css")],
-  ["/xterm.js", join(xterm, "xterm/lib/xterm.js")],
-  ["/fit.js", join(xterm, "addon-fit/lib/addon-fit.js")],
-  ["/xterm.css", join(xterm, "xterm/css/xterm.css")],
-]);
+export function webAsset(path: string): string | undefined {
+  if (path === "/" || /^\/runs\/[a-f0-9-]{36}$/.test(path)) return join(publicDir, "hands.html");
+  if (path === "/icon-dark.svg" || path === "/icon-light.svg") return join(publicDir, path.slice(1));
+  if (/^\/spa\/assets\/[a-zA-Z0-9_-]+\.(css|js|woff2|svg)$/.test(path)) return join(publicDir, path.slice(5));
+}
 const safeHeaders = {
   "cache-control": "no-store",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
   "content-security-policy":
-    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 function reply(body: unknown, status = 200) {
   return Response.json(body, { status, headers: safeHeaders });
@@ -79,12 +75,22 @@ function handUrl(o: MattermostbotOptions, b: Binding, op: "pty" | "output", expe
 async function findRuns(o: MattermostbotOptions, user: string) {
   const visible = await Promise.all(
     (o.workflowCommands ?? []).map(async (rule) => {
-      if (!(await isMember(o, rule, user))) return [];
+      if (!(await isMember(o, rule, user))) return undefined;
       const rows = await recent(o, rule);
-      return rows.map((run) => ({ rule, run, user }));
+      return { rule, runs: rows.map((run) => ({ rule, run, user })) };
     }),
   );
-  return visible.flat().sort((a, b) => b.run.started - a.run.started);
+  const channels = visible.filter((c) => c !== undefined);
+  const team = o.teamAllowlist?.length === 1 ? o.teamAllowlist[0] : undefined;
+  return {
+    runs: channels.flatMap((c) => c.runs).sort((a, b) => b.run.started - a.run.started),
+    commands: channels.map(({ rule }) => ({
+      command: rule.command,
+      mention: "@" + (o.userName ?? "centaur").replace(/^@/, "") + " !" + rule.command,
+      channel: rule.channel_name,
+      team,
+    })),
+  };
 }
 
 export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) {
@@ -99,9 +105,7 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         algorithms: ["RS256"],
         requiredClaims: ["exp", "sub", "email"],
       });
-      assertAccess(
-        typeof payload.email === "string" && typeof payload.exp === "number" && !!payload.sub,
-      );
+      assertAccess(typeof payload.email === "string" && typeof payload.exp === "number" && !!payload.sub);
       return { email: payload.email, expires: payload.exp };
     });
   // A separate listener keeps the integration endpoints off the web tunnel.
@@ -115,13 +119,13 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         assertAccess(token, 401, "Sign in through Access");
         const person = await verify(token).catch(() => undefined);
         assertAccess(person && person.expires * 1000 > Date.now(), 401, "Session expired");
-        const page =
-          assets.get(path) ?? (/^\/runs\/[a-f0-9-]{36}$/.test(path) ? assets.get("/") : undefined);
-        if (page && req.method === "GET") return new Response(Bun.file(page), { headers: safeHeaders });
-        const match =
-          /^\/api\/runs(?:\/([a-f0-9-]{36})(?:\/(stop|pty|output)(?:\/(hnd_[0-9a-f]{12}))?)?)?$/.exec(
-            path,
-          );
+        const page = webAsset(path);
+        if (page && req.method === "GET") {
+          const file = Bun.file(page);
+          assertAccess(await file.exists(), 404, "Not found");
+          return new Response(file, { headers: safeHeaders });
+        }
+        const match = /^\/api\/runs(?:\/([a-f0-9-]{36})(?:\/(stop|pty|output)(?:\/(hnd_[0-9a-f]{12}))?)?)?$/.exec(path);
         assertAccess(match, 404, "Not found");
         const [, id, action, expected] = match;
         assertAccess(req.method === (action === "stop" ? "POST" : "GET"), 405, "Unsupported method");
@@ -130,8 +134,8 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         }
         if (action === "stop") assertAccess(req.headers.get("x-centaur-confirm") === id);
         const user = await identity(o, person.email);
-        const runs = await findRuns(o, user);
-        if (!id) return reply({ runs: runs.map(snapshot), site: o.baseUrl });
+        const { runs, commands } = await findRuns(o, user);
+        if (!id) return reply({ runs: runs.map(snapshot), site: o.baseUrl, commands });
         const b = runs.find((x) => x.run.status.run_id === id);
         assertAccess(runId.test(id) && b, 404, "Run unavailable");
         if (!action) return reply({ run: snapshot(b), site: o.baseUrl });
@@ -158,11 +162,7 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
           const { output } = (await resp.json()) as { output: string };
           return reply({ output });
         }
-        assertAccess(
-          req.headers.get("upgrade")?.toLowerCase() === "websocket",
-          400,
-          "WebSocket required",
-        );
+        assertAccess(req.headers.get("upgrade")?.toLowerCase() === "websocket", 400, "WebSocket required");
         const upstream = new WebSocket(handUrl(o, b, "pty", expected).href, {
           headers,
         } as unknown as string[]);
@@ -224,9 +224,7 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         };
         u.onclose = () => ws.close(1000);
         u.onerror = () => ws.close(1011);
-        for (const frame of (
-          ws.data as SocketData & { pending: (string | ArrayBuffer)[] }
-        ).pending.splice(0))
+        for (const frame of (ws.data as SocketData & { pending: (string | ArrayBuffer)[] }).pending.splice(0))
           ws.send(frame);
         ws.data.timer = setInterval(async () => {
           if (!(await ws.data.valid().catch(() => false))) ws.close(1008);

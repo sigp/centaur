@@ -28,6 +28,10 @@ api-rs serves it from Postgres: a JSON API, an operator console, and encryption 
 
 Operators manage credentials, principals, roles, and grants through the API or the console. Each `iron-proxy` instance signs in with its own token, fetches the configuration for its assigned principal, and adds the granted credentials to matching outbound requests.
 
+## Workflow Hands
+
+The optional [Hands entry](web/src/features/hands/) shares the Console theme, controls and workflow components. Set `WORKFLOW_WEB_ORIGIN` on api-rs to the same bare HTTPS origin as the [Mattermost gateway](../mattermostbot/README.md#optional-workflow-controls) to show the sidebar link. The bot image builds `pnpm -C web build:hands` and serves only that entry on its staff listener. It uses the gateway’s same-origin `/api/runs` routes. Console cookies and operator permissions stay on the Console origin.
+
 ## Console UI
 
 The operator console is a React SPA in [`web/`](web/) (Vite, TypeScript,

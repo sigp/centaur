@@ -50,7 +50,7 @@ function themeBootScript(): Plugin {
   };
 }
 
-export default defineConfig(({ command }) => ({
+export default defineConfig(({ command, mode }) => ({
   base: command === "build" ? "/spa/" : "/",
   plugins: [react(), tailwindcss(), themeBootScript()],
   resolve: {
@@ -67,7 +67,9 @@ export default defineConfig(({ command }) => ({
     ),
   },
   build: {
-    outDir: "../public/spa",
+    // The staff entry runs on the Mattermost integration's Access-protected origin.
+    outDir: mode === "hands" ? "dist/hands" : "../public/spa",
+    rollupOptions: mode === "hands" ? { input: "hands.html" } : undefined,
     emptyOutDir: true,
     sourcemap: true,
   },

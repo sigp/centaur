@@ -1,0 +1,92 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { MemoryRouter, Routes, Route } from "react-router";
+import { afterEach, expect, it, vi } from "vitest";
+import { Hands } from "./Hands";
+import { intent } from "./Workspace";
+import { liveHand, type Run } from "./api";
+
+const run: Run = {
+  run_id: "123e4567-e89b-12d3-a456-426614174000",
+  owner: true,
+  hand: "hnd_abcdef123456",
+  state: "running",
+  attachable: true,
+  ended: false,
+  root: "r".repeat(26),
+  command: "trial",
+  workflow: "trial_run",
+  started: 100,
+};
+const id = "/runs/" + run.run_id;
+function page(runs: Run[], url: string) {
+  const fetch = vi.fn(async (path: string) => {
+    if (path.endsWith("/stop")) return Response.json({ state: "cancelled" });
+    return Response.json(
+      path === "/api/runs"
+        ? { runs, site: "https://chat.example.org", commands: [] }
+        : { output: "<img onerror=alert(1)>" },
+    );
+  });
+  vi.stubGlobal("fetch", fetch);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={[url]}>
+        <Routes>
+          <Route path="/runs/:id" element={<Hands />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return fetch;
+}
+afterEach(() => vi.unstubAllGlobals());
+
+it("requires the exact owned lease on terminal and Rex links", () => {
+  for (const action of ["rex", "terminal"]) {
+    const link = "#" + action + "-" + run.hand;
+    expect(intent(link, run)).toBe(action);
+    for (const change of [{ owner: false }, { attachable: false }, { ended: true }, { hand: "hnd_0123456789ab" }]) {
+      expect(intent(link, { ...run, ...change })).toBe("expired");
+    }
+  }
+  expect(liveHand({ ...run, hand: "../bad" })).toBeNull();
+});
+
+it("keeps output as text and never opens a shell on arrival", async () => {
+  const ws = vi.fn();
+  vi.stubGlobal("WebSocket", ws);
+  page([run], id + "#terminal-" + run.hand);
+  expect(await screen.findByText("Open a shared shell?")).toBeVisible();
+  expect(await screen.findByText("<img onerror=alert(1)>")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(ws).not.toHaveBeenCalled();
+});
+
+it("only sends a stop after explicit confirmation for the selected run", async () => {
+  const fetch = page([run], id + "#stop");
+  const button = await screen.findByRole("button", { name: "Stop run" });
+  expect(fetch.mock.calls.some(([p]) => p.endsWith("/stop"))).toBe(false);
+  fireEvent.click(button);
+  await waitFor(() =>
+    expect(fetch).toHaveBeenCalledWith(
+      "/api" + id + "/stop",
+      expect.objectContaining({ method: "POST", headers: { "x-centaur-confirm": run.run_id } }),
+    ),
+  );
+});
+
+it("shows a member the thread without fetching job output", async () => {
+  const fetch = page([{ ...run, owner: false }], id + "#stop");
+  expect(await screen.findByText("Channel view")).toBeVisible();
+  expect(screen.queryByText("Terminal")).toBeNull();
+  expect(screen.queryByText("Stop")).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("never substitutes the first run for a stale deep link", async () => {
+  const fetch = page([run], "/runs/00000000-0000-0000-0000-000000000000#terminal-" + run.hand);
+  expect(await screen.findByText("Run unavailable")).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

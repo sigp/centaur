@@ -46,6 +46,15 @@ afterEach(() => {
 });
 
 describe("app shell", () => {
+  it("links a configured operator account to the separate staff site", async () => {
+    const me = operatorMe();
+    me.features.hands_url = "https://hands.example.org";
+    renderShell("/console/other", me);
+    const link = await screen.findByRole("link", { name: "Hands" });
+    expect(link).toHaveAttribute("href", me.features.hands_url);
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
   it("refetches a page's failed suspense query when the page is visited again", async () => {
     let calls = 0;
     mockApi({

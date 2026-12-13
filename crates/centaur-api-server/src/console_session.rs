@@ -156,6 +156,13 @@ pub(crate) fn console_router(state: AppState) -> axum::Router<AppState> {
     routes.into_router()
 }
 
+// This link grants no privileges. The staff site authenticates independently.
+fn hands_origin(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    let origin = url.origin().ascii_serialization();
+    (url.scheme() == "https" && origin == value).then_some(origin)
+}
+
 async fn console_me(
     State(state): State<AppState>,
     session: Option<Extension<ConsoleSession>>,
@@ -172,6 +179,14 @@ async fn console_me(
     let session = session.map(|Extension(session)| session);
     let admin = user.admin;
     let active = user.status == ConsoleUserStatus::Active;
+    let hands_url = if active && !delegated {
+        std::env::var("WORKFLOW_WEB_ORIGIN")
+            .ok()
+            .as_deref()
+            .and_then(hands_origin)
+    } else {
+        None
+    };
     let api_clients_enabled = crate::console::api_clients_enabled();
     let bots = if admin {
         true
@@ -203,6 +218,7 @@ async fn console_me(
             "auth_method": if delegated { "sandbox" } else { "session" },
             "acting_admin": admin,
             "features": {
+                "hands_url": hands_url,
                 "api_clients": api_clients_enabled,
                 "password_login": crate::console::password_login_setting(),
             },
@@ -383,5 +399,19 @@ mod tests {
             .with_sandbox_jwt(SandboxJwtConfig::new("sandbox-secret", "aud", "iss").unwrap());
         assert!(!format!("{config:?}").contains("sandbox-secret"));
         assert!(config.sandbox_jwt().is_some());
+    }
+}
+
+#[test]
+fn hands_links_must_be_canonical_https_origins() {
+    assert!(hands_origin("https://hands.example.org").is_some());
+    for unsafe_url in [
+        "http://test",
+        "https://user@test",
+        "https://test/path",
+        "javascript:alert(1)",
+        "",
+    ] {
+        assert!(hands_origin(unsafe_url).is_none());
     }
 }

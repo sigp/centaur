@@ -25,7 +25,7 @@ export interface Me {
   user: { id: string; email: string; name: string | null; status: "active" | "pending" | "disabled"; admin: boolean };
   auth_method: "session" | "sandbox";
   acting_admin: boolean;
-  features: { api_clients: boolean; password_login: boolean };
+  features: { hands_url?: string | null; api_clients: boolean; password_login: boolean };
   nav: Record<NavSection, boolean>;
 }
 

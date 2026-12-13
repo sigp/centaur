@@ -223,7 +223,7 @@ export type MattermostbotOptions = {
   slashWorkflows?: readonly string[];
   /** Direct mentions mapped to fixed workflow names per channel. */
   runControl?: import("./run-control").Config;
-  workflowCommands?: readonly { channel: string; command: string; workflow: string }[];
+  workflowCommands?: readonly { channel: string; channel_name?: string; command: string; workflow: string }[];
   /**
    * Whether one-to-one Mattermost direct messages are accepted. Group
    * messages remain denied. Defaults to false.

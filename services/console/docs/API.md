@@ -1835,7 +1835,7 @@ changes. Responses use the same [conventions](#conventions) and
     "user": { "id": "usr_…", "email": "ops@example.com", "name": null, "status": "active", "admin": true },
     "auth_method": "session",
     "acting_admin": true,
-    "features": { "api_clients": false, "password_login": true },
+    "features": { "api_clients": false, "password_login": true, "hands_url": null },
     "nav": {
       "control": true, "principals": true, "bots": true, "roles": true, "secrets": true,
       "credentials": true, "oauth_apps": true, "users": true, "api_clients": false,
@@ -1847,6 +1847,8 @@ changes. Responses use the same [conventions](#conventions) and
 ```
 
 `auth_method` is `"session"` for a session cookie and `"sandbox"` for a sandbox-delegated caller; both name the same Console account.
+
+`features.hands_url` is the configured HTTPS `WORKFLOW_WEB_ORIGIN` for active session users. It is null for delegated callers, pending accounts and deployments without a valid origin. The link carries no Console credentials. The staff site independently authenticates the user and checks channel membership.
 
 ### Console sign-in and OAuth pages
 

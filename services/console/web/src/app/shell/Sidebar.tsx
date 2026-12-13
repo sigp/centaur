@@ -1,6 +1,8 @@
+import { ArrowUpRight, SquareTerminal } from "lucide-react";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 
+import { useSession } from "@/app/session";
 import { isActivePath } from "@/app/shell/nav";
 import type { NavEntry } from "@/app/types";
 import { AppLink } from "@/components/app-link";
@@ -23,6 +25,7 @@ interface ConsoleSidebarProps {
 }
 
 export function ConsoleSidebar({ nav, pathname, footer }: ConsoleSidebarProps) {
+  const hands = useSession().features.hands_url;
   return (
     <Sidebar>
       <SidebarHeader className="h-14 justify-center px-4">
@@ -42,6 +45,17 @@ export function ConsoleSidebar({ nav, pathname, footer }: ConsoleSidebarProps) {
               {nav.map((entry) => (
                 <NavItem key={entry.id} entry={entry} pathname={pathname} />
               ))}
+              {hands && (
+                <SidebarMenuItem>
+                  <SidebarMenuButton asChild className="h-9 gap-2.5 px-3 font-medium">
+                    <a href={hands} target="_blank" rel="noopener noreferrer">
+                      <SquareTerminal aria-hidden="true" />
+                      <span>Hands</span>
+                      <ArrowUpRight className="ml-auto text-muted-foreground" aria-hidden="true" />
+                    </a>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              )}
             </SidebarMenu>
           </nav>
         </SidebarGroup>

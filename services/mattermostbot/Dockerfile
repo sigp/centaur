@@ -1,5 +1,17 @@
 # syntax=docker/dockerfile:1.7
 
+FROM docker.io/library/node:25-slim AS hands-web
+WORKDIR /repo
+RUN --mount=type=cache,target=/root/.npm npm install -g pnpm@10.34.9
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches/ patches/
+COPY services/console/web/package.json services/console/web/package.json
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --filter @centaur/console-web --frozen-lockfile
+COPY services/console/web/ services/console/web/
+RUN pnpm -C services/console/web build:hands \
+    && find services/console/web/dist/hands/assets -type f -name '*.map' -delete
+
 FROM oven/bun:1.4.4-slim
 
 WORKDIR /repo
@@ -21,6 +33,8 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
 # so Mattermost response metadata can name the model without a hardcoded copy.
 COPY harness/ harness/
 COPY services/mattermostbot/ services/mattermostbot/
+COPY --from=hands-web /repo/services/console/web/dist/hands/ services/mattermostbot/web/
+COPY services/console/public/icon-dark.svg services/console/public/icon-light.svg services/mattermostbot/web/
 WORKDIR /repo/services/mattermostbot
 
 EXPOSE 3001
