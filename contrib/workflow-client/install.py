@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Install the per-user CLI and optional macOS Rex integration."""
+"""Install the per-user Centaur workflow CLI."""
 
 import argparse
 import json
 import os
-import plistlib
 import re
 import shlex
 import shutil
@@ -19,10 +18,6 @@ BIN = HOME / ".local/bin"
 SHARE = HOME / ".local/share/centaur-workflows"
 LAUNCHER = BIN / "centaur"
 NATIVE = BIN / "centaur-session-cli"
-APP = HOME / "Applications/Centaur Hand.app"
-BUNDLE_ID = "org.centaur.workflow-hand"
-REGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-HOOK = 'dofile(os.getenv("HOME") .. "/.local/share/centaur-workflows/rex.lua")'
 
 
 def program(name):
@@ -30,101 +25,6 @@ def program(name):
     if not path:
         sys.exit("Install " + name + " first.")
     return path
-
-
-def install_rex():
-    rex = BIN / "rex"
-    if sys.platform != "darwin" or not rex.is_file():
-        sys.exit("Install the macOS Rex CLI at ~/.local/bin/rex first.")
-    if APP.exists():
-        info = plistlib.loads((APP / "Contents/Info.plist").read_bytes())
-        if info.get("CFBundleIdentifier") != BUNDLE_ID:
-            sys.exit("Another application already uses the Centaur Hand name.")
-    config = Path(
-        os.environ.get("REX_CONFIG", HOME / ".config/rex/init.lua")
-    ).expanduser()
-    if config.is_symlink():
-        config = config.resolve()
-    config.parent.mkdir(parents=True, exist_ok=True)
-    original = config.read_bytes() if config.exists() else b""
-    shutil.copyfile(SOURCE / "rex.lua", SHARE / "rex.lua")
-    APP.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=APP.parent) as tmp:
-        bundle = Path(tmp) / APP.name
-        contents = bundle / "Contents"
-        executable = contents / "MacOS/CentaurHand"
-        executable.parent.mkdir(parents=True)
-        subprocess.run(
-            [
-                program("swiftc"),
-                "-swift-version",
-                "6",
-                "-O",
-                SOURCE / "CentaurHand.swift",
-                "-o",
-                executable,
-            ],
-            check=True,
-        )
-        link = "centaur-hand://attach/123e4567-e89b-12d3-a456-426614174000/hnd_abcdef123456"
-        subprocess.run([executable, "--check-link", link], check=True)
-        for invalid in (
-            link + "?cmd=x",
-            link + "/more",
-            link.replace("attach", "open"),
-            link.replace("hnd_", "%2F"),
-            link.replace("123e", "../"),
-        ):
-            if (
-                subprocess.run(
-                    [executable, "--check-link", invalid], check=False
-                ).returncode
-                != 1
-            ):
-                sys.exit("Link check failed.")
-        (contents / "Info.plist").write_bytes(
-            plistlib.dumps(
-                {
-                    "CFBundleIdentifier": BUNDLE_ID,
-                    "CFBundleExecutable": executable.name,
-                    "CFBundleName": "Centaur Hand",
-                    "CFBundlePackageType": "APPL",
-                    "CFBundleVersion": "1",
-                    "LSUIElement": True,
-                    "CFBundleURLTypes": [
-                        {
-                            "CFBundleURLName": BUNDLE_ID,
-                            "CFBundleURLSchemes": ["centaur-hand"],
-                        }
-                    ],
-                }
-            )
-        )
-        subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
-        if APP.exists():
-            APP.rename(Path(tmp) / "previous.app")
-        bundle.rename(APP)
-    subprocess.run([REGISTER, "-f", APP], check=True)
-    if HOOK.encode() not in original.splitlines():
-        with tempfile.NamedTemporaryFile(suffix=".lua") as candidate:
-            candidate.write(original + b"\n" + HOOK.encode() + b"\n")
-            candidate.flush()
-            subprocess.run(
-                [rex, "config", "check", candidate.name],
-                stdout=subprocess.DEVNULL,
-                check=True,
-            )
-        if config.exists() and config.read_bytes() != original:
-            sys.exit("Rex configuration changed. Rerun the installer.")
-        if original:
-            with tempfile.NamedTemporaryFile(
-                prefix="rex-before-", suffix=".lua", dir=SHARE, delete=False
-            ) as backup:
-                backup.write(original)
-                print("Previous configuration saved at", backup.name)
-        with config.open("ab") as out:
-            out.write(b"\n" + HOOK.encode() + b"\n")
-    subprocess.run([rex, "config", "reload"], check=True)
 
 
 def build_client():
@@ -155,7 +55,6 @@ def build_client():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("origin", help="HTTPS origin of the staff workflow application")
-    parser.add_argument("--rex", action="store_true")
     args = parser.parse_args()
     if not re.fullmatch(r"https://[a-z0-9.-]+", args.origin):
         parser.error("Expected a bare HTTPS origin without path, query or credentials.")
@@ -196,8 +95,6 @@ def main():
     )
     LAUNCHER.chmod(0o700)
     subprocess.run([LAUNCHER, "--help"], check=True, stdout=subprocess.DEVNULL)
-    if args.rex:
-        install_rex()
     print("Installed", LAUNCHER)
 
 

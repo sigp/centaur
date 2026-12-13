@@ -35,7 +35,19 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
-import { stage, duration, title, stop, deleteArtifact, useArtifacts, useOutput, liveHand, canManage, type Run } from "./api";
+import {
+  stage,
+  duration,
+  title,
+  stop,
+  deleteArtifact,
+  useArtifacts,
+  useOutput,
+  liveHand,
+  canManage,
+  type LocalTerminalOpener,
+  type Run,
+} from "./api";
 
 const Terminal = lazy(() => import("./Terminal"));
 const warnings: Record<string, string> = {
@@ -150,20 +162,32 @@ function Output({ id, hand }: { id: string; hand: string }) {
   );
 }
 
-type Action = "stop" | "terminal" | "rex";
-export function intent(hash: string, run: Run): Action | "expired" | null {
-  if (hash === "#stop") return canManage(run) && !run.ended ? "stop" : "expired";
-  const match = /^#(rex|terminal)-(.+)$/.exec(hash);
-  if (!match) return null;
-  return match[2] === liveHand(run) ? (match[1] as Action) : "expired";
+const forbiddenSchemes = new Set(["http", "https", "javascript", "data", "vbscript", "file", "blob", "about"]);
+function validOpener(opener?: LocalTerminalOpener): LocalTerminalOpener | undefined {
+  if (!opener) return undefined;
+  const label = opener.label?.trim();
+  const scheme = opener.scheme?.trim().toLowerCase();
+  if (!label || !scheme) return undefined;
+  if (!/^[a-z][a-z0-9+.-]{1,31}$/.test(scheme) || forbiddenSchemes.has(scheme)) return undefined;
+  return { label, scheme };
 }
 
-function Summary({ run, thread }: { run: Run; thread: string }) {
+type Action = "stop" | "terminal" | "local";
+export function intent(hash: string, run: Run, hasOpener = false): Action | "expired" | null {
+  if (hash === "#stop") return canManage(run) && !run.ended ? "stop" : "expired";
+  const match = /^#(open|rex|terminal)-(.+)$/.exec(hash);
+  if (!match) return null;
+  const action: Action = match[1] === "terminal" ? "terminal" : "local";
+  if (action === "local" && !hasOpener) return "expired";
+  return match[2] === liveHand(run) ? action : "expired";
+}
+
+function Summary({ run, thread, opener }: { run: Run; thread: string; opener?: LocalTerminalOpener }) {
   const shared = !canManage(run) && liveHand(run) !== null;
   const description = run.ended
     ? "Review the final update and results in the original Mattermost thread."
     : shared
-      ? "Open a terminal here or in Rex. Your shell shares files and processes with the agent. Only the starter can use Job output or Stop."
+      ? `Open a terminal here${opener ? ` or in ${opener.label}` : ""}. Your shell shares files and processes with the agent. Only the starter can use Job output or Stop.`
       : !canManage(run)
         ? "Follow progress in the thread. There’s no terminal available to you on this run."
         : "Output and the terminal will be available while the original Hand is leased.";
@@ -198,11 +222,22 @@ function Summary({ run, thread }: { run: Run; thread: string }) {
   );
 }
 
-export function Workspace({ run, site, refresh }: { run: Run; site: string; refresh: () => void }) {
+export function Workspace({
+  run,
+  site,
+  opener: rawOpener,
+  refresh,
+}: {
+  run: Run;
+  site: string;
+  opener?: LocalTerminalOpener;
+  refresh: () => void;
+}) {
   const { hash, pathname } = useLocation();
   const navigate = useNavigate();
   const hand = liveHand(run);
-  const [action, setAction] = useState(() => intent(hash, run));
+  const opener = validOpener(rawOpener);
+  const [action, setAction] = useState(() => intent(hash, run, Boolean(opener)));
   const [connected, setConnected] = useState(false);
   const [files, setFiles] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -213,7 +248,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
     if (hash) void navigate(pathname, { replace: true });
   }, [hash, pathname, navigate]);
   const isStop = action === "stop";
-  const isRex = action === "rex";
+  const isLocal = action === "local" && Boolean(opener);
   const used = run.elapsed_seconds;
   const left = run.remaining_seconds;
   const progress = used != null && left != null && used + left > 0 ? (100 * used) / (used + left) : null;
@@ -335,10 +370,12 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
                 </Button>
               ) : (
                 <>
-                  <Button variant="ghost" size="sm" onClick={() => setAction("rex")}>
-                    <Laptop />
-                    Open in Rex
-                  </Button>
+                  {opener && (
+                    <Button variant="ghost" size="sm" onClick={() => setAction("local")}>
+                      <Laptop />
+                      Open in {opener.label}
+                    </Button>
+                  )}
                   <Button size="sm" onClick={() => setAction("terminal")}>
                     <SquareTerminal />
                     Terminal
@@ -357,7 +394,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
           )}
         </div>
         {files && run.owner ? <Artifacts run={run} /> : !hand || (!canManage(run) && !connected) ? (
-          <Summary run={run} thread={thread} />
+          <Summary run={run} thread={thread} opener={opener} />
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-900 px-4 py-2.5 text-xs text-zinc-400">
@@ -402,7 +439,11 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {isStop ? "Stop this workflow?" : isRex ? "Open this Hand in Rex?" : "Open a shared shell?"}
+              {isStop
+                ? "Stop this workflow?"
+                : isLocal && opener
+                  ? `Open this Hand in ${opener.label}?`
+                  : "Open a shared shell?"}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {isStop
@@ -410,9 +451,9 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
                 : `You’ll share the agent’s files and processes on ${hand}. Your commands can affect the run. Closing the shell leaves it running.`}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {isRex && (
+          {isLocal && opener && (
             <div className="space-y-3 rounded-lg bg-muted p-3 text-sm">
-              <p>Use the Rex helper or paste this in a terminal.</p>
+              <p>Use the {opener.label} helper or paste this in a terminal.</p>
               <code className="block break-all text-xs">{command}</code>
               <CopyButton value={command} label="Copy command" />
             </div>
@@ -424,11 +465,12 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
               disabled={isStop ? !canManage(run) || run.ended || cancel.pending : !hand}
               onClick={() => {
                 if (isStop) void cancel.run(run.run_id).then(refresh, refresh);
-                else if (hand && isRex) window.location.href = `centaur-hand://attach/${run.run_id}/${hand}`;
+                else if (hand && isLocal && opener)
+                  window.location.href = `${opener.scheme}://attach/${run.run_id}/${hand}`;
                 else if (hand) setConnected(true);
               }}
             >
-              {isStop ? "Stop run" : isRex ? "Launch Rex" : "Connect"}
+              {isStop ? "Stop run" : isLocal && opener ? `Launch ${opener.label}` : "Connect"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -48,6 +48,7 @@ function snapshot({ rule, run, user, canManage, canAttach }: Binding) {
     root: run.root_id,
     command: rule.command,
     workflow: rule.workflow,
+    ...(rule.title ? { title: rule.title.trim() } : {}),
     started: run.started,
     owner: run.author === user,
     can_manage: canManage,
@@ -155,7 +156,13 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         if (action === "stop") assertAccess(req.headers.get("x-centaur-confirm") === id);
         const user = await identity(o, person.email);
         const { runs, commands } = await findRuns(o, user);
-        if (!id) return reply({ runs: runs.map(snapshot), site: o.baseUrl, commands });
+        if (!id)
+          return reply({
+            runs: runs.map(snapshot),
+            site: o.baseUrl,
+            commands,
+            ...(config.opener ? { opener: config.opener } : {}),
+          });
         const b = runs.find((x) => x.run.status.run_id === id);
         assertAccess(runId.test(id) && b, 404, "Run unavailable");
         if (!action) return reply({ run: snapshot(b), site: o.baseUrl });

@@ -228,6 +228,7 @@ export type MattermostbotOptions = {
     channel_name?: string;
     command: string;
     workflow: string;
+    title?: string;
     channel_terminal?: boolean;
     channel_controls?: boolean;
   }[];
