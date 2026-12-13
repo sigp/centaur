@@ -59,6 +59,7 @@ impl Command {
 
 #[derive(sqlx::FromRow)]
 struct Observation {
+    task_id: String,
     root_id: String,
     author: String,
     channel_terminal: bool,
@@ -90,7 +91,7 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
                t.params #>> '{input,mattermost,user_id}' AS author,
                coalesce(t.params #>> '{input,mattermost,terminal_access}' = 'channel', false) AS channel_terminal,
                coalesce(t.params #>> '{input,mattermost,control_access}' = 'channel', false) AS channel_controls,
-               r.run_id::text AS run_id, t.state,
+               t.task_id::text AS task_id, r.run_id::text AS run_id, t.state,
                t.completed_payload #>> '{output,status}' AS outcome,
                extract(epoch FROM now())::bigint AS now,
                extract(epoch FROM t.enqueue_at)::bigint AS started,
@@ -120,7 +121,8 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
           AND t.params #>> '{input,mattermost,user_id}' IS NOT NULL
           AND (($3::text IS NOT NULL AND t.idempotency_key='mattermost.workflow:' || $3)
                OR ($3 IS NULL AND (t.state IN ('pending','running','sleeping') OR h.id IS NOT NULL
-                 OR ($4 AND t.enqueue_at > now() - interval '7 days'))))
+                 OR ($4 AND (t.enqueue_at > now() - interval '7 days'
+                   OR EXISTS (SELECT FROM visible_run_artifacts a WHERE a.scope = 'workflow:' || t.task_id::text))))))
         ORDER BY t.enqueue_at DESC
         LIMIT CASE WHEN $4 THEN 64 ELSE NULL END
         "#)
@@ -323,6 +325,51 @@ pub(crate) struct Attach {
 enum HandAccess {
     Terminal,
     Output,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Files {
+    workflow_name: String,
+    channel_id: String,
+    root_id: String,
+    user_id: String,
+    run_id: String,
+    id: Option<String>,
+}
+
+/// A completed task needs no Hand. Membership is checked by the verified
+/// ingress on every request, and the original author is checked again here.
+pub(crate) async fn artifacts(
+    State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+    method: axum::http::Method,
+    axum::extract::Query(req): axum::extract::Query<Files>,
+) -> Result<axum::response::Response, ApiError> {
+    if !is_bot(&caller) {
+        return Err(ApiError::Forbidden("Mattermost ingress required".into()));
+    }
+    let cmd = Command {
+        action: Action::Status,
+        workflow_name: req.workflow_name,
+        channel_id: req.channel_id,
+        root_id: Some(req.root_id),
+        user_id: Some(req.user_id),
+        expected_run: Some(req.run_id),
+    };
+    cmd.validate()?;
+    let pool = state.pool()?;
+    let row = one(&pool, &cmd).await?;
+    if Some(&row.author) != cmd.user_id.as_ref() {
+        return Err(ApiError::Forbidden("Workflow owner required".into()));
+    }
+    state
+        .workflow_files(
+            &row.task_id,
+            req.id.as_deref(),
+            method == axum::http::Method::DELETE,
+        )
+        .await
 }
 
 pub(crate) struct LiveRun {

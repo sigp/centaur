@@ -202,6 +202,37 @@ spec:
           image: {{ printf "%s:%s" .Values.apiRs.image.repository .Values.apiRs.image.tag | quote }}
           imagePullPolicy: {{ .Values.apiRs.image.pullPolicy }}
           env:
+{{- with .Values.apiRs.artifacts }}
+{{- if .enabled }}
+{{- if not (hasPrefix "https://" .endpoint) }}{{ fail "artifact storage requires HTTPS" }}{{ end }}
+{{- if gt (int64 .maxBytes) (int64 .runBytes) }}{{ fail "artifact maxBytes exceeds runBytes" }}{{ end }}
+            - name: CENTAUR_ARTIFACT_MODE
+              value: {{ .mode | quote }}
+            - name: CENTAUR_ARTIFACT_BUCKET
+              value: {{ required "artifact bucket required" .bucket | quote }}
+            - name: CENTAUR_ARTIFACT_REGION
+              value: {{ required "artifact region required" .region | quote }}
+            - name: CENTAUR_ARTIFACT_ENDPOINT
+              value: {{ .endpoint | quote }}
+            - name: CENTAUR_ARTIFACT_MAX_BYTES
+              value: {{ int64 .maxBytes | quote }}
+            - name: CENTAUR_ARTIFACT_RUN_BYTES
+              value: {{ int64 .runBytes | quote }}
+            - name: CENTAUR_ARTIFACT_RUN_FILES
+              value: {{ int64 .runFiles | quote }}
+{{- if eq .mode "workflow" }}
+            - name: CENTAUR_ARTIFACT_DAYS
+              value: {{ int .retentionDays | quote }}
+{{- end }}
+{{- range $key := list "ACCESS_KEY" "SECRET_KEY" }}
+            - name: CENTAUR_ARTIFACT_{{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "artifact secret required" $.Values.apiRs.artifacts.secretName | quote }}
+                  key: {{ $key }}
+{{- end }}
+{{- end }}
+{{- end }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:

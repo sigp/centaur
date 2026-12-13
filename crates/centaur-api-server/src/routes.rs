@@ -70,6 +70,7 @@ use crate::{
 #[derive(Clone)]
 pub struct AppState {
     initialized: Arc<RwLock<Option<AppRuntimeState>>>,
+    pub(crate) artifacts: Arc<std::sync::OnceLock<Arc<crate::artifacts::Service>>>,
     metrics: PrometheusHandle,
     auth: ApiAuthConfig,
     /// Console's database, read-only, for API client authentication and the
@@ -99,6 +100,7 @@ impl AppState {
     pub fn unready(auth: ApiAuthConfig) -> Self {
         Self {
             initialized: Arc::new(RwLock::new(None)),
+            artifacts: Default::default(),
             metrics: prometheus_handle().expect("failed to initialize Prometheus metrics recorder"),
             auth,
             console_db: None,
@@ -384,6 +386,31 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             [(Method::GET, Capability::WorkflowsRead)],
         )
         .methods(
+            "/api/workflows/artifacts/{run}",
+            post(crate::artifacts::upload).get(crate::artifacts::list),
+            [
+                (Method::POST, Capability::WorkflowsWrite),
+                (Method::GET, Capability::WorkflowsRead),
+            ],
+        )
+        .methods(
+            "/api/workflows/artifacts/{run}/{id}",
+            get(crate::artifacts::content).delete(crate::artifacts::remove),
+            [
+                (Method::GET, Capability::WorkflowsRead),
+                (Method::DELETE, Capability::WorkflowsWrite),
+            ],
+        )
+        .methods(
+            "/api/workflows/mattermost/artifacts",
+            get(crate::mattermost_workflow::artifacts)
+                .delete(crate::mattermost_workflow::artifacts),
+            [
+                (Method::GET, Capability::WorkflowsWrite),
+                (Method::DELETE, Capability::WorkflowsWrite),
+            ],
+        )
+        .methods(
             "/api/workflows/mattermost/output",
             get(crate::mattermost_workflow::output),
             [(Method::GET, Capability::WorkflowsWrite)],
@@ -438,6 +465,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         // Hands authenticate with the turn token itself, not the Console or
         // ingress API keys, so these routes deliberately bypass GuardedRoutes.
         app = app
+            .route("/api/hands/artifacts", post(crate::artifacts::hand))
             .route("/api/hands/leases", post(create_hand_lease))
             .route("/api/hands/leases/{lease_id}/touch", post(touch_hand_lease));
     }

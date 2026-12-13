@@ -36,6 +36,14 @@ pub(crate) enum Action {
         #[arg(long, requires = "run", value_parser = hand_id)]
         hand: Option<String>,
     },
+    /// List files saved by a workflow or download one to a new file.
+    Artifacts {
+        run: Uuid,
+        #[arg(long, requires = "output")]
+        download: Option<Uuid>,
+        #[arg(long, requires = "download")]
+        output: Option<PathBuf>,
+    },
     /// Read the latest background job output. Use -f for updates.
     Logs {
         run: Uuid,
@@ -198,6 +206,67 @@ impl Gateway {
         })
     }
 
+    async fn artifacts(
+        &self,
+        run: Uuid,
+        download: Option<Uuid>,
+        output: Option<PathBuf>,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        #[derive(Deserialize)]
+        struct File {
+            id: Uuid,
+            name: String,
+            size: u64,
+            sha256: String,
+        }
+        let path = format!("/{run}/artifacts");
+        let files: Vec<File> = self.get(&path).await?;
+        let (Some(id), Some(destination)) = (download, output) else {
+            for file in files {
+                println!(
+                    "{}  {}  {} bytes  {}",
+                    file.id,
+                    safe(&file.name),
+                    file.size,
+                    file.sha256
+                );
+            }
+            return Ok(());
+        };
+        let file = files
+            .into_iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| eyre!("Artifact unavailable"))?;
+        let mut res = self
+            .http
+            .get(format!("{}/api/runs{path}/{id}", self.origin))
+            .header(COOKIE, self.cookie.clone())
+            .timeout(Duration::from_secs(4 * 3600))
+            .send()
+            .await?;
+        ensure!(res.status().as_u16() == 200, "Artifact unavailable");
+        let mut tmp = tempfile::NamedTempFile::new_in(
+            destination
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )?;
+        let mut hash = Sha256::new();
+        let mut size = 0;
+        while let Some(chunk) = res.chunk().await? {
+            size += chunk.len() as u64;
+            ensure!(size <= file.size, "Unexpected artifact size");
+            hash.update(&chunk);
+            tmp.write_all(&chunk)?;
+        }
+        ensure!(
+            size == file.size && hex::encode(hash.finalize()) == file.sha256,
+            "Artifact integrity check failed"
+        );
+        tmp.persist_noclobber(destination)?;
+        Ok(())
+    }
+
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         let res = self
             .http
@@ -273,6 +342,11 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let gateway = Gateway::new().await?;
     match action {
+        Action::Artifacts {
+            run,
+            download,
+            output,
+        } => gateway.artifacts(run, download, output).await?,
         Action::Hands { tui: false } if !tui => {
             let mut found = false;
             for r in gateway

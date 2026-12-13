@@ -51,7 +51,7 @@ const ALLOWED_EXEC_TOOLS: &[&str] = &[
 /// `centaur-hands` audience, so a Code Mode turn token cannot lease a hand.
 #[derive(Clone)]
 pub struct HandsRuntime {
-    pool: Arc<HandPool>,
+    pub(crate) pool: Arc<HandPool>,
     profiles: centaur_hands::Profiles,
     verifier: TurnTokenVerifier,
     signer: TurnTokenSigner,
@@ -96,10 +96,19 @@ impl HandsRuntime {
         name: &str,
         principal: &str,
     ) -> Result<&centaur_hands::HandProfile, ApiError> {
+        self.check_profile(state.console_db()?, name, principal)
+            .await
+    }
+
+    pub(crate) async fn check_profile(
+        &self,
+        db: sqlx::PgPool,
+        name: &str,
+        principal: &str,
+    ) -> Result<&centaur_hands::HandProfile, ApiError> {
         use centaur_console_db::areas::principals::{find_principal_by_oid, principal_roles};
         let denied = || ApiError::Forbidden("hand profile unavailable to this principal".into());
         let spec = self.profiles.get(name).ok_or_else(denied)?;
-        let db = state.console_db()?;
         let view = find_principal_by_oid(&db, principal)
             .await
             .map_err(|_| denied())?;
@@ -144,7 +153,7 @@ impl HandsRuntime {
         self.pool.release_thread(thread_key).await
     }
 
-    fn claims(&self, headers: &HeaderMap) -> Result<TurnClaims, ApiError> {
+    pub(crate) fn claims(&self, headers: &HeaderMap) -> Result<TurnClaims, ApiError> {
         let value = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())

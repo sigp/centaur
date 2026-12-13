@@ -55,6 +55,12 @@ function fixture(shared = false, controls = false) {
         if (cmd.action === "stop") actors.push(cmd.user_id);
         return Response.json({ ...run.status, state: cmd.action === "stop" ? "cancelled" : "running" });
       }
+      if (url.pathname.endsWith("/artifacts")) {
+        expect(url.searchParams.get("user_id")).toBe(user);
+        expect(url.searchParams.get("channel_id")).toBe(rule.channel);
+        expect(url.searchParams.get("run_id")).toBe(id);
+        return url.searchParams.has("id") ? new Response("evidence") : Response.json([{ id }]);
+      }
       if (url.pathname.endsWith("/output")) {
         expect(url.searchParams.get("hand")).toBe(run.status.hand!);
         actors.push(url.searchParams.get("user_id")!);
@@ -120,6 +126,13 @@ test("workflow listener checks owner, origin, explicit confirmation and Hand ID"
   try {
     expect((await request("", "")).status).toBe(401);
     expect((await request("", "member")).status).toBe(200);
+    expect((await request("/artifacts")).status).toBe(200);
+    const attachment = await request("/artifacts/" + id);
+    expect(attachment.headers.get("content-type")).toBe("application/octet-stream");
+    expect(await attachment.text()).toBe("evidence");
+    expect((await request("/artifacts/" + id, "owner", "DELETE")).status).toBe(403);
+    expect((await request("/artifacts/" + id, "member", "DELETE", conf.origin, id)).status).toBe(403);
+    expect((await request("/artifacts/" + id, "owner", "DELETE", conf.origin, id)).status).toBe(200);
     expect((await request("/output/" + run.status.hand, "member")).status).toBe(403);
     expect((await request("/output/hnd_cccccccccccc")).status).toBe(409);
     expect((await request("/pty/" + run.status.hand, "member")).status).toBe(403);
@@ -162,6 +175,8 @@ test("channel controls require live private membership, launch policy and a conf
   }
   try {
     expect(await (await request()).json()).toMatchObject({ run: { owner: false, can_manage: true, attachable: true } });
+    expect((await request("/artifacts")).status).toBe(403);
+    expect((await request("/artifacts/" + id)).status).toBe(403);
     expect((await request("/stop", "")).status).toBe(403);
     expect((await request("/stop", "stale")).status).toBe(403);
     expect((await request("/stop", id, "https://other.example.org")).status).toBe(403);
@@ -203,6 +218,8 @@ test("terminal-only private runs allow members to attach, never stop or read out
   const pty = "/pty/" + run.status.hand;
   try {
     expect(await (await request()).json()).toMatchObject({ run: { owner: false, attachable: true } });
+    expect((await request("/artifacts")).status).toBe(403);
+    expect((await request("/artifacts/" + id)).status).toBe(403);
     expect((await request("/output/" + run.status.hand)).status).toBe(403);
     expect((await request("/stop")).status).toBe(403);
     expect(calls).not.toContain("stop");

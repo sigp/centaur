@@ -139,10 +139,16 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
           assertAccess(await file.exists(), 404, "Not found");
           return new Response(file, { headers: safeHeaders });
         }
-        const match = /^\/api\/runs(?:\/([a-f0-9-]{36})(?:\/(stop|pty|output)(?:\/(hnd_[0-9a-f]{12}))?)?)?$/.exec(path);
+        const match = /^\/api\/runs(?:\/([a-f0-9-]{36})(?:\/(stop|pty|output|artifacts)(?:\/(hnd_[0-9a-f]{12}|[a-f0-9-]{36}))?)?)?$/.exec(path);
         assertAccess(match, 404, "Not found");
         const [, id, action, expected] = match;
-        assertAccess(req.method === (action === "stop" ? "POST" : "GET"), 405, "Unsupported method");
+        const remove = action === "artifacts" && req.method === "DELETE";
+        if (remove) {
+          assertAccess(expected && runId.test(expected) && req.headers.get("x-centaur-confirm") === expected);
+          assertAccess(req.headers.get("origin") === config.origin);
+        } else {
+          assertAccess(req.method === (action === "stop" ? "POST" : "GET"), 405, "Unsupported method");
+        }
         if (req.headers.has("origin") || action === "pty" || action === "stop") {
           assertAccess(req.headers.get("origin") === config.origin);
         }
@@ -153,6 +159,33 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         const b = runs.find((x) => x.run.status.run_id === id);
         assertAccess(runId.test(id) && b, 404, "Run unavailable");
         if (!action) return reply({ run: snapshot(b), site: o.baseUrl });
+        if (action === "artifacts") {
+          // Shared controls do not grant access to saved files.
+          assertAccess(user === b.run.author);
+          assertAccess(!expected || runId.test(expected), 404, "Artifact unavailable");
+          const url = new URL("/api/workflows/mattermost/artifacts", o.apiUrl);
+          url.search = new URLSearchParams({
+            channel_id: b.rule.channel, workflow_name: b.rule.workflow, user_id: user,
+            root_id: b.run.root_id, run_id: id, ...(expected ? { id: expected } : {}),
+          }).toString();
+          const response = await (o.fetch ?? fetch)(url, {
+            headers: { authorization: "Bearer " + o.apiKey },
+            redirect: "error",
+            signal: req.signal,
+            method: req.method,
+          });
+          assertAccess(response.ok, response.status === 404 ? 404 : 503, "Artifact unavailable");
+          if (remove) return reply({ removed: expected });
+          if (!expected) return reply(await response.json());
+          const headers = new Headers(safeHeaders);
+          headers.set("content-type", "application/octet-stream");
+          headers.set("content-disposition", response.headers.get("content-disposition") ?? "attachment");
+          for (const name of ["content-length", "x-artifact-sha256"]) {
+            const value = response.headers.get(name);
+            if (value) headers.set(name, value);
+          }
+          return new Response(response.body, { headers });
+        }
         assertAccess(action === "pty" ? b.canAttach : b.canManage);
         if (action === "stop") {
           assertAccess(!expected && !ended(b.run), 409, "Run has already finished");

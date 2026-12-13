@@ -27,8 +27,18 @@ pub const LOAD_PATH: &str = "/v1/load";
 /// duration of the cell.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandTarget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<ArtifactTarget>,
     pub url: String,
     pub token: String,
+}
+
+/// Host-only authority. Never serialize into the cell or log the turn token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactTarget {
+    pub endpoint: String,
+    pub token: String,
+    pub lease: String,
 }
 
 impl fmt::Debug for HandTarget {
@@ -99,6 +109,7 @@ mod tests {
     #[test]
     fn hand_target_debug_redacts_token_and_exec_request_skips_none() {
         let target = HandTarget {
+            artifacts: None,
             url: "http://10.0.0.5:7070".to_owned(),
             token: "secret-hand-token".to_owned(),
         };

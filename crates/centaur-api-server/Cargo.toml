@@ -37,7 +37,8 @@ hmac.workspace = true
 hex.workspace = true
 jsonwebtoken.workspace = true
 kube.workspace = true
-reqwest.workspace = true
+object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+reqwest = { workspace = true, features = ["query"] }
 regex = "1"
 rustls.workspace = true
 serde.workspace = true

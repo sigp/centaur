@@ -260,6 +260,8 @@ RUN printf '%s\n' \
 COPY --from=rust-builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
 # The model reads ~/AGENTS.md after checkout; derived images append to it.
 COPY --chown=agent:agent services/hand/AGENTS.md /home/agent/AGENTS.md
+COPY --chmod=644 services/hand/centaur_artifacts.py /opt/centaur/python/centaur_artifacts.py
+ENV PYTHONPATH=/opt/centaur/python
 COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
 
 # Plain output: color escapes only cost the model tokens.

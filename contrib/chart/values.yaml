@@ -816,6 +816,19 @@ companyContext:
 # sandboxes (via the agents.x-k8s.io Sandbox CRD), and the per-sandbox
 # iron-proxy/firewall.
 apiRs:
+  # Private, deployment-local S3-compatible storage. The secret is mounted
+  # only on api-rs. Application mode delegates evidence access to the backend.
+  artifacts:
+    enabled: false
+    mode: workflow
+    bucket: ""
+    region: ""
+    endpoint: ""
+    secretName: ""
+    maxBytes: 10485760
+    runBytes: 10485760
+    runFiles: 16
+    retentionDays: 7
   enabled: true
   replicaCount: 1
   # Node steering for api-rs pods. Use tolerations with a matching nodeSelector

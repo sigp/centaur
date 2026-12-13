@@ -349,25 +349,29 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let hands = args
         .hands_runtime(pool.clone(), &hands_bootstrap, hands_signer.as_deref())
         .await?;
-    let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
-        .with_brain(brain)
-        .with_codemode_token_signer(codemode_token_signer)
-        .with_hands_tokens(args.hands_enabled())
-        .with_hand_releaser(
-            hands.as_ref().map(|hands| {
+    let mut runtime =
+        SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
+            .with_artifacts(
+                app_state
+                    .configure_artifacts(pool.clone(), hands.clone())
+                    .map_err(ServerError::UnsupportedConfig)?,
+            )
+            .with_brain(brain)
+            .with_codemode_token_signer(codemode_token_signer)
+            .with_hands_tokens(args.hands_enabled())
+            .with_hand_releaser(hands.as_ref().map(|hands| {
                 std::sync::Arc::new(hands.clone()) as std::sync::Arc<dyn HandReleaser>
-            }),
-        )
-        .with_system_prompt_source(
-            BrainSystemPromptSource {
-                console_db: args.console_db(),
-                overlay_prompt: args.brain_overlay_prompt(),
-                overlay_prompt_paths: args.brain_overlay_prompt_paths(),
-            }
-            .into_source(),
-        )
-        .with_session_principal_admission(args.session_principal_admission())
-        .with_openai_session_title_generator_from_env();
+            }))
+            .with_system_prompt_source(
+                BrainSystemPromptSource {
+                    console_db: args.console_db(),
+                    overlay_prompt: args.brain_overlay_prompt(),
+                    overlay_prompt_paths: args.brain_overlay_prompt_paths(),
+                }
+                .into_source(),
+            )
+            .with_session_principal_admission(args.session_principal_admission())
+            .with_openai_session_title_generator_from_env();
     runtime = runtime.with_personas(args.persona_registry()?);
     if centaur_api_server::mcp_enabled() {
         let image = args.codemode_image();

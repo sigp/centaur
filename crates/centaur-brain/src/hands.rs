@@ -61,6 +61,7 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
 |- `tools.hand.apply_patch({ input })` applies a patch in the `*** Begin Patch` format.
 |- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
+|- Workflow Hands with artifact storage can call tools.artifacts.save({ path, name }), tools.artifacts.list() and tools.artifacts.restore({ id, path }). Save only explicitly requested workspace files. Use a plain filename. Confirm success before reporting an artifact.
 |- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) so connectors like `slack.upload_file` can upload it in the same cell.
 |- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory (e.g. from `slack.download_file`) into the hand's workspace (returns `{ path, bytes }`).
 |Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
@@ -184,7 +185,15 @@ impl ThreadHands {
             if due {
                 cached.touched = Instant::now();
             }
-            (cached.target.clone(), due.then(|| cached.lease_id.clone()))
+            let mut target = cached.target.clone();
+            if self.thread_key.starts_with("wf:") {
+                target.artifacts = Some(centaur_codemode_protocol::wire::ArtifactTarget {
+                    endpoint: format!("{}/api/hands/artifacts", self.hands.base_url),
+                    token: token.token.clone(),
+                    lease: cached.lease_id.clone(),
+                });
+            }
+            (target, due.then(|| cached.lease_id.clone()))
         };
         if let Some(lease_id) = touch {
             let thread = Arc::clone(self);
@@ -221,6 +230,7 @@ impl ThreadHands {
             lease_id: lease.lease_id.clone(),
             principal: lease.principal.clone(),
             target: HandTarget {
+                artifacts: None,
                 url,
                 token: lease.token.clone(),
             },

@@ -475,6 +475,13 @@ impl Engine {
                     serde_json::to_string(&connectors).expect("connector list serializes"),
                 ),
                 (
+                    "__has_artifacts",
+                    cell.hand
+                        .as_ref()
+                        .is_some_and(|h| h.artifacts.is_some())
+                        .to_string(),
+                ),
+                (
                     "__has_hand",
                     if cell.hand.is_some() { "true" } else { "false" }.to_owned(),
                 ),
@@ -1091,6 +1098,62 @@ impl Cell {
         let (name, function) = tool
             .split_once('.')
             .ok_or_else(|| ExecError::new(format!("unknown tool {tool:?}")))?;
+        if name == "artifacts" && matches!(function, "list" | "save" | "restore") {
+            let target = self
+                .hand
+                .as_ref()
+                .and_then(|h| h.artifacts.as_ref())
+                .ok_or_else(|| ExecError::new("workflow artifacts unavailable"))?;
+            let mut request = serde_json::from_str::<Json>(&args)
+                .ok()
+                .filter(Json::is_object)
+                .ok_or_else(|| ExecError::new("expected artifact arguments"))?;
+            request["op"] = Json::String(function.to_owned());
+            let _permit = self
+                .permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ExecError::new("cell is shutting down"))?;
+            let started = Instant::now();
+            let call = async {
+                let mut response = self
+                    .hand_http
+                    .post(&target.endpoint)
+                    .bearer_auth(&target.token)
+                    .header("content-type", "application/json")
+                    .body(serde_json::json!({"lease":target.lease,"request":request}).to_string())
+                    .send()
+                    .await
+                    .map_err(|_| ExecError::new("artifact service unavailable"))?;
+                self.record_request(
+                    id,
+                    "POST",
+                    &target.endpoint,
+                    started,
+                    Ok(response.status().as_u16()),
+                );
+                if !response.status().is_success() {
+                    return Err(ExecError::new(format!(
+                        "artifact operation failed (HTTP {})",
+                        response.status()
+                    )));
+                }
+                let bytes = body_within(&mut response, MAX_RESULT_BYTES)
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| ExecError::new("invalid artifact response"))?;
+                String::from_utf8(bytes).map_err(|_| ExecError::new("invalid artifact response"))
+            };
+            let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
+            return tokio::select! {
+                result = call => result,
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    Err(ExecError::new("artifact call timed out"))
+                }
+            };
+        }
         if name == "hand" {
             return self.call_hand(function, args, id).await;
         }
@@ -3320,7 +3383,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand: None,
             files: None,
             upstream_token: None,
-                hand_upstream_token: None,
+            hand_upstream_token: None,
             thread_key: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -3468,7 +3531,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand: None,
             files: None,
             upstream_token: None,
-                hand_upstream_token: None,
+            hand_upstream_token: None,
             thread_key: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -3598,7 +3661,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             hand: None,
             files: None,
             upstream_token: None,
-                hand_upstream_token: None,
+            hand_upstream_token: None,
             thread_key: None,
             as_of: None,
         };
@@ -3623,6 +3686,57 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn artifacts_use_only_the_host_lease_and_keep_the_token_out_of_the_cell() {
+        use axum::{Json as Body, Router, http::HeaderMap, routing::post};
+        let (_dir, engine) = engine();
+        let app = Router::new().route(
+            "/api/hands/artifacts",
+            post(|headers: HeaderMap, Body(body): Body<Json>| async move {
+                assert_eq!(headers["authorization"], "Bearer turn-test");
+                assert_eq!(body["lease"], "lease-test");
+                assert_eq!(body["request"]["op"], "save");
+                assert_eq!(body["request"]["name"], "file");
+                Body(serde_json::json!({"id":"receipt"}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"const file = await tools.artifacts.save({path:"work/file",name:"file"});
+                   return [file.id, JSON.stringify(globalThis).includes("turn-test")];"#
+                    .into(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                files: None,
+                hand: Some(HandTarget {
+                    url: "http://127.0.0.1:1".into(),
+                    token: "other".into(),
+                    artifacts: Some(centaur_codemode_protocol::wire::ArtifactTarget {
+                        endpoint: format!("http://{addr}/api/hands/artifacts"),
+                        token: "turn-test".into(),
+                        lease: "lease-test".into(),
+                    }),
+                }),
+                upstream_token: None,
+                hand_upstream_token: None,
+                thread_key: None,
+                as_of: None,
+            })
+            .await;
+        server.abort();
+        assert!(response.ok, "{response:?}");
+        assert_eq!(
+            response.result.unwrap(),
+            serde_json::json!(["receipt", false])
+        );
+    }
+
+    #[tokio::test]
     async fn hand_tools_work_with_target_and_are_absent_without_one() {
         use axum::{
             Json as AxumJson, Router,
@@ -3688,6 +3802,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         });
 
         let hand = HandTarget {
+            artifacts: None,
             url: format!("http://{addr}"),
             token: expected_token.to_owned(),
         };
@@ -3788,6 +3903,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         });
 
         let hand = HandTarget {
+            artifacts: None,
             url: format!("http://{addr}"),
             token: "tok".to_owned(),
         };
@@ -3803,7 +3919,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     hand: Some(hand),
                     files: None,
                     upstream_token: None,
-                hand_upstream_token: None,
+                    hand_upstream_token: None,
                     thread_key: None,
                     as_of: None,
                 })
@@ -3914,6 +4030,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         });
 
         let hand = HandTarget {
+            artifacts: None,
             url: format!("http://{addr}"),
             token: expected_token.to_owned(),
         };

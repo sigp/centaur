@@ -35,7 +35,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
-import { stage, duration, title, stop, useOutput, liveHand, canManage, type Run } from "./api";
+import { stage, duration, title, stop, deleteArtifact, useArtifacts, useOutput, liveHand, canManage, type Run } from "./api";
 
 const Terminal = lazy(() => import("./Terminal"));
 const warnings: Record<string, string> = {
@@ -44,6 +44,65 @@ const warnings: Record<string, string> = {
   worker_missing: "The original Hand disappeared. It can’t be replaced from here.",
   cleanup: "The workflow ended but its worker is still registered.",
 };
+
+function Artifacts({ run }: { run: Run }) {
+  const files = useArtifacts(run);
+  const [confirm, setConfirm] = useState<string | null>(null);
+  const remove = useSubmit(deleteArtifact);
+  if (files.isError) return <p className="p-6" role="alert">Could not load artifacts. Check your access and try again.</p>;
+  if (!files.data) return <p className="p-6">Loading artifacts…</p>;
+  if (!files.data.length) return <p className="p-6 text-muted-foreground">No saved files are available for this run.</p>;
+  return (
+    <ul className="flex-1 divide-y overflow-auto">
+      {Boolean(remove.error) && <li className="p-4 text-sm text-destructive" role="alert">Could not remove the file. Try again.</li>}
+      {files.data.map((file) => (
+        <li key={file.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+          <div className="min-w-0 space-y-1">
+            <p className="break-all text-sm font-medium">{file.name}</p>
+            <p className="text-xs text-muted-foreground">
+              {file.size.toLocaleString()} bytes
+              {file.expires && " · Expires " + new Date(file.expires * 1000).toLocaleString()}
+            </p>
+            <code className="break-all text-xs text-muted-foreground">SHA-256 {file.sha256}</code>
+          </div>
+          <div className="flex items-center gap-2">
+            <a
+              className="text-sm font-medium text-primary underline underline-offset-4"
+              download={file.name}
+              href={"/api/runs/" + run.run_id + "/artifacts/" + encodeURIComponent(file.id)}
+            >
+              Download
+            </a>
+            {confirm === file.id ? (
+              <>
+                <Button variant="ghost" size="sm" disabled={remove.pending} onClick={() => setConfirm(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={remove.pending}
+                  onClick={() => {
+                    void remove.run(run.run_id, file.id).then(() => {
+                      setConfirm(null);
+                      void files.refetch();
+                    }).catch(() => {});
+                  }}
+                >
+                  Delete permanently
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="ghost" disabled={remove.pending} onClick={() => setConfirm(file.id)}>
+                Delete
+              </Button>
+            )}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 function Output({ id, hand }: { id: string; hand: string }) {
   const output = useOutput(id, hand);
@@ -145,6 +204,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
   const hand = liveHand(run);
   const [action, setAction] = useState(() => intent(hash, run));
   const [connected, setConnected] = useState(false);
+  const [files, setFiles] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const cancel = useSubmit(stop);
   const thread = site + "/_redirect/pl/" + run.root;
@@ -256,7 +316,17 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
               <span className="hidden font-mono text-xs font-normal text-muted-foreground xl:inline">/ {run.hand}</span>
             )}
           </div>
-          {hand && (
+          {run.owner && !connected && (
+            <div className="flex gap-1" role="group" aria-label="Run views">
+              <Button size="sm" variant={files ? "ghost" : "secondary"} aria-pressed={!files} onClick={() => setFiles(false)}>
+                {hand ? "Output" : "Summary"}
+              </Button>
+              <Button size="sm" variant={files ? "secondary" : "ghost"} aria-pressed={files} onClick={() => setFiles(true)}>
+                Artifacts
+              </Button>
+            </div>
+          )}
+          {hand && !files && (
             <div className="flex items-center gap-1.5">
               {connected ? (
                 <Button size="sm" variant="outline" onClick={() => setConnected(false)}>
@@ -286,7 +356,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
             </div>
           )}
         </div>
-        {!hand || (!canManage(run) && !connected) ? (
+        {files && run.owner ? <Artifacts run={run} /> : !hand || (!canManage(run) && !connected) ? (
           <Summary run={run} thread={thread} />
         ) : (
           <>

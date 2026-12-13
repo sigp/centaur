@@ -18,6 +18,7 @@ name: sigp release
       - crates/**
       - services/api-rs/**
       - services/brain/**
+      - services/hand/**
       - services/codemode/**
       # The agent image copies the sandbox runtime, tools, workflows, Code Mode
       # connectors, Python workflow host/SDK, and baked-in harness files below.
@@ -161,6 +162,8 @@ jobs:
       - name: Build and push centaur-hand
         run: |
           set -euo pipefail
+          # Derived Hands can consume the Python SDK independently of their base image.
+          sdk="$(sha256sum services/hand/centaur_artifacts.py | cut -d' ' -f1)"
           image="$REGISTRY/$NAMESPACE/centaur-hand"
           cache="$REGISTRY/$NAMESPACE/centaur-rust-workspace:buildcache"
           docker buildx build . \
@@ -171,6 +174,7 @@ jobs:
             --build-arg "RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" \
             --cache-from "type=registry,ref=$cache" \
             --tag "$image:$GITHUB_SHA" \
+            --tag "$image:artifacts-$sdk" \
             --push
 
       - name: Build and push Rust performance Hand

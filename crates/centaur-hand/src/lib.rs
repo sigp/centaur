@@ -73,6 +73,8 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on a single `GET /files` or `PUT /files` transfer. Matches
 /// `centaur-codemode::files::MAX_FILE_BYTES`.
 const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 /// Streaming buffer size for `GET /files`.
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Concurrent `/files` transfers allowed per hand daemon.
@@ -312,7 +314,11 @@ pub async fn start(config: Config) -> Result<RunningHand> {
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/tools/{name}", post(call_tool))
-        .route("/files", get(get_file).put(put_file))
+        .route("/files", get(get_file::<false>).put(put_file::<false>))
+        .route(
+            "/artifact-file",
+            get(get_file::<true>).put(put_file::<true>),
+        )
         .route("/job-tail", get(job_tail))
         .route("/pty", get(pty::open_pty))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
@@ -778,6 +784,7 @@ fn walk_parent_dir(
 /// Open a regular file for reading relative to `parent_fd` without following
 /// symlinks and without blocking on FIFOs.
 fn open_regular_file_at(
+    limit: u64,
     parent_fd: &OwnedFd,
     name: &OsString,
 ) -> std::result::Result<(std::fs::File, u64), (StatusCode, String)> {
@@ -802,10 +809,10 @@ fn open_regular_file_at(
         ));
     }
     let len = metadata.len();
-    if len > MAX_FILE_BYTES {
+    if len > limit {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("file exceeds {MAX_FILE_BYTES} bytes"),
+            format!("file exceeds {limit} bytes"),
         ));
     }
     Ok((file, len))
@@ -872,7 +879,10 @@ impl Stream for BoundedFileStream {
     }
 }
 
-async fn get_file(State(state): State<Arc<AppState>>, Query(query): Query<FileQuery>) -> Response {
+async fn get_file<const ARTIFACT: bool>(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FileQuery>,
+) -> Response {
     let Ok(permit) = state.file_transfers.clone().try_acquire_owned() else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -886,7 +896,15 @@ async fn get_file(State(state): State<Arc<AppState>>, Query(query): Query<FileQu
     let state_for_open = Arc::clone(&state);
     let opened = tokio::task::spawn_blocking(move || {
         let parent_fd = walk_parent_dir(state_for_open.workspace_fd.as_fd(), &parents, false)?;
-        open_regular_file_at(&parent_fd, &file_name)
+        open_regular_file_at(
+            if ARTIFACT {
+                MAX_ARTIFACT_BYTES
+            } else {
+                MAX_FILE_BYTES
+            },
+            &parent_fd,
+            &file_name,
+        )
     })
     .await;
     let (file, len) = match opened {
@@ -905,7 +923,12 @@ async fn get_file(State(state): State<Arc<AppState>>, Query(query): Query<FileQu
             tokio::fs::File::from_std(file),
             FILE_STREAM_CHUNK_BYTES,
         ),
-        deadline: Instant::now() + FILE_TRANSFER_TIMEOUT,
+        deadline: Instant::now()
+            + if ARTIFACT {
+                ARTIFACT_TIMEOUT
+            } else {
+                FILE_TRANSFER_TIMEOUT
+            },
         _permit: permit,
     };
     let mut response = Response::new(Body::from_stream(stream));
@@ -941,21 +964,26 @@ impl Drop for TempFileGuard {
     }
 }
 
-async fn put_file(
+async fn put_file<const ARTIFACT: bool>(
     State(state): State<Arc<AppState>>,
     Query(query): Query<FileQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let limit = if ARTIFACT {
+        MAX_ARTIFACT_BYTES
+    } else {
+        MAX_FILE_BYTES
+    };
     if let Some(len) = headers
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok())
-        && len > MAX_FILE_BYTES
+        && len > limit
     {
         return json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("file exceeds {MAX_FILE_BYTES} bytes"),
+            format!("file exceeds {limit} bytes"),
         );
     }
     let Ok(_permit) = state.file_transfers.clone().try_acquire_owned() else {
@@ -1000,7 +1028,12 @@ async fn put_file(
         name: Some(temp_name.clone()),
     };
 
-    let overall_deadline = Instant::now() + FILE_TRANSFER_TIMEOUT;
+    let overall_deadline = Instant::now()
+        + if ARTIFACT {
+            ARTIFACT_TIMEOUT
+        } else {
+            FILE_TRANSFER_TIMEOUT
+        };
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
     loop {
@@ -1024,10 +1057,10 @@ async fn put_file(
             }
         };
         written = written.saturating_add(bytes.len() as u64);
-        if written > MAX_FILE_BYTES {
+        if written > limit {
             return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("file exceeds {MAX_FILE_BYTES} bytes"),
+                format!("file exceeds {limit} bytes"),
             );
         }
         if let Err(error) = file.write_all(&bytes).await {

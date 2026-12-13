@@ -59,6 +59,31 @@ export function useRuns() {
   });
 }
 
+interface Artifact {
+  id: string;
+  name: string;
+  size: number;
+  sha256: string;
+  expires: number | null;
+}
+
+export async function deleteArtifact(run: string, id: string) {
+  return request<{ removed: string }>("/" + run + "/artifacts/" + encodeURIComponent(id), {
+    method: "DELETE",
+    headers: { "x-centaur-confirm": id },
+  });
+}
+
+export function useArtifacts(run: Run) {
+  return useQuery({
+    queryKey: ["hands", run.run_id, "artifacts"],
+    queryFn: ({ signal }) => request<Artifact[]>("/" + run.run_id + "/artifacts", { signal }),
+    enabled: run.owner,
+    refetchInterval: run.ended ? false : 15_000,
+    gcTime: 0,
+  });
+}
+
 export function useOutput(id: string, hand: string) {
   return useQuery({
     queryKey: ["hands", id, hand],

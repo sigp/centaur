@@ -143,6 +143,22 @@ class WorkflowContext:
             request["timeout_seconds"] = duration_seconds(timeout)
         return await self._rpc.request(request)
 
+    async def save_artifact(self, *, path: str, name: str, step: str | None = None) -> Any:
+        """Save a file from this task's leased Hand. Use distinct steps for revisions."""
+        async def save() -> Any:
+            return await self._rpc.request({
+                "type": "ctx.artifact", "args": {"op": "save", "path": path, "name": name}
+            })
+        return await self.step(step or f"artifact:save:{name}", save)
+
+    async def list_artifacts(self) -> Any:
+        return await self._rpc.request({"type": "ctx.artifact", "args": {"op": "list"}})
+
+    async def restore_artifact(self, *, artifact_id: str, path: str) -> Any:
+        return await self._rpc.request({
+            "type": "ctx.artifact", "args": {"op": "restore", "id": artifact_id, "path": path}
+        })
+
     async def agent_turn(self, text: str | None = None, **kwargs: Any) -> Any:
         # Per-workflow AGENT_DEFAULTS (model / provider / reasoning / harness,
         # ...) form the base; explicit per-call kwargs override them key by key.

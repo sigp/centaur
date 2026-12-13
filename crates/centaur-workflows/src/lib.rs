@@ -3128,6 +3128,15 @@ async fn handle_python_context_request(
                 Err(error) => Err(error.to_string()),
             }
         }
+        Some("ctx.artifact") => {
+            session_runtime
+                .workflow_artifact(
+                    ctx.task_id(),
+                    &input.workflow_name,
+                    message.get("args").cloned().unwrap_or(Value::Null),
+                )
+                .await
+        }
         Some("ctx.agent_turn") => {
             let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
             match run_python_agent_turn(

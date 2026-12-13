@@ -1,5 +1,6 @@
 mod api_clients;
 mod api_jwt;
+mod artifacts;
 mod auth;
 pub mod client;
 mod console;

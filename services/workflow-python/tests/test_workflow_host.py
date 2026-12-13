@@ -67,6 +67,8 @@ class RequestRpc(FakeRpc):
                 "args": payload["args"],
                 "via": "rpc",
             }
+        if message_type == "ctx.artifact":
+            return payload["args"]
         if message_type == "ctx.agent_turn":
             return payload["args"]
         if message_type == "ctx.run_agents":
@@ -177,6 +179,17 @@ class WorkflowHostTests(unittest.TestCase):
         error = ControlPlaneError("INVALID", "bad input", 422)
         self.assertEqual(error.to_dict()["status_code"], 422)
         self.assertIn("INVALID", str(error))
+
+    def test_artifact_checkpoint_and_scope(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(rpc, run_id="run", task_id="task", workflow_name="sample")
+        result = asyncio.run(ctx.save_artifact(path="out/file", name="data"))
+        self.assertEqual(result, {"op": "save", "name": "data", "path": "out/file"})
+        self.assertEqual([r["type"] for r in rpc.requests], ["ctx.step.get", "ctx.artifact", "ctx.step.put"])
+        self.assertEqual(asyncio.run(ctx.list_artifacts()), {"op": "list"})
+        self.assertEqual(asyncio.run(ctx.restore_artifact(artifact_id="id", path="restore")),
+                         {"op": "restore", "id": "id", "path": "restore"})
 
     def test_step_accepts_step_kind_and_binds_tool_manager_rpc(self) -> None:
         host = load_workflow_host()

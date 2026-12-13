@@ -17,11 +17,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_codemode_protocol::token::{
     HAND_UPSTREAM_AUDIENCE, HANDS_AUDIENCE, LLM_AUDIENCE, ToolPolicy, TurnGrant, UPSTREAM_AUDIENCE,
     WORKFLOW_AUDIENCE, WORKFLOW_TTL_SECS,
 };
-pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
@@ -193,8 +193,15 @@ pub trait HandReleaser: Send + Sync {
     async fn release_thread(&self, thread_key: &str) -> Result<Option<String>, String>;
 }
 
+/// Workflow operations receive the durable task identity from the host.
+#[async_trait::async_trait]
+pub trait WorkflowArtifacts: Send + Sync {
+    async fn execute(&self, task: &str, workflow: &str, request: Value) -> Result<Value, String>;
+}
+
 #[derive(Clone)]
 pub struct SessionRuntime {
+    artifacts: Option<Arc<dyn WorkflowArtifacts>>,
     store: PgSessionStore,
     sandbox_runtime: SandboxRuntime,
     sandbox_pipes: SessionPipeMap,
@@ -829,6 +836,7 @@ impl SessionRuntime {
             codemode_token_signer: None,
             hands_tokens: false,
             active_brain_requesters: Arc::new(Mutex::new(HashMap::new())),
+            artifacts: None,
             hand_releaser: None,
             system_prompts: None,
             warm_pools: None,
@@ -868,8 +876,29 @@ impl SessionRuntime {
         self
     }
 
+    /// Install the service responsible for this deployment's workflow artifacts.
+    #[must_use]
+    pub fn with_artifacts(mut self, artifacts: Option<Arc<dyn WorkflowArtifacts>>) -> Self {
+        self.artifacts = artifacts;
+        self
+    }
+
+    pub async fn workflow_artifact(
+        &self,
+        task: &str,
+        workflow: &str,
+        request: Value,
+    ) -> Result<Value, String> {
+        self.artifacts
+            .as_ref()
+            .ok_or("artifacts unavailable")?
+            .execute(task, workflow, request)
+            .await
+    }
+
     /// Mint a hands token for every `nanocode` turn, so the brain can lease a
     /// hand for the thread. Without it, turns cannot check out a hand.
+    #[must_use]
     pub fn with_hands_tokens(mut self, mint: bool) -> Self {
         self.hands_tokens = mint;
         self
@@ -2631,10 +2660,10 @@ impl SessionRuntime {
                 traceparent.as_deref(),
             )
             .await?;
-        self.active_brain_requesters
-            .lock()
-            .await
-            .insert(thread_key.clone(), (submitted.request_id.clone(), turn_requester));
+        self.active_brain_requesters.lock().await.insert(
+            thread_key.clone(),
+            (submitted.request_id.clone(), turn_requester),
+        );
         info!(
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_brain_turn_submitted",
@@ -3208,12 +3237,8 @@ impl SessionRuntime {
             let llm_token = self.brain_llm_token(thread_key, session, &request_id, steer_metadata);
             let upstream_token =
                 self.brain_upstream_token(thread_key, session, &request_id, steer_metadata);
-            let hand_upstream_token = self.brain_hand_upstream_token(
-                thread_key,
-                session,
-                &request_id,
-                steer_metadata,
-            );
+            let hand_upstream_token =
+                self.brain_hand_upstream_token(thread_key, session, &request_id, steer_metadata);
             match brain
                 .submit_turn(
                     thread_key,

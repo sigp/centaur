@@ -10,6 +10,23 @@ Run `centaur` or `centaur-session-cli hands --tui`. Use the arrow keys or **j** 
 - `centaur attach` opens the picker. `centaur attach <run-uuid> --hand <hand-id>` pins the original worker.
 - `centaur logs <run-uuid> --follow` follows the latest 32 KiB of background job output observed by the agent. A job can be running between output checks.
 
+### Saved files
+
+In **Hands**, open your run and select **Artifacts**. Files stay available after
+the Hand goes away, until they expire or you delete them. The launcher must
+still belong to the originating channel. Permission to open a shared terminal
+does not grant access to saved files.
+
+```sh
+centaur artifacts <run-uuid>
+centaur artifacts <run-uuid> --download <artifact-uuid> --output ./results.json
+```
+
+The client checks the size and SHA-256 before creating the output and refuses
+to overwrite an existing file. Treat saved files as untrusted agent output.
+
+### Connecting from the browser
+
 The browser link to Rex contains only run and worker IDs. The helper invokes the installed command after confirmation. It accepts neither a hostname nor a shell command from the link. The gateway checks Access identity, Mattermost membership, terminal permissions and the current lease on each connection. Connecting never provisions a worker.
 
 Run `cargo test --locked -p centaur-session-cli` for the client tests. The macOS installer checks the URL parser before registering the app.

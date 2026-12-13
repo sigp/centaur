@@ -23,6 +23,12 @@
     }
     tools[name] = Object.freeze(namespace);
   }
+  if (globalThis.__has_artifacts) {
+    tools.artifacts = Object.freeze(Object.fromEntries(["save", "list", "restore"].map(op => [
+      op, async (args = {}) => JSON.parse(await host.invoke("artifacts." + op, JSON.stringify(args))),
+    ])));
+  }
+  delete globalThis.__has_artifacts;
   if (hasHand) {
     tools.hand = new Proxy(Object.create(null), {
       get(_target, prop) {

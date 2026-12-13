@@ -300,51 +300,93 @@ async fn client_disconnect_kills_only_that_calls_process() {
 
 #[tokio::test]
 async fn materializes_upstream_turn_token_and_thread_key() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = Fixture::start().await;
-    let resp = fixture
-        .client
-        .post(format!("{}/tools/exec_command", fixture.base_url()))
-        .bearer_auth(&fixture.token)
-        .header("x-centaur-turn-token", "jwt.payload.sig")
-        .header("x-centaur-thread", "mattermost:chan1:root1")
-        .json(&json!({"cmd": "echo ok"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    let centaur_dir = fixture.workspace.parent().unwrap().join(".centaur");
-    let token_path = centaur_dir.join("turn-token");
-    let session_path = centaur_dir.join("slipway-session");
-    assert_eq!(
-        std::fs::read_to_string(&token_path).unwrap().trim(),
-        "jwt.payload.sig"
-    );
+    let dir = fixture.workspace.parent().unwrap().join(".centaur");
+    let session_path = dir.join("slipway-session");
+    // The token exists only while the tool runs. Observe its contents and mode
+    // from the command, then verify that cleanup ran before the response.
+    let cmd = "cat ../.centaur/turn-token > observed && ls -l ../.centaur/turn-token > mode";
+    for token in ["jwt.payload.sig", "jwt.payload.sig2"] {
+        let res = fixture
+            .client
+            .post(format!("{}/tools/exec_command", fixture.base_url()))
+            .bearer_auth(&fixture.token)
+            .header("x-centaur-turn-token", token)
+            .header("x-centaur-thread", "mattermost:chan1:root1")
+            .json(&json!({ "cmd": cmd }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            std::fs::read_to_string(fixture.workspace.join("observed"))
+                .unwrap()
+                .trim(),
+            token
+        );
+        assert!(
+            std::fs::read_to_string(fixture.workspace.join("mode"))
+                .unwrap()
+                .starts_with("-rw-------")
+        );
+        assert!(!dir.join("turn-token").exists());
+    }
     assert_eq!(
         std::fs::read_to_string(&session_path).unwrap().trim(),
         "mattermost:chan1:root1"
     );
-    assert_eq!(
-        std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+}
 
-    // A later turn refreshes the token atomically.
-    let resp2 = fixture
+#[tokio::test]
+async fn larger_artifact_path_keeps_normal_cell_limits_and_hand_auth() {
+    let f = Fixture::start().await;
+    let size = 101 * 1024 * 1024;
+    std::fs::File::create(f.workspace.join("large"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let url = |path: &str| format!("{}/{path}?path=large", f.base_url());
+    assert_eq!(
+        f.client
+            .get(url("artifact-file"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        f.client
+            .get(url("files"))
+            .bearer_auth(&f.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    let mut resp = f
         .client
-        .post(format!("{}/tools/exec_command", fixture.base_url()))
-        .bearer_auth(&fixture.token)
-        .header("x-centaur-turn-token", "jwt.payload.sig2")
-        .json(&json!({"cmd": "echo ok2"}))
+        .get(url("artifact-file"))
+        .bearer_auth(&f.token)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp2.status(), 200);
-    assert_eq!(
-        std::fs::read_to_string(&token_path).unwrap().trim(),
-        "jwt.payload.sig2"
+    assert_eq!(resp.status(), 200);
+    let mut total = 0;
+    while let Some(bytes) = resp.chunk().await.unwrap() {
+        total += bytes.len() as u64;
+    }
+    assert_eq!(total, size);
+    assert!(
+        !f.client
+            .get(format!("{}/artifact-file?path=../token", f.base_url()))
+            .bearer_auth(&f.token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
     );
 }
 

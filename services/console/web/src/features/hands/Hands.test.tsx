@@ -21,6 +21,9 @@ const run: Run = {
 const id = "/runs/" + run.run_id;
 function page(runs: Run[], url: string) {
   const fetch = vi.fn(async (path: string) => {
+    if (path.endsWith("/artifacts")) return Response.json([
+      { id: "artifact-id", name: "samples.json", size: 42, sha256: "f".repeat(64), expires: 1900000000 },
+    ]);
     if (path.endsWith("/stop")) return Response.json({ state: "cancelled" });
     return Response.json(
       path === "/api/runs"
@@ -90,6 +93,17 @@ it("shows shared output, both terminals and Stop while crediting the actual star
   for (const name of ["Terminal", "Open in Rex", "Stop"]) {
     expect(screen.getByRole("button", { name })).toBeVisible();
   }
+  expect(screen.queryByRole("button", { name: "Artifacts" })).toBeNull();
+});
+
+it("keeps owner downloads available after the Hand is gone", async () => {
+  const fetch = page([{ ...run, ended: true, state: "completed", hand: null, attachable: false }], id);
+  fireEvent.click(await screen.findByRole("button", { name: "Artifacts" }));
+  expect(await screen.findByText("samples.json")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute(
+    "href", "/api/runs/" + run.run_id + "/artifacts/artifact-id",
+  );
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(["/api/runs", "/api/runs/" + run.run_id + "/artifacts"]);
 });
 
 it("shows a member the thread without fetching job output", async () => {
@@ -103,6 +117,7 @@ it("shows a member the thread without fetching job output", async () => {
 it("lets a channel member choose either terminal without polling output or offering Stop", async () => {
   const fetch = page([{ ...run, owner: false }], id + "#output");
   expect(await screen.findByText("Channel terminal available")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Artifacts" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   expect(intent("#stop", { ...run, owner: false })).toBe("expired");
   fireEvent.click(screen.getByRole("button", { name: "Terminal" }));

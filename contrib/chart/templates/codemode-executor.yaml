@@ -314,6 +314,16 @@ spec:
         - protocol: TCP
           port: 8080
 {{- if .Values.hands.enabled }}
+{{- if and (.Values.apiRs.artifacts | default dict).enabled (eq .Values.apiRs.artifacts.mode "workflow") }}
+    # Only the executor's native host has the signed turn credential.
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.apiRs.port }}
+{{- end }}
     # Cells with an attached hand invoke tools directly on the hand pod.
     - to:
         - podSelector:
