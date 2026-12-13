@@ -130,13 +130,30 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
         .fetch_all(pool).await.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-fn label(value: Option<&str>) -> Option<&str> {
+pub(crate) fn label(value: Option<&str>) -> Option<&str> {
     value.filter(|s| {
         !s.is_empty()
             && s.len() <= 128
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
     })
+}
+
+pub(crate) fn bounded_phase(checkpoint: Option<&Value>) -> Option<&str> {
+    checkpoint?.get("phase")?.as_str().filter(|s| {
+        matches!(
+            *s,
+            "STARTING" | "PROVISIONING" | "CONTINUE" | "WAIT" | "DONE" | "BLOCKED" | "LIMITED"
+        )
+    })
+}
+
+pub(crate) fn bounded_outcome(outcome: Option<&str>) -> Option<&str> {
+    outcome.filter(|s| matches!(*s, "done" | "limited" | "blocked"))
+}
+
+pub(crate) fn bounded_number(checkpoint: Option<&Value>, key: &str) -> Option<i64> {
+    checkpoint?.get(key)?.as_i64().filter(|v| *v >= 0)
 }
 
 impl Observation {
@@ -164,11 +181,7 @@ impl Observation {
     }
 
     fn number(&self, key: &str) -> Option<i64> {
-        self.checkpoint
-            .as_ref()?
-            .get(key)?
-            .as_i64()
-            .filter(|v| *v >= 0)
+        bounded_number(self.checkpoint.as_ref(), key)
     }
 
     fn deadline(&self) -> Option<i64> {
@@ -205,16 +218,8 @@ impl Observation {
 
     fn status(&self, daily_limit: Option<i32>) -> Value {
         let cp = self.checkpoint.as_ref().unwrap_or(&Value::Null);
-        let phase = cp["phase"].as_str().filter(|s| {
-            matches!(
-                *s,
-                "STARTING" | "PROVISIONING" | "CONTINUE" | "WAIT" | "DONE" | "BLOCKED" | "LIMITED"
-            )
-        });
-        let outcome = self
-            .outcome
-            .as_deref()
-            .filter(|s| matches!(*s, "done" | "limited" | "blocked"));
+        let phase = bounded_phase(self.checkpoint.as_ref());
+        let outcome = bounded_outcome(self.outcome.as_deref());
         let end = self.finished.unwrap_or(self.now);
         json!({
             "run_id": self.run_id, "state": self.state, "outcome": outcome,

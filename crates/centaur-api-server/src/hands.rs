@@ -56,6 +56,20 @@ pub struct HandsRuntime {
     verifier: TurnTokenVerifier,
     signer: TurnTokenSigner,
     http: reqwest::Client,
+    tail_http: reqwest::Client,
+}
+
+const MAX_JOB_TAIL_BODY_BYTES: u64 = 220_000;
+const MAX_JOB_TAIL_OUTPUT_BYTES: usize = 32_768;
+
+fn build_tail_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(4))
+        .build()
+        .unwrap_or_default()
 }
 
 impl HandsRuntime {
@@ -75,12 +89,14 @@ impl HandsRuntime {
             .timeout(Duration::from_secs(330))
             .build()
             .unwrap_or_default();
+        let tail_http = build_tail_http();
         Self {
             pool,
             profiles: Default::default(),
             verifier: signer.verifier_for(HANDS_AUDIENCE),
             signer: signer.clone(),
             http,
+            tail_http,
         }
     }
 
@@ -626,7 +642,7 @@ async fn current_lease(
                 principal: &run.principal,
             },
             &run.hand,
-            &run.profile,
+            Some(&run.profile),
         )
         .await?;
     if lease.lease_id != run.lease {
@@ -635,39 +651,94 @@ async fn current_lease(
     Ok((hands, lease))
 }
 
-pub(crate) async fn workflow_output(
-    state: AppState,
-    run: crate::mattermost_workflow::LiveRun,
-) -> Result<Json<Value>, ApiError> {
-    let (_, lease) = current_lease(&state, &run).await?;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|_| ApiError::Internal("client initialization".into()))?
+async fn fetch_job_tail(hands: &HandsRuntime, lease: &HandLease) -> Result<String, ApiError> {
+    fetch_job_tail_with_client(&hands.tail_http, lease).await
+}
+
+async fn fetch_job_tail_with_client(
+    client: &reqwest::Client,
+    lease: &HandLease,
+) -> Result<String, ApiError> {
+    let response = client
         .get(format!("{}/job-tail", lease.url.trim_end_matches('/')))
         .bearer_auth(&lease.token)
         .send()
         .await
         .map_err(|_| ApiError::ServiceUnavailable("Worker unavailable".into()))?;
     if !response.status().is_success()
-        || response.content_length().is_none_or(|size| size > 220_000)
+        || response
+            .content_length()
+            .is_none_or(|size| size > MAX_JOB_TAIL_BODY_BYTES)
     {
         return Err(ApiError::NotFound("Output unavailable".into()));
     }
-    let body: Value = response
-        .json()
+    let bytes = response
+        .bytes()
         .await
+        .map_err(|_| ApiError::ServiceUnavailable("Output unavailable".into()))?;
+    if bytes.len() as u64 > MAX_JOB_TAIL_BODY_BYTES {
+        return Err(ApiError::NotFound("Output unavailable".into()));
+    }
+    let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::ServiceUnavailable("Output unavailable".into()))?;
     let output = body["output"]
         .as_str()
-        .filter(|s| s.len() <= 32768)
+        .filter(|s| s.len() <= MAX_JOB_TAIL_OUTPUT_BYTES)
         .ok_or_else(|| ApiError::ServiceUnavailable("Output unavailable".into()))?;
+    Ok(output.to_owned())
+}
+
+/// Read the bounded `/job-tail` ring buffer of a pinned, already-leased Hand
+/// without provisioning a Hand, renewing its lease, consuming `job_wait`
+/// output, or calling a model.
+pub(crate) async fn read_existing_hand_output(
+    state: &AppState,
+    thread_key: &str,
+    principal: &str,
+    hand_id: &str,
+    lease_id: &str,
+    profile: Option<&str>,
+) -> Result<String, ApiError> {
+    let hands = hands(state)?;
+    if let Some(profile_name) = profile {
+        hands
+            .authorize_profile(state, profile_name, principal)
+            .await?;
+    }
+    let lease = hands
+        .pool
+        .existing(
+            LeaseRequest {
+                thread_key,
+                principal,
+            },
+            hand_id,
+            profile,
+        )
+        .await?;
+    if lease.lease_id != lease_id {
+        return Err(ApiError::NotFound("Workflow lease changed".into()));
+    }
+    fetch_job_tail(&hands, &lease).await
+}
+
+pub(crate) async fn workflow_output(
+    state: AppState,
+    run: crate::mattermost_workflow::LiveRun,
+) -> Result<Json<Value>, ApiError> {
+    let output = read_existing_hand_output(
+        &state,
+        &run.thread,
+        &run.principal,
+        &run.hand,
+        &run.lease,
+        Some(&run.profile),
+    )
+    .await?;
     if !run.current().await {
         return Err(ApiError::NotFound("Workflow ended".into()));
     }
-    Ok(Json(json!({"output":output})))
+    Ok(Json(json!({"output": output})))
 }
 
 /// Unlike a Slipway session this shell cannot issue a fresh turn credential
@@ -880,4 +951,103 @@ fn hands(state: &AppState) -> Result<HandsRuntime, ApiError> {
     state
         .hands()
         .ok_or_else(|| ApiError::ServiceUnavailable("api-rs is still starting".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
+
+    fn test_lease(url: String) -> HandLease {
+        HandLease {
+            lease_id: "hls_test".to_owned(),
+            hand_id: "hnd_test".to_owned(),
+            principal: "prn_test".to_owned(),
+            url,
+            token: "hand-secret".to_owned(),
+            expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_job_tail_enforces_auth_size_limits_and_no_redirects() {
+        let mode = Arc::new(std::sync::Mutex::new("ok".to_owned()));
+        let app = Router::new().route(
+            "/job-tail",
+            get({
+                let mode = Arc::clone(&mode);
+                move |headers: HeaderMap| {
+                    let mode = Arc::clone(&mode);
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok());
+                        if auth != Some("Bearer hand-secret") {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let current = mode.lock().unwrap().clone();
+                        match current.as_str() {
+                            "ok" => Json(json!({ "output": "hello world\n" })).into_response(),
+                            "max_output" => {
+                                Json(json!({ "output": "a".repeat(MAX_JOB_TAIL_OUTPUT_BYTES) }))
+                                    .into_response()
+                            }
+                            "over_output" => Json(json!({
+                                "output": "a".repeat(MAX_JOB_TAIL_OUTPUT_BYTES + 1)
+                            }))
+                            .into_response(),
+                            "over_body" => Json(json!({
+                                "output": "ok",
+                                "pad": "x".repeat(MAX_JOB_TAIL_BODY_BYTES as usize + 10)
+                            }))
+                            .into_response(),
+                            "redirect" => {
+                                (StatusCode::FOUND, [(header::LOCATION, "/other")]).into_response()
+                            }
+                            _ => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = build_tail_http();
+        let lease = test_lease(url);
+
+        assert_eq!(
+            fetch_job_tail_with_client(&client, &lease).await.unwrap(),
+            "hello world\n"
+        );
+
+        *mode.lock().unwrap() = "max_output".to_owned();
+        assert_eq!(
+            fetch_job_tail_with_client(&client, &lease)
+                .await
+                .unwrap()
+                .len(),
+            MAX_JOB_TAIL_OUTPUT_BYTES
+        );
+
+        *mode.lock().unwrap() = "over_output".to_owned();
+        assert!(matches!(
+            fetch_job_tail_with_client(&client, &lease).await,
+            Err(ApiError::ServiceUnavailable(_))
+        ));
+
+        *mode.lock().unwrap() = "over_body".to_owned();
+        assert!(matches!(
+            fetch_job_tail_with_client(&client, &lease).await,
+            Err(ApiError::NotFound(_))
+        ));
+
+        *mode.lock().unwrap() = "redirect".to_owned();
+        assert!(matches!(
+            fetch_job_tail_with_client(&client, &lease).await,
+            Err(ApiError::NotFound(_))
+        ));
+
+        server.abort();
+    }
 }

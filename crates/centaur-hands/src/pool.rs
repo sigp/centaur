@@ -527,12 +527,14 @@ impl HandPool {
     }
 
     /// Resolve a pinned lease without provisioning, rebinding, or extending it.
-    /// In particular an observer must never fall back to the warm pool.
+    /// Matches either a named-profile Hand (`Some(name)`) or a standard
+    /// warm-pool Hand (`None`), never substituting one for the other or
+    /// acquiring a new Hand.
     pub async fn existing(
         &self,
         request: LeaseRequest<'_>,
         id: &str,
-        profile: &str,
+        profile: Option<&str>,
     ) -> HandsResult<HandLease> {
         let hand = self
             .store
@@ -540,12 +542,16 @@ impl HandPool {
             .await?
             .ok_or(HandsError::NotFound)?;
         let now = OffsetDateTime::now_utc();
+        let deadline_ok = match profile {
+            Some(_) => hand.deadline.is_some_and(|end| end > now),
+            None => hand.deadline.is_none_or(|end| end > now),
+        };
         if hand.id != id
             || hand.state != "leased"
             || !hand.belongs_to(request.thread_key, request.principal)
-            || hand.profile.as_deref() != Some(profile)
+            || hand.profile.as_deref() != profile
             || !hand.lease_expires_at.is_some_and(|end| end > now)
-            || !hand.deadline.is_some_and(|end| end > now)
+            || !deadline_ok
         {
             return Err(HandsError::NotFound);
         }
@@ -1060,15 +1066,19 @@ mod tests {
         ));
         pool.replenish_once().await.unwrap();
         let lease = pool.lease_profile(req(), "perf", &spec).await.unwrap();
-        let existing = pool.existing(req(), &lease.hand_id, "perf").await.unwrap();
+        let existing = pool
+            .existing(req(), &lease.hand_id, Some("perf"))
+            .await
+            .unwrap();
         assert_eq!(existing.lease_id, lease.lease_id);
         assert_eq!(existing.expires_at, lease.expires_at);
-        assert!(pool.existing(req(), "missing", "perf").await.is_err());
+        assert!(pool.existing(req(), "missing", Some("perf")).await.is_err());
         assert!(
-            pool.existing(req(), &lease.hand_id, "mismatch")
+            pool.existing(req(), &lease.hand_id, Some("mismatch"))
                 .await
                 .is_err()
         );
+        assert!(pool.existing(req(), &lease.hand_id, None).await.is_err());
         assert_eq!(
             pool.lease_profile(req(), "perf", &spec)
                 .await
@@ -1083,6 +1093,71 @@ mod tests {
                 .hand_id,
             lease.hand_id
         );
+    }
+
+    #[tokio::test]
+    async fn existing_resolves_standard_warm_pool_hand_strictly_without_extending() {
+        let pool = pool(FakeStore::with_ready(1), FakeInfra::default(), 10);
+        let req = || request("thread:std", "prn_app");
+        let lease = pool.lease(req()).await.expect("standard lease");
+        {
+            let mut hands = pool.store_hands();
+            let hand = hands
+                .iter_mut()
+                .find(|hand| hand.id == lease.hand_id)
+                .expect("leased row");
+            assert!(hand.profile.is_none());
+            assert!(hand.deadline.is_none());
+            hand.lease_expires_at = Some(OffsetDateTime::now_utc() + time::Duration::seconds(30));
+        }
+        let expected_expiry = pool
+            .store_hands()
+            .iter()
+            .find(|hand| hand.id == lease.hand_id)
+            .and_then(|hand| hand.lease_expires_at)
+            .expect("expiry");
+
+        let existing = pool
+            .existing(req(), &lease.hand_id, None)
+            .await
+            .expect("existing standard hand");
+        assert_eq!(existing.lease_id, lease.lease_id);
+        assert_eq!(existing.hand_id, lease.hand_id);
+        assert_eq!(existing.expires_at, expected_expiry);
+
+        assert!(matches!(
+            pool.existing(req(), &lease.hand_id, Some("perf")).await,
+            Err(HandsError::NotFound)
+        ));
+        assert!(matches!(
+            pool.existing(request("thread:std", "prn_other"), &lease.hand_id, None)
+                .await,
+            Err(HandsError::NotFound)
+        ));
+        assert!(matches!(
+            pool.existing(request("thread:other", "prn_app"), &lease.hand_id, None)
+                .await,
+            Err(HandsError::NotFound)
+        ));
+        assert!(matches!(
+            pool.existing(req(), "hnd_wrong", None).await,
+            Err(HandsError::NotFound)
+        ));
+
+        {
+            let mut hands = pool.store_hands();
+            let hand = hands
+                .iter_mut()
+                .find(|hand| hand.id == lease.hand_id)
+                .expect("leased row");
+            hand.lease_expires_at = Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
+        }
+        assert!(matches!(
+            pool.existing(req(), &lease.hand_id, None).await,
+            Err(HandsError::NotFound)
+        ));
+        assert!(pool.infra_created().is_empty());
+        assert!(pool.infra_deleted().is_empty());
     }
 
     #[tokio::test]

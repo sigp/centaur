@@ -280,7 +280,7 @@ impl Service {
                     principal: &principal,
                 },
                 &id,
-                &profile,
+                Some(&profile),
             )
             .await?;
         if lease.lease_id != lease_id {
