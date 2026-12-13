@@ -1,6 +1,38 @@
 use super::{Gateway, Target};
 use eyre::Result;
 
+fn build_pty_ws_url(bare_origin: &str, runs_base_path: &str, t: &Target) -> Result<url::Url> {
+    let mut url = url::Url::parse(bare_origin)?;
+    url.set_scheme("wss")
+        .map_err(|_| eyre::eyre!("Invalid workflow origin"))?;
+    url.set_path(&format!("{runs_base_path}/{}/pty/{}", t.run, t.hand));
+    Ok(url)
+}
+
+fn parse_server_control_frame(text: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    match value.get("type")?.as_str()? {
+        "error" => {
+            let sanitized = value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map(super::safe)
+                .unwrap_or_default();
+            let trimmed = sanitized.trim();
+            if trimmed.is_empty() {
+                Some("Session error.".to_owned())
+            } else {
+                Some(format!("Error: {trimmed}"))
+            }
+        }
+        "exit" => {
+            let code = value.get("code")?.as_i64()?;
+            Some(format!("Shell exited (code {code})."))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(not(unix))]
 pub(super) async fn interact(gateway: &Gateway, t: &Target) -> Result<()> {
     eyre::bail!(
@@ -37,10 +69,7 @@ pub(super) async fn interact(gateway: &Gateway, t: &Target) -> Result<()> {
         }
     }
 
-    let mut url = url::Url::parse(&gateway.origin)?;
-    url.set_scheme("wss")
-        .map_err(|_| eyre::eyre!("Invalid workflow origin"))?;
-    url.set_path(&format!("/api/runs/{}/pty/{}", t.run, t.hand));
+    let url = build_pty_ws_url(&gateway.origin, &gateway.runs_base_path, t)?;
     let mut request = url.as_str().into_client_request()?;
     request
         .headers_mut()
@@ -77,6 +106,7 @@ pub(super) async fn interact(gateway: &Gateway, t: &Target) -> Result<()> {
         ))
     };
     socket.send(dimensions()?).await?;
+    let mut notice: Option<String> = None;
     loop {
         tokio::select! {
             _ = term.recv() => break,
@@ -86,20 +116,30 @@ pub(super) async fn interact(gateway: &Gateway, t: &Target) -> Result<()> {
                 Some(bytes) => socket.send(Message::binary(bytes?)).await?,
                 None => break,
             },
-            next = socket.next() => match next.transpose()? {
-                Some(Message::Binary(bytes)) => {
+            next = socket.next() => match next {
+                Some(Ok(Message::Binary(bytes))) => {
                     stdout.write_all(&bytes)?;
                     stdout.flush()?;
                 }
-                Some(Message::Ping(_)) => socket.flush().await?,
-                Some(Message::Close(_)) | None => break,
-                _ => {}
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(msg) = parse_server_control_frame(&text) {
+                        notice = Some(msg);
+                    }
+                }
+                Some(Ok(Message::Ping(_))) => socket.flush().await?,
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(_)) if notice.is_some() => break,
+                Some(Err(err)) => return Err(err.into()),
+                Some(Ok(_)) => {}
             },
         }
     }
     drop(input);
     drop(restore);
     let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
+    if let Some(msg) = notice {
+        eprintln!("{msg}");
+    }
     Ok(())
 }
 
@@ -166,6 +206,66 @@ impl Drop for Input {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod control_frame_tests {
+    use super::{build_pty_ws_url, parse_server_control_frame};
+    use crate::hands::Target;
+    use uuid::Uuid;
+
+    #[test]
+    fn builds_pty_ws_url_for_default_and_prefixed_gateways() {
+        let target = Target {
+            run: Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
+            hand: "hnd_0123456789ab".into(),
+        };
+        let default_url =
+            build_pty_ws_url("https://hands.example.org", "/api/runs", &target).unwrap();
+        assert_eq!(
+            default_url.as_str(),
+            "wss://hands.example.org/api/runs/123e4567-e89b-12d3-a456-426614174000/pty/hnd_0123456789ab"
+        );
+
+        let prefixed_url =
+            build_pty_ws_url("https://app.example.org:8443", "/api/hands/runs", &target).unwrap();
+        assert_eq!(
+            prefixed_url.as_str(),
+            "wss://app.example.org:8443/api/hands/runs/123e4567-e89b-12d3-a456-426614174000/pty/hnd_0123456789ab"
+        );
+    }
+
+    #[test]
+    fn parses_and_sanitizes_server_error_and_exit_frames() {
+        assert_eq!(
+            parse_server_control_frame(r#"{"type":"error","message":"Workflow run stopped"}"#),
+            Some("Error: Workflow run stopped".into())
+        );
+        assert_eq!(
+            parse_server_control_frame(
+                "{\"type\":\"error\",\"message\":\"bad\\u001b[2J\\u202emsg\\u0007\"}"
+            ),
+            Some("Error: bad[2Jmsg".into())
+        );
+        assert_eq!(
+            parse_server_control_frame(r#"{"type":"error","message":""}"#),
+            Some("Session error.".into())
+        );
+        assert_eq!(
+            parse_server_control_frame(r#"{"type":"exit","code":0}"#),
+            Some("Shell exited (code 0).".into())
+        );
+        assert_eq!(
+            parse_server_control_frame(r#"{"type":"exit","code":137}"#),
+            Some("Shell exited (code 137).".into())
+        );
+        assert_eq!(parse_server_control_frame(r#"{"type":"exit"}"#), None);
+        assert_eq!(
+            parse_server_control_frame(r#"{"type":"resize","cols":80,"rows":24}"#),
+            None
+        );
+        assert_eq!(parse_server_control_frame("not json"), None);
     }
 }
 

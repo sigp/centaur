@@ -16,6 +16,7 @@ mod slack_external_teams;
 mod slack_proxy;
 mod tool_discovery;
 pub mod types;
+mod workflow_hand;
 mod workflow_worker;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
@@ -162,6 +163,15 @@ mod tests {
             labels: Default::default(),
             sandbox_observability_enabled: true,
         }
+    }
+
+    pub(crate) async fn ensure_test_migrations(pool: &PgPool) {
+        static MIGRATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = MIGRATION_LOCK.lock().await;
+        PgSessionStore::new(pool.clone())
+            .run_migrations(centaur_session_sqlx::TextSearchBackend::Postgres)
+            .await
+            .unwrap();
     }
 
     pub(crate) fn test_router_with_pool(pool: PgPool, auth: ApiAuthConfig) -> axum::Router {
@@ -742,6 +752,188 @@ mod tests {
                 .oneshot(
                     Request::builder()
                         .uri(bad_uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{bad_uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_worker_pty_route_requires_admin_and_workflows_write_and_validates_query() {
+        use crate::auth::{CallerClass, Capability};
+
+        let run_id = "00000000-0000-0000-0000-000000000001";
+        let pty_uri = format!(
+            "/api/workflows/runs/{run_id}/pty?hand=hnd_1&thread_key=app%3Arun%3A1&principal=prn_worker&requester=op-1&cols=120&rows=40&cwd=%2Fwork"
+        );
+        let auth = test_auth()
+            .with_test_caller(
+                "admin-readonly",
+                CallerClass::Admin,
+                "admin-no-write-key",
+                [Capability::WorkflowsRead],
+            )
+            .with_test_caller(
+                "console-writer",
+                CallerClass::Console,
+                "console-write-key",
+                [Capability::WorkflowsWrite],
+            )
+            .with_test_caller(
+                "ingress-writer",
+                CallerClass::Ingress,
+                "ingress-write-key",
+                [Capability::WorkflowsWrite],
+            )
+            .with_test_caller(
+                "principal-writer",
+                CallerClass::Principal,
+                "principal-write-key",
+                [Capability::WorkflowsWrite],
+            );
+
+        // Anonymous request rejected with 401 before handler.
+        let anon = build_router_with_app_state(AppState::unready(auth.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri(&pty_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin without WorkflowsWrite is rejected by GuardedRoutes with 403.
+        let admin_no_write = build_router_with_app_state(AppState::unready(auth.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri(&pty_uri)
+                    .header(header::AUTHORIZATION, "Bearer admin-no-write-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_no_write.status(), StatusCode::FORBIDDEN);
+
+        // Non-admin caller classes (Console, Ingress, Principal) are rejected
+        // with 403 even when holding Capability::WorkflowsWrite.
+        for key in [
+            "console-write-key",
+            "ingress-write-key",
+            "principal-write-key",
+        ] {
+            let reply = build_router_with_app_state(AppState::unready(auth.clone()))
+                .oneshot(
+                    Request::builder()
+                        .uri(&pty_uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{key}");
+        }
+
+        // API client OAuth tokens and legacy principal JWTs are rejected.
+        let api_client_token = test_auth()
+            .mint_api_client_token(
+                "client_1",
+                "fp_1",
+                &["sessions:read".to_owned(), "sessions:write".to_owned()],
+                1_700_000_000,
+            )
+            .unwrap();
+        let api_client = build_router_with_app_state(AppState::unready(auth.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri(&pty_uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {api_client_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                api_client.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "api client: {}",
+            api_client.status()
+        );
+
+        let principal_jwt = build_router_with_app_state(AppState::unready(auth.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri(&pty_uri)
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {}", principal_token("prn_sandbox")),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(principal_jwt.status(), StatusCode::UNAUTHORIZED);
+
+        // Mattermost ingress (which holds WorkflowsWrite) is also rejected with 403.
+        let mm = build_router_with_app_state(AppState::unready(test_auth_with_mattermost()))
+            .oneshot(
+                Request::builder()
+                    .uri(&pty_uri)
+                    .header(header::AUTHORIZATION, "Bearer test-mattermostbot-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mm.status(), StatusCode::FORBIDDEN);
+
+        // Admin with WorkflowsWrite passes auth + validation and reaches unready state (503).
+        let admin_ok = build_router_with_app_state(AppState::unready(auth.clone()))
+            .oneshot(
+                Request::builder()
+                    .uri(&pty_uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_ok.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Invalid UUID, bad hand, bad cwd (control chars / too long), missing fields,
+        // and unknown fields are rejected with 400.
+        let long_cwd = format!("%2F{}", "a".repeat(512));
+        for bad_uri in [
+            "/api/workflows/runs/not-a-uuid/pty?hand=hnd_1&thread_key=app%3A1&principal=prn_1"
+                .to_owned(),
+            format!("/api/workflows/runs/{run_id}/pty?thread_key=app%3A1&principal=prn_1"),
+            format!(
+                "/api/workflows/runs/{run_id}/pty?hand=..%2Fbad&thread_key=app%3A1&principal=prn_1"
+            ),
+            format!(
+                "/api/workflows/runs/{run_id}/pty?hand=hnd_1&thread_key=app%3A1&principal=prn_1&cwd=%2Fwork%0aevil"
+            ),
+            format!(
+                "/api/workflows/runs/{run_id}/pty?hand=hnd_1&thread_key=app%3A1&principal=prn_1&cwd={long_cwd}"
+            ),
+            format!(
+                "/api/workflows/runs/{run_id}/pty?hand=hnd_1&thread_key=app%3A1&principal=prn_1&unknown=1"
+            ),
+        ] {
+            let reply = build_router_with_app_state(AppState::unready(auth.clone()))
+                .oneshot(
+                    Request::builder()
+                        .uri(&bad_uri)
                         .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
                         .body(Body::empty())
                         .unwrap(),
