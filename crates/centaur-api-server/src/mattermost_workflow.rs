@@ -61,6 +61,7 @@ impl Command {
 struct Observation {
     root_id: String,
     author: String,
+    channel_terminal: bool,
     run_id: String,
     state: String,
     outcome: Option<String>,
@@ -86,6 +87,7 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
     sqlx::query_as::<_, Observation>(r#"
         SELECT t.params #>> '{input,mattermost,root_id}' AS root_id,
                t.params #>> '{input,mattermost,user_id}' AS author,
+               coalesce(t.params #>> '{input,mattermost,terminal_access}' = 'channel', false) AS channel_terminal,
                r.run_id::text AS run_id, t.state,
                t.completed_payload #>> '{output,status}' AS outcome,
                extract(epoch FROM now())::bigint AS now,
@@ -134,6 +136,13 @@ fn label(value: Option<&str>) -> Option<&str> {
 }
 
 impl Observation {
+    // The ingress verifies current membership. Sharing must also have been
+    // enabled at launch, so a policy change cannot expose an existing worker.
+    fn permits(&self, cmd: &Command, access: HandAccess) -> bool {
+        cmd.user_id.as_ref() == Some(&self.author)
+            || (access == HandAccess::Terminal && self.channel_terminal)
+    }
+
     fn attachable(&self) -> bool {
         matches!(self.state.as_str(), "running" | "sleeping" | "pending")
             && self.hand_state.as_deref() == Some("leased")
@@ -259,7 +268,7 @@ pub(crate) async fn command(
                     .as_deref()
                     .and_then(|p| state.hands()?.profile_daily_limit(p));
                 json!({"root_id":r.root_id,"author":r.author,"started":r.started,
-                    "attachable":r.attachable(),"status":r.status(limit)})
+                    "attachable":r.attachable(),"channel_terminal":r.channel_terminal,"status":r.status(limit)})
             })
             .collect();
         return Ok(Json(json!({"runs":runs})));
@@ -304,6 +313,12 @@ pub(crate) struct Attach {
     hand: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum HandAccess {
+    Terminal,
+    Output,
+}
+
 pub(crate) struct LiveRun {
     pool: PgPool,
     cmd: Command,
@@ -312,11 +327,16 @@ pub(crate) struct LiveRun {
     pub(crate) principal: String,
     pub(crate) thread: String,
     pub(crate) profile: String,
-    pub(crate) author: String,
+    author: String,
+    access: HandAccess,
 }
 
 impl LiveRun {
-    async fn resolve(pool: PgPool, req: Attach) -> Result<Self, ApiError> {
+    pub(crate) fn requester(&self) -> Option<&str> {
+        self.cmd.user_id.as_deref()
+    }
+
+    async fn resolve(pool: PgPool, req: Attach, access: HandAccess) -> Result<Self, ApiError> {
         let cmd = Command {
             action: Action::Status,
             workflow_name: req.workflow_name,
@@ -327,10 +347,8 @@ impl LiveRun {
         };
         cmd.validate()?;
         let row = one(&pool, &cmd).await?;
-        if Some(&row.author) != cmd.user_id.as_ref() {
-            return Err(ApiError::Forbidden(
-                "Only the workflow starter can connect".into(),
-            ));
+        if !row.permits(&cmd, access) {
+            return Err(ApiError::Forbidden("Workflow access denied".into()));
         }
         if !row.attachable() || row.hand.as_ref() != Some(&req.hand) {
             return Err(ApiError::NotFound("Original worker unavailable".into()));
@@ -345,12 +363,14 @@ impl LiveRun {
             principal: row.principal.ok_or_else(missing)?,
             profile: row.profile.ok_or_else(missing)?,
             author: row.author,
+            access,
         })
     }
 
     pub(crate) async fn current(&self) -> bool {
         one(&self.pool, &self.cmd).await.is_ok_and(|row| {
-            row.attachable()
+            row.permits(&self.cmd, self.access)
+                && row.attachable()
                 && row.hand.as_ref() == Some(&self.hand)
                 && row.lease_id.as_ref() == Some(&self.lease)
                 && row.author == self.author
@@ -369,7 +389,7 @@ pub(crate) async fn output(
     if !is_bot(&caller) {
         return Err(ApiError::Forbidden("Mattermost ingress required".into()));
     }
-    let run = LiveRun::resolve(state.pool()?, req).await?;
+    let run = LiveRun::resolve(state.pool()?, req, HandAccess::Output).await?;
     crate::hands::workflow_output(state, run).await
 }
 
@@ -382,7 +402,7 @@ pub(crate) async fn attach(
     if !is_bot(&caller) {
         return Err(ApiError::Forbidden("Mattermost ingress required".into()));
     }
-    let run = LiveRun::resolve(state.pool()?, req).await?;
+    let run = LiveRun::resolve(state.pool()?, req, HandAccess::Terminal).await?;
     crate::hands::watch_workflow(state, run, ws).await
 }
 
@@ -447,28 +467,86 @@ mod tests {
             hand: id,
         };
         assert!(
-            LiveRun::resolve(pool.clone(), request(author.clone(), hand.clone()))
-                .await
-                .is_err()
+            LiveRun::resolve(
+                pool.clone(),
+                request(author.clone(), hand.clone()),
+                HandAccess::Terminal
+            )
+            .await
+            .is_err()
         );
         sqlx::query("UPDATE hand_boxes SET principal='prn_test',lease_id=$2,deadline=now()+interval '1 hour',profile='test-profile' WHERE id=$1")
             .bind(&hand).bind(format!("lease-{root}")).execute(&pool).await.unwrap();
         assert!(matches!(
-            LiveRun::resolve(pool.clone(), request("b".repeat(26), hand.clone())).await,
+            LiveRun::resolve(
+                pool.clone(),
+                request("b".repeat(26), hand.clone()),
+                HandAccess::Terminal
+            )
+            .await,
             Err(ApiError::Forbidden(_))
         ));
         assert!(
-            LiveRun::resolve(pool.clone(), request(author.clone(), "replacement".into()))
+            LiveRun::resolve(
+                pool.clone(),
+                request(author.clone(), "replacement".into()),
+                HandAccess::Terminal
+            )
+            .await
+            .is_err()
+        );
+        let live = LiveRun::resolve(
+            pool.clone(),
+            request(author.clone(), hand.clone()),
+            HandAccess::Terminal,
+        )
+        .await
+        .unwrap();
+        assert!(live.current().await);
+        let member = "b".repeat(26);
+        sqlx::query("UPDATE absurd.t_centaur_workflows SET params=jsonb_set(params, '{input,mattermost,terminal_access}', to_jsonb('channel'::text)) WHERE task_id=$1::text::uuid")
+            .bind(&task).execute(&pool).await.unwrap();
+        let shared = LiveRun::resolve(
+            pool.clone(),
+            request(member.clone(), hand.clone()),
+            HandAccess::Terminal,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shared.requester(), Some(member.as_str()));
+        assert!(shared.current().await);
+        assert!(matches!(
+            LiveRun::resolve(
+                pool.clone(),
+                request(member.clone(), hand.clone()),
+                HandAccess::Output
+            )
+            .await,
+            Err(ApiError::Forbidden(_))
+        ));
+        assert!(
+            LiveRun::resolve(
+                pool.clone(),
+                request(author.clone(), hand.clone()),
+                HandAccess::Output
+            )
+            .await
+            .is_ok()
+        );
+        let mut other_channel = request(member.clone(), hand.clone());
+        other_channel.channel_id = "d".repeat(26);
+        assert!(
+            LiveRun::resolve(pool.clone(), other_channel, HandAccess::Terminal)
                 .await
                 .is_err()
         );
-        let live = LiveRun::resolve(pool.clone(), request(author.clone(), hand.clone()))
-            .await
-            .unwrap();
-        assert!(live.current().await);
-        let mut stale = request(author.clone(), hand.clone());
+        let mut stale = request(member, hand.clone());
         stale.run_id = "stale".into();
-        assert!(LiveRun::resolve(pool.clone(), stale).await.is_err());
+        assert!(
+            LiveRun::resolve(pool.clone(), stale, HandAccess::Terminal)
+                .await
+                .is_err()
+        );
         let list = Command {
             action: Action::Runs,
             workflow_name: cmd.workflow_name.clone(),
@@ -521,6 +599,7 @@ mod tests {
         let mut cancelled = one(&pool, &cmd).await.unwrap();
         assert!(cancelled.terminal());
         assert!(!live.current().await);
+        assert!(!shared.current().await);
         assert_eq!(cancelled.state, "cancelled");
         assert_eq!(cancelled.attention(), None);
         cancelled.now += 301;

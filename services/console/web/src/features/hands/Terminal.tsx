@@ -45,7 +45,7 @@ export default function Terminal({ id, hand }: { id: string; hand: string }) {
     };
     ws.onclose = () => {
       term.options.disableStdin = true;
-      setStatus("Shell closed. Return to output to reconnect.");
+      setStatus("Shell closed. Select Detach to return to the workspace.");
     };
     const close = () => ws.close();
     window.addEventListener("pagehide", close);

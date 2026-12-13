@@ -100,22 +100,33 @@ export function intent(hash: string, run: Run): Action | "expired" | null {
 }
 
 function Summary({ run, thread }: { run: Run; thread: string }) {
+  const shared = !run.owner && liveHand(run) !== null;
   const description = run.ended
     ? "Review the final update and results in the original Mattermost thread."
-    : !run.owner
-      ? "You can follow this run. Only the person who started it can see output, open a shell or stop the workflow."
-      : "Output and the terminal will be available while the original Hand is leased.";
+    : shared
+      ? "Open a terminal here or in Rex. Your shell shares files and processes with the agent. Only the starter can use Job output or Stop."
+      : !run.owner
+        ? "Follow progress in the thread. There’s no terminal available to you on this run."
+        : "Output and the terminal will be available while the original Hand is leased.";
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-muted/20 p-8 text-center">
       {run.ended ? (
         <MessageSquare className="size-6 text-muted-foreground" />
+      ) : shared ? (
+        <SquareTerminal className="size-6 text-muted-foreground" />
       ) : !run.owner ? (
         <LockKeyhole className="size-6 text-muted-foreground" />
       ) : (
         <Cpu className="size-6 text-muted-foreground" />
       )}
       <h2 className="text-lg font-semibold first-letter:uppercase">
-        {run.ended ? `Run ${run.state}` : !run.owner ? "Channel view" : stage(run)}
+        {run.ended
+          ? `Run ${run.state}`
+          : shared
+            ? "Channel terminal available"
+            : !run.owner
+              ? "Channel view"
+              : stage(run)}
       </h2>
       <p className="max-w-sm text-sm leading-6 text-muted-foreground">{description}</p>
       <Button asChild variant="outline" className="mt-2">
@@ -275,7 +286,7 @@ export function Workspace({ run, site, refresh }: { run: Run; site: string; refr
             </div>
           )}
         </div>
-        {!hand ? (
+        {!hand || (!run.owner && !connected) ? (
           <Summary run={run} thread={thread} />
         ) : (
           <>

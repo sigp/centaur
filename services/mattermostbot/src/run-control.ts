@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { StateAdapter } from "chat";
 import type { MattermostbotOptions } from "./types";
+import { isMattermostTeamRecordAllowed } from "./mattermost-allowlist";
 import { workflowStatusText } from "./workflow-commands";
 
 export type Rule = NonNullable<MattermostbotOptions["workflowCommands"]>[number];
@@ -9,6 +10,7 @@ export interface Run {
   root_id: string;
   started: number;
   attachable: boolean;
+  channel_terminal?: boolean;
   status: { run_id: string; state: string; hand?: string; [key: string]: unknown };
 }
 export interface Config {
@@ -111,6 +113,29 @@ export async function isMember(o: MattermostbotOptions, rule: Rule, id: string) 
   }
 }
 
+// Read the live channel, bypassing the chat adapter's metadata cache. A
+// channel made public or archived must lose shared shell access promptly.
+export async function privateChannel(o: MattermostbotOptions, rule: Rule) {
+  if (rule.channel_terminal !== true) return false;
+  const channel = await mm<{ id: string; team_id: string; type: string; delete_at: number }>(
+    o, "channels/" + rule.channel,
+  );
+  return channel.id === rule.channel && channel.type === "P" && channel.delete_at === 0 &&
+    (await isMattermostTeamRecordAllowed(channel, o));
+}
+
+export function workflowInput(rule: Rule, goal: string, user: string, root: string) {
+  return {
+    goal,
+    mattermost: {
+      channel_id: rule.channel,
+      user_id: user,
+      root_id: root,
+      ...(rule.channel_terminal === true ? { terminal_access: "channel" } : {}),
+    },
+  };
+}
+
 export async function identity(o: MattermostbotOptions, email: string): Promise<string> {
   const user = await mm<{
     id: string;
@@ -158,6 +183,7 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
       ?.split("\n")
       .filter((s) => !s.includes("starter can reply"))
       .join("\n") ?? "Starting workflow…";
+  const shared = rule.channel_terminal === true && (!run || run.channel_terminal === true);
   const hand = run?.status.hand;
   const links = [`[Open run](${url})`];
   if (run?.attachable && hand && handId.test(hand)) {
@@ -191,7 +217,9 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
       attachments: [
         {
           fallback: `${rule.workflow} · ${state}`,
-          text: activity,
+          text: shared && !done
+            ? activity + "\nChannel members can open a shell while this channel is private. Only the starter can use Job output or Stop."
+            : activity,
           color: state === "failed" ? "#cc4a43" : done ? "#67728a" : "#087c70",
           actions,
         },

@@ -30,14 +30,18 @@ const conf = {
   audience: "test",
   callbacks: "http://bot:3001",
 };
-function fixture() {
+function fixture(shared = false) {
   const calls: string[] = [];
+  const channel = { id: rule.channel, type: "P", team_id: "team", delete_at: 0 };
+  const member = { active: true };
+  const row = { ...run, channel_terminal: shared };
   const options = {
     baseUrl: "https://chat.example.org",
     botToken: "dummy",
     apiKey: "sample",
     apiUrl: "http://internal",
-    workflowCommands: [rule],
+    workflowCommands: [{ ...rule, channel_terminal: shared }],
+    teamAllowlist: ["team"],
     runControl: conf,
     userName: "helper",
     fetch: async (input: URL, init: RequestInit) => {
@@ -45,7 +49,7 @@ function fixture() {
       if (url.pathname.endsWith("/command")) {
         const cmd = JSON.parse(String(init.body));
         calls.push(cmd.action);
-        if (cmd.action === "runs") return Response.json({ runs: [run] });
+        if (cmd.action === "runs") return Response.json({ runs: [row] });
         expect(cmd.expected_run).toBe(id);
         return Response.json({ ...run.status, state: cmd.action === "stop" ? "cancelled" : "running" });
       }
@@ -71,12 +75,15 @@ function fixture() {
           email_verified: email !== "invalid@example.org",
         });
       }
-      if (url.pathname.includes("/members/"))
+      if (url.pathname.endsWith("/channels/" + rule.channel)) return Response.json(channel);
+      if (url.pathname.includes("/members/")) {
+        if (!member.active) return new Response(null, { status: 404 });
         return Response.json({ channel_id: rule.channel, user_id: url.pathname.split("/").pop() });
+      }
       throw Error("unexpected path");
     },
   } as unknown as MattermostbotOptions;
-  return { options, calls };
+  return { options, calls, channel, member, row };
 }
 test("binding requires a verified active identity and strict origins", async () => {
   expect(configFromEnv({})).toBeUndefined();
@@ -132,13 +139,50 @@ test("workflow listener checks owner, origin, explicit confirmation and Hand ID"
     server.stop(true);
   }
 });
-test("interactive connection forwards bytes and closes only its own shell", async () => {
-  const { options } = fixture();
+test("only currently enabled private channel runs allow members to attach, never stop or read output", async () => {
+  const { options, channel, member, row, calls } = fixture(true);
+  const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
+  const request = (path = "") => fetch(new URL("/api/runs/" + id + path, server.url), {
+    method: path === "/stop" ? "POST" : "GET",
+    headers: { "cf-access-jwt-assertion": "member@example.org", origin: conf.origin, "x-centaur-confirm": id },
+  });
+  const pty = "/pty/" + run.status.hand;
+  try {
+    expect(await (await request()).json()).toMatchObject({ run: { owner: false, attachable: true } });
+    expect((await request("/output/" + run.status.hand)).status).toBe(403);
+    expect((await request("/stop")).status).toBe(403);
+    expect(calls).not.toContain("stop");
+    expect((await request(pty)).status).toBe(400); // No WebSocket upgrade
+    for (const type of ["O", "G", "D"]) {
+      channel.type = type;
+      expect((await request(pty)).status).toBe(403);
+    }
+    channel.type = "P";
+    channel.delete_at = 1;
+    expect((await request(pty)).status).toBe(403);
+    channel.delete_at = 0;
+    row.channel_terminal = false;
+    expect((await request(pty)).status).toBe(403);
+    row.channel_terminal = true;
+    options.workflowCommands = [rule];
+    expect((await request(pty)).status).toBe(403);
+    options.workflowCommands = [{ ...rule, channel_terminal: true }];
+    member.active = false;
+    expect((await request(pty)).status).toBe(404);
+    expect((await request()).status).toBe(404);
+  } finally {
+    server.stop(true);
+  }
+});
+test.each(["owner", "member"])("interactive connection uses the actual %s identity and forwards bytes", async (subject) => {
+  const { options } = fixture(subject === "member");
+  const requesters: (string | null)[] = [];
   const upstream = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     fetch(req, server) {
       if (req.headers.get("authorization") !== "Bearer sample") return new Response(null, { status: 403 });
+      requesters.push(new URL(req.url).searchParams.get("user_id"));
       if (!server.upgrade(req)) return new Response(null, { status: 400 });
     },
     websocket: {
@@ -154,7 +198,7 @@ test("interactive connection forwards bytes and closes only its own shell", asyn
     target.protocol = "ws:";
     const result = await new Promise<string>((resolve, reject) => {
       const ws = new WebSocket(target.href, {
-        headers: { origin: conf.origin, "cf-access-jwt-assertion": "owner@example.org" },
+        headers: { origin: conf.origin, "cf-access-jwt-assertion": subject + "@example.org" },
       } as unknown as string[]);
       ws.binaryType = "arraybuffer";
       ws.onopen = () => ws.send(new TextEncoder().encode("example"));
@@ -165,6 +209,7 @@ test("interactive connection forwards bytes and closes only its own shell", asyn
       ws.onerror = () => reject(Error("WebSocket error"));
     });
     expect(result).toBe("example");
+    expect(requesters).toEqual([subject === "owner" ? user : "x".repeat(26)]);
   } finally {
     server.stop(true);
     upstream.stop(true);

@@ -699,7 +699,7 @@ pub(crate) async fn watch_workflow(
         lease,
         thread_key: ThreadKey::try_from(run.thread.clone())?,
         principal: run.principal.clone(),
-        requester: Some(run.author.clone()),
+        requester: run.requester().map(str::to_owned),
         workflow: Some(run),
     };
     Ok(ws

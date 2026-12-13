@@ -4,6 +4,7 @@ import { parseWorkflowCommands, parseWorkflowMention } from "../src/workflow-com
 test("workflow commands require explicit configuration and a leading bot mention", () => {
   expect(parseWorkflowCommands()).toEqual([]);
   expect(() => parseWorkflowCommands('[{"channel":"*","command":"x","workflow":"wf"}]')).toThrow();
+  expect(() => parseWorkflowCommands('[{"channel":"a","command":"x","workflow":"wf","channel_terminal":"true"}]')).toThrow();
   expect(parseWorkflowMention("@centaur optimize x", "centaur")).toBeUndefined();
   expect(parseWorkflowMention("quote @centaur !optimize x", "centaur")).toBeUndefined();
   expect(parseWorkflowMention("@another !optimize x", "centaur")).toBeUndefined();
@@ -65,6 +66,21 @@ test("thread commands survive a bot restart, show limits and confirm cancellatio
   }]);
   expect(calls.slice(1)).toEqual([["status","bob"],["stop","bob"],["stop","alice"]].map(([action, user_id]) =>
     ["/api/workflows/mattermost/command", { action, user_id, root_id: "post1", channel_id: "alpha", workflow_name: "fixed" }]));
+});
+
+test("mentions take the terminal policy from the configured binding", async () => {
+  const thread = { id: encodeMattermostThreadKey("alpha", "post1"),
+    post: async () => {} } as unknown as Args[0];
+  const inputs: unknown[] = [];
+  const options = { apiUrl: "http://test.local", workflowCommands: [{ ...rule, channel_terminal: true }],
+    fetch: async (_url: URL, args: RequestInit) => {
+      inputs.push(JSON.parse(String(args.body)).input);
+      return Response.json({ run_id: "abc" });
+    } } as unknown as Args[2];
+  await handleWorkflowCommand(thread, message("alice", "@centaur !optimize speed"), options);
+  expect(inputs).toEqual([{ goal: "speed", mattermost: {
+    channel_id: "alpha", user_id: "alice", root_id: "post1", terminal_access: "channel",
+  } }]);
 });
 
 test("top-level status and stop never launch jobs; lookup failures never claim success", async () => {

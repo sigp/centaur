@@ -221,7 +221,7 @@ async function startHarness(
     slashCommandTokens: config.slashTokens ?? ["slash-token"],
     slashWorkflows: ["deploy"],
     ...(config.controls ? {
-      workflowCommands: [{ channel: CHANNEL_ID, workflow: "offline", command: "optimize" }],
+      workflowCommands: [{ channel: CHANNEL_ID, workflow: "offline", command: "optimize", channel_terminal: true }],
       runControl: { origin: "https://work.example.org", issuer: "https://work.cloudflareaccess.com",
         callbacks: "http://bot:3001", audience: "audience", port: 3002 },
     } : {}),
@@ -431,6 +431,7 @@ describe("Mattermost workflow routes", () => {
 
   it("starts a single tracked run per slash delivery and links replies to the original run", async () => {
     harness = await startHarness({ controls: true });
+    harness.channelType = "P";
     harness.runResponses = [{ run_id: GROUP_ID }];
     const invoke = async (text: string, root_id = "") => {
       const req = commandRequest(text, { user_id: "u".repeat(26), root_id });
@@ -443,10 +444,11 @@ describe("Mattermost workflow routes", () => {
     const root = "r".repeat(26);
     expect(harness.runs).toEqual([{
       workflow_name: "offline",
-      input: { goal: "speed", mattermost: { channel_id: CHANNEL_ID, root_id: root, user_id: "u".repeat(26) } },
+      input: { goal: "speed", mattermost: { channel_id: CHANNEL_ID, root_id: root, user_id: "u".repeat(26), terminal_access: "channel" } },
       idempotency_key: "mattermost.workflow:" + root,
     }]);
     expect(harness.posts[1]).toMatchObject({ root_id: root, props: { centaur_run_id: GROUP_ID } });
+    expect(JSON.stringify(harness.posts[1])).toContain("Channel members can open a shell");
     expect((await invoke("status", root)).text).toContain(GROUP_ID);
     expect((await invoke("stop", root)).text).toContain(GROUP_ID + "#stop");
     expect(harness.interrupts).toHaveLength(0);

@@ -1,4 +1,4 @@
-import { isMember, mmId, postCard, runAction, updateCards } from "./run-control";
+import { isMember, mmId, postCard, runAction, updateCards, workflowInput } from "./run-control";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   harnessToChatSdkStream,
@@ -737,10 +737,7 @@ export function createMattermostbot(
           const response = await apiRequest(options, "/api/workflows/runs", {
             workflow_name: rule.workflow,
             idempotency_key: "mattermost.workflow:" + post.id,
-            input: {
-              goal,
-              mattermost: { channel_id: channelId, user_id: userId, root_id: post.id },
-            },
+            input: workflowInput(rule, goal, userId, post.id),
           });
           const run: unknown = response.ok ? await response.json() : undefined;
           if (!isJsonObject(run) || typeof run.run_id !== "string") {
@@ -1439,7 +1436,7 @@ export async function handleWorkflowCommand(
   const result = await apiRequest(options, "/api/workflows/runs", {
     workflow_name: rule.workflow,
     idempotency_key: `mattermost.workflow:${message.id}`,
-    input: { goal, mattermost: { channel_id: channelId, user_id: userId, root_id: message.id } },
+    input: workflowInput(rule, goal, userId, message.id),
   }).catch(() => undefined);
   const data: unknown = result?.ok ? await result.json().catch(() => undefined) : undefined;
   const runId = isJsonObject(data) ? stringValue(data.run_id) : undefined;

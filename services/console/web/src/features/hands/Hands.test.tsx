@@ -43,11 +43,12 @@ function page(runs: Run[], url: string) {
 }
 afterEach(() => vi.unstubAllGlobals());
 
-it("requires the exact owned lease on terminal and Rex links", () => {
+it("requires an authorized exact lease on terminal and Rex links", () => {
   for (const action of ["rex", "terminal"]) {
     const link = "#" + action + "-" + run.hand;
     expect(intent(link, run)).toBe(action);
-    for (const change of [{ owner: false }, { attachable: false }, { ended: true }, { hand: "hnd_0123456789ab" }]) {
+    expect(intent(link, { ...run, owner: false })).toBe(action);
+    for (const change of [{ attachable: false }, { ended: true }, { hand: "hnd_0123456789ab" }]) {
       expect(intent(link, { ...run, ...change })).toBe("expired");
     }
   }
@@ -78,10 +79,23 @@ it("only sends a stop after explicit confirmation for the selected run", async (
 });
 
 it("shows a member the thread without fetching job output", async () => {
-  const fetch = page([{ ...run, owner: false }], id + "#stop");
+  const fetch = page([{ ...run, owner: false, attachable: false }], id + "#stop");
   expect(await screen.findByText("Channel view")).toBeVisible();
   expect(screen.queryByText("Terminal")).toBeNull();
   expect(screen.queryByText("Stop")).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("lets a channel member choose either terminal without polling output or offering Stop", async () => {
+  const fetch = page([{ ...run, owner: false }], id + "#output");
+  expect(await screen.findByText("Channel terminal available")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(intent("#stop", { ...run, owner: false })).toBe("expired");
+  fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
+  expect(await screen.findByText("Open a shared shell?")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open in Rex" }));
+  expect(await screen.findByText(`centaur attach ${run.run_id} --hand ${run.hand}`)).toBeVisible();
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 

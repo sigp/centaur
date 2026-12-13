@@ -8,6 +8,7 @@ import {
   handId,
   identity,
   isMember,
+  privateChannel,
   recent,
   runId,
   type Rule,
@@ -15,7 +16,7 @@ import {
 } from "./run-control";
 
 type Subject = { email: string; expires: number };
-type Binding = { rule: Rule; run: Run; user: string };
+type Binding = { rule: Rule; run: Run; user: string; shared: boolean };
 type SocketData = {
   upstream: WebSocket;
   valid: () => Promise<boolean>;
@@ -41,7 +42,7 @@ function reply(body: unknown, status = 200) {
 function assertAccess(ok: unknown, code = 403, message = "Permission denied"): asserts ok {
   if (!ok) throw new ControlError(code, message);
 }
-function snapshot({ rule, run, user }: Binding) {
+function snapshot({ rule, run, user, shared }: Binding) {
   return {
     ...run.status,
     root: run.root_id,
@@ -49,12 +50,12 @@ function snapshot({ rule, run, user }: Binding) {
     workflow: rule.workflow,
     started: run.started,
     owner: run.author === user,
-    attachable: run.attachable && run.author === user,
+    attachable: run.attachable && !ended(run) && (run.author === user || shared),
     ended: ended(run),
   };
 }
 function handUrl(o: MattermostbotOptions, b: Binding, op: "pty" | "output", expected: string) {
-  assertAccess(b.run.author === b.user);
+  assertAccess(b.run.author === b.user || (op === "pty" && b.shared));
   assertAccess(
     handId.test(expected) && b.run.status.hand === expected && b.run.attachable && !ended(b.run),
     409,
@@ -77,7 +78,12 @@ async function findRuns(o: MattermostbotOptions, user: string) {
     (o.workflowCommands ?? []).map(async (rule) => {
       if (!(await isMember(o, rule, user))) return undefined;
       const rows = await recent(o, rule);
-      return { rule, runs: rows.map((run) => ({ rule, run, user })) };
+      const shared = rows.some((r) => r.author !== user && r.channel_terminal === true && r.attachable)
+        && await privateChannel(o, rule).catch(() => false);
+      return {
+        rule,
+        runs: rows.map((run) => ({ rule, run, user, shared: shared && run.channel_terminal === true })),
+      };
     }),
   );
   const channels = visible.filter((c) => c !== undefined);
@@ -139,7 +145,7 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         const b = runs.find((x) => x.run.status.run_id === id);
         assertAccess(runId.test(id) && b, 404, "Run unavailable");
         if (!action) return reply({ run: snapshot(b), site: o.baseUrl });
-        assertAccess(user === b.run.author);
+        assertAccess(user === b.run.author || (action === "pty" && b.shared));
         if (action === "stop") {
           assertAccess(!expected && !ended(b.run), 409, "Run has already finished");
           const view = await command(o, b.rule, "stop", {
@@ -193,7 +199,12 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         const valid = async () =>
           person.expires * 1000 > Date.now() &&
           (await identity(o, person.email)) === user &&
-          (await isMember(o, b.rule, user));
+          (await isMember(o, b.rule, user)) &&
+          (user === b.run.author || (await privateChannel(o, b.rule)));
+        if (user !== b.run.author && !(await valid().catch(() => false))) {
+          upstream.close();
+          throw new ControlError(403, "Channel access changed");
+        }
         const data: SocketData & { pending: typeof pending } = { upstream, valid, pending };
         if (!server.upgrade(req, { data })) {
           upstream.close();

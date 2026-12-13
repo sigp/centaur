@@ -24,7 +24,7 @@ mod shell;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Action {
-    /// List my active workflows. Use --tui to browse and connect.
+    /// List active workflows I own or can connect to. Use --tui to browse and connect.
     Hands {
         #[arg(long)]
         tui: bool,
@@ -81,7 +81,7 @@ fn hand_id(s: &str) -> std::result::Result<String, String> {
 
 impl Run {
     pub fn target(&self) -> Option<Target> {
-        if !self.owner || !self.attachable || self.ended {
+        if !self.attachable || self.ended {
             return None;
         }
         Some(Target {
@@ -89,10 +89,13 @@ impl Run {
             hand: hand_id(self.hand.as_deref()?).ok()?,
         })
     }
+    pub fn output_target(&self) -> Option<Target> {
+        self.target().filter(|_| self.owner)
+    }
     fn check(&self, id: Uuid, expected: Option<&str>) -> Result<Target> {
         self.target()
             .filter(|t| t.run == id && expected.is_none_or(|h| h == t.hand))
-            .ok_or_else(|| eyre!("That Hand is unavailable or you did not start the run."))
+            .ok_or_else(|| eyre!("That Hand is unavailable or you do not have terminal access."))
     }
 }
 
@@ -211,11 +214,10 @@ impl Gateway {
         Ok(self.get::<List>("").await?.runs)
     }
 
-    async fn resolve(&self, id: Uuid, expected: Option<&str>) -> Result<Target> {
-        self.get::<Detail>(&format!("/{id}"))
-            .await?
-            .run
-            .check(id, expected)
+    async fn detail(&self, id: Uuid) -> Result<Run> {
+        let run = self.get::<Detail>(&format!("/{id}")).await?.run;
+        ensure!(run.run_id == id, "Workflow changed.");
+        Ok(run)
     }
 
     pub async fn output(&self, t: &Target) -> Result<String> {
@@ -272,7 +274,7 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
                 .list()
                 .await?
                 .into_iter()
-                .filter(|r| r.owner && !r.ended)
+                .filter(|r| !r.ended && (r.owner || r.target().is_some()))
             {
                 found = true;
                 println!(
@@ -289,13 +291,17 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
             }
         }
         Action::Logs { run, follow } => {
-            logs(&gateway, gateway.resolve(run, None).await?, follow).await?
+            let target =
+                gateway.detail(run).await?.output_target().ok_or_else(|| {
+                    eyre!("Job output requires a live Hand on a run you started.")
+                })?;
+            logs(&gateway, target, follow).await?
         }
         Action::Attach {
             run: Some(id),
             hand,
         } => {
-            let target = gateway.resolve(id, hand.as_deref()).await?;
+            let target = gateway.detail(id).await?.check(id, hand.as_deref())?;
             shell::interact(&gateway, &target).await?;
         }
         Action::Hands { .. } | Action::Attach { run: None, .. } => {
@@ -362,12 +368,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_original_owned_lease_is_available() {
+    fn channel_access_allows_the_original_shell_but_keeps_output_private() {
         let mut r = fixture();
         assert!(r.check(r.run_id, r.hand.as_deref()).is_ok());
         assert!(r.check(r.run_id, Some("hnd_ffffffffffff")).is_err());
         assert!(r.check(Uuid::nil(), None).is_err());
+        assert!(r.output_target().is_some());
         r.owner = false;
+        assert!(r.check(r.run_id, r.hand.as_deref()).is_ok());
+        assert!(r.check(r.run_id, Some("hnd_ffffffffffff")).is_err());
+        assert!(r.output_target().is_none());
+        r.attachable = false;
         assert!(r.target().is_none());
         r = fixture();
         r.ended = true;

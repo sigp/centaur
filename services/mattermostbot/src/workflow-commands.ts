@@ -6,6 +6,7 @@ export function parseWorkflowCommands(raw?: string): MattermostbotOptions["workf
   if (!Array.isArray(rules) || !rules.every(rule =>
     typeof rule?.channel === "string" && /^[a-z0-9]+$/.test(rule.channel) &&
     (rule.channel_name === undefined || (typeof rule.channel_name === "string" && /^[a-z0-9_-]+$/.test(rule.channel_name))) &&
+    (rule.channel_terminal === undefined || typeof rule.channel_terminal === "boolean") &&
     typeof rule.command === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.command) &&
     typeof rule.workflow === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.workflow)
   )) throw new Error("Invalid MATTERMOSTBOT_WORKFLOW_COMMANDS");

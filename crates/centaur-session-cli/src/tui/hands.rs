@@ -34,6 +34,7 @@ impl Picker {
 
     fn replace(&mut self, rows: Vec<Run>, keep: Option<Uuid>) {
         let before = self.current().and_then(Run::target);
+        let had_output = self.current().and_then(Run::output_target);
         self.runs = rows;
         let selected = self
             .runs
@@ -44,6 +45,8 @@ impl Picker {
         self.list.select(selected);
         if before != self.current().and_then(Run::target) {
             self.confirm = None;
+        }
+        if had_output != self.current().and_then(Run::output_target) {
             self.output.clear();
             self.show_logs = false;
         }
@@ -170,8 +173,10 @@ impl Picker {
                 }
                 let hint = if r.ended {
                     "Run finished. See the thread for results."
+                } else if !r.owner && r.target().is_some() {
+                    "Channel shell available. Only the starter can view job output."
                 } else if !r.owner {
-                    "Only the starter can open output or a shell."
+                    "No channel shell available for this run."
                 } else if r.target().is_none() {
                     "Waiting for the original Hand."
                 } else {
@@ -203,7 +208,17 @@ impl Picker {
                 t.hand
             )
         } else if self.notice.is_empty() {
-            " ↑↓ select   l output   ↵ shell   o web   r refresh   q quit".to_owned()
+            let output = if self.current().and_then(Run::output_target).is_some() {
+                "   l output"
+            } else {
+                ""
+            };
+            let shell = if self.current().and_then(Run::target).is_some() {
+                "   ↵ shell"
+            } else {
+                ""
+            };
+            format!(" ↑↓ select{output}{shell}   o web   r refresh   q quit")
         } else {
             format!(" {}   ·   r refresh   q quit", self.notice)
         };
@@ -239,7 +254,9 @@ async fn update(
 ) -> Result<(Vec<Run>, Option<(Target, Vec<String>)>)> {
     let rows = gateway.list().await?;
     let output = if let Some(target) = target
-        && rows.iter().any(|r| r.target().as_ref() == Some(&target))
+        && rows
+            .iter()
+            .any(|r| r.output_target().as_ref() == Some(&target))
     {
         let lines = match gateway.output(&target).await {
             Ok(text) => text.lines().map(str::to_owned).collect(),
@@ -294,6 +311,8 @@ impl Picker {
                 if let Some(t) = self.current().and_then(Run::target) {
                     if key.code == KeyCode::Enter {
                         self.confirm = Some(t)
+                    } else if self.current().and_then(Run::output_target).is_none() {
+                        self.notice = "Only the starter can view job output.".into()
                     } else {
                         self.show_logs = !self.show_logs;
                         self.output.clear();
@@ -336,7 +355,7 @@ pub(crate) async fn choose(gateway: &Gateway, previous: Option<Uuid>) -> Result<
                 }
             }
             _ = tick.tick(), if requests.is_empty() => {
-                let target = app.current().filter(|_| app.show_logs).and_then(Run::target);
+                let target = app.current().filter(|_| app.show_logs).and_then(Run::output_target);
                 requests.push(update(gateway, target));
             }
             Some(result) = requests.next(), if !requests.is_empty() => {
@@ -346,7 +365,7 @@ pub(crate) async fn choose(gateway: &Gateway, previous: Option<Uuid>) -> Result<
                         app.notice.clear();
                         app.replace(rows, id);
                         if let Some((target,lines)) = output
-                            && app.show_logs && app.current().and_then(Run::target) == Some(target) {
+                            && app.show_logs && app.current().and_then(Run::output_target) == Some(target) {
                             app.output = lines;
                         }
                     }
@@ -384,6 +403,20 @@ mod tests {
         assert!(app.confirm().is_none() && app.output.is_empty() && !app.show_logs);
         app.replace(Vec::new(), Some(id));
         assert!(app.current().is_none());
+    }
+
+    #[test]
+    fn channel_shell_does_not_keep_output_on_ownership_change() {
+        let mut app = Picker::default();
+        app.replace(vec![fixture()], None);
+        app.show_logs = true;
+        app.output.push("owner output".into());
+        let mut shared = fixture();
+        shared.owner = false;
+        app.replace(vec![shared], None);
+        assert!(!app.show_logs && app.output.is_empty());
+        app.confirm = app.current().and_then(Run::target);
+        assert!(app.confirm().is_some());
     }
 
     #[test]

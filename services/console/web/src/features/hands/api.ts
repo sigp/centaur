@@ -104,5 +104,5 @@ export function stage(run: Run) {
 }
 
 export function liveHand(run: Run) {
-  return run.owner && run.attachable && !run.ended && run.hand && /^hnd_[0-9a-f]{12}$/.test(run.hand) ? run.hand : null;
+  return run.attachable && !run.ended && run.hand && /^hnd_[0-9a-f]{12}$/.test(run.hand) ? run.hand : null;
 }
