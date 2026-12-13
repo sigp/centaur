@@ -11,7 +11,7 @@ rex.action{
       layout = { block = {
         flavor = "com.superlogical.terminal.shell",
         label = "Centaur",
-        options = { command = {os.getenv("HOME") .. "/.local/bin/centaur", "attach"} },
+        options = { command = {os.getenv("HOME") .. "/.local/bin/centaur", "hands", "--tui"} },
       } },
     }
     if not result then error(tostring(err), 0) end
