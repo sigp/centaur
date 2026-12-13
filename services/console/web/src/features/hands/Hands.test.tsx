@@ -4,7 +4,7 @@ import { MemoryRouter, Routes, Route } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { Hands } from "./Hands";
 import { intent } from "./Workspace";
-import { liveHand, type Run } from "./api";
+import { liveHand, title, type LocalTerminalOpener, type Run } from "./api";
 
 const run: Run = {
   run_id: "123e4567-e89b-12d3-a456-426614174000",
@@ -16,10 +16,12 @@ const run: Run = {
   root: "r".repeat(26),
   command: "trial",
   workflow: "trial_run",
+  title: "Trial run",
   started: 100,
 };
+const opener: LocalTerminalOpener = { label: "Terminal App", scheme: "centaur-hand" };
 const id = "/runs/" + run.run_id;
-function page(runs: Run[], url: string) {
+function page(runs: Run[], url: string, localOpener?: LocalTerminalOpener) {
   const fetch = vi.fn(async (path: string) => {
     if (path.endsWith("/artifacts")) return Response.json([
       { id: "artifact-id", name: "samples.json", size: 42, sha256: "f".repeat(64), expires: 1900000000 },
@@ -27,7 +29,7 @@ function page(runs: Run[], url: string) {
     if (path.endsWith("/stop")) return Response.json({ state: "cancelled" });
     return Response.json(
       path === "/api/runs"
-        ? { runs, site: "https://chat.example.org", commands: [] }
+        ? { runs, site: "https://chat.example.org", commands: [], ...(localOpener ? { opener: localOpener } : {}) }
         : { output: "<img onerror=alert(1)>" },
     );
   });
@@ -46,15 +48,22 @@ function page(runs: Run[], url: string) {
 }
 afterEach(() => vi.unstubAllGlobals());
 
-it("requires an authorized exact lease on terminal and Rex links", () => {
-  for (const action of ["rex", "terminal"]) {
-    const link = "#" + action + "-" + run.hand;
-    expect(intent(link, run)).toBe(action);
-    expect(intent(link, { ...run, owner: false })).toBe(action);
+it("requires an authorized exact lease on terminal and local opener links", () => {
+  expect(title(run)).toBe("Trial run");
+  expect(title({ ...run, title: undefined })).toBe("trial run");
+  for (const [prefix, expected] of [
+    ["open", "local"],
+    ["rex", "local"],
+    ["terminal", "terminal"],
+  ] as const) {
+    const link = "#" + prefix + "-" + run.hand;
+    expect(intent(link, run, true)).toBe(expected);
+    expect(intent(link, { ...run, owner: false }, true)).toBe(expected);
     for (const change of [{ attachable: false }, { ended: true }, { hand: "hnd_0123456789ab" }]) {
-      expect(intent(link, { ...run, ...change })).toBe("expired");
+      expect(intent(link, { ...run, ...change }, true)).toBe("expired");
     }
   }
+  expect(intent("#open-" + run.hand, run, false)).toBe("expired");
   expect(liveHand({ ...run, hand: "../bad" })).toBeNull();
 });
 
@@ -86,14 +95,20 @@ it.each([
 });
 
 it("shows shared output, both terminals and Stop while crediting the actual starter", async () => {
-  page([{ ...run, owner: false, can_manage: true }], id + "#output");
+  page([{ ...run, owner: false, can_manage: true }], id + "#output", opener);
   expect(await screen.findByText("<img onerror=alert(1)>")).toBeVisible();
   expect(screen.getByText("Channel run")).toBeVisible();
   expect(screen.queryByText("You started this")).toBeNull();
-  for (const name of ["Terminal", "Open in Rex", "Stop"]) {
+  for (const name of ["Terminal", "Open in Terminal App", "Stop"]) {
     expect(screen.getByRole("button", { name })).toBeVisible();
   }
   expect(screen.queryByRole("button", { name: "Artifacts" })).toBeNull();
+});
+
+it("hides the local opener button when no opener is configured", async () => {
+  page([{ ...run, owner: false, can_manage: true }], id + "#output");
+  expect(await screen.findByRole("button", { name: "Terminal" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Open in / })).toBeNull();
 });
 
 it("keeps owner downloads available after the Hand is gone", async () => {
@@ -115,7 +130,7 @@ it("shows a member the thread without fetching job output", async () => {
 });
 
 it("lets a channel member choose either terminal without polling output or offering Stop", async () => {
-  const fetch = page([{ ...run, owner: false }], id + "#output");
+  const fetch = page([{ ...run, owner: false }], id + "#output", opener);
   expect(await screen.findByText("Channel terminal available")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Artifacts" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
@@ -123,7 +138,7 @@ it("lets a channel member choose either terminal without polling output or offer
   fireEvent.click(screen.getByRole("button", { name: "Terminal" }));
   expect(await screen.findByText("Open a shared shell?")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-  fireEvent.click(screen.getByRole("button", { name: "Open in Rex" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open in Terminal App" }));
   expect(await screen.findByText(`centaur attach ${run.run_id} --hand ${run.hand}`)).toBeVisible();
   expect(fetch).toHaveBeenCalledTimes(1);
 });

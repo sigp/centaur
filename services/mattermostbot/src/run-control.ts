@@ -14,13 +14,19 @@ export interface Run {
   channel_controls?: boolean;
   status: { run_id: string; state: string; hand?: string; [key: string]: unknown };
 }
+export interface LocalTerminalOpener {
+  label: string;
+  scheme: string;
+}
 export interface Config {
   origin: string;
   callbacks: string;
   issuer: string;
   audience: string;
   port: number;
+  opener?: LocalTerminalOpener;
 }
+const forbiddenSchemes = new Set(["http", "https", "javascript", "data", "vbscript", "file", "blob", "about"]);
 export const mmId = /^[a-z0-9]{26}$/;
 export const runId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 export const handId = /^hnd_[a-f0-9]{12}$/;
@@ -41,6 +47,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv): Config | undefined {
   const issuer = env.WORKFLOW_ACCESS_ISSUER;
   const audience = env.WORKFLOW_ACCESS_AUD;
   const port = Number(env.WORKFLOW_WEB_PORT ?? "3002");
+  const openLabel = env.WORKFLOW_CLIENT_OPEN_LABEL?.trim();
+  const openScheme = env.WORKFLOW_CLIENT_OPEN_SCHEME?.trim().toLowerCase();
   if (
     !/^https:\/\/[a-z0-9.-]+$/.test(origin) ||
     !callbacks ||
@@ -50,11 +58,15 @@ export function configFromEnv(env: NodeJS.ProcessEnv): Config | undefined {
     !audience ||
     !Number.isInteger(port) ||
     port < 1024 ||
-    port > 65535
+    port > 65535 ||
+    Boolean(openLabel) !== Boolean(openScheme) ||
+    (openLabel && !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/.test(openLabel)) ||
+    (openScheme && (!/^[a-z][a-z0-9+.-]{1,31}$/.test(openScheme) || forbiddenSchemes.has(openScheme)))
   ) {
     throw new Error("Invalid workflow access settings");
   }
-  return { origin, callbacks, issuer, audience, port };
+  const opener = openLabel && openScheme ? { label: openLabel, scheme: openScheme } : undefined;
+  return { origin, callbacks, issuer, audience, port, ...(opener ? { opener } : {}) };
 }
 
 export async function mm<T>(
@@ -194,8 +206,10 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
     links.push(
       `[Job output](${url}#output)`,
       `[Browser terminal](${url}#terminal-${hand})`,
-      `[Open in Rex](${url}#rex-${hand})`,
     );
+    if (conf.opener) {
+      links.push(`[Open in ${conf.opener.label}](${url}#open-${hand})`);
+    }
   }
   // The confirmation page checks the signed-in user independently. A callback
   // alone cannot authorize a stop, open a shell, or disclose output.
@@ -214,13 +228,14 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
       },
     },
   }));
+  const heading = rule.title?.trim() || rule.workflow.replaceAll("_", " ");
   return {
-    message: `**${rule.workflow.replaceAll("_", " ")}** · ${links.join("  ·  ")}`,
+    message: `**${heading}** · ${links.join("  ·  ")}`,
     props: {
       centaur_run_id: id,
       attachments: [
         {
-          fallback: `${rule.workflow} · ${state}`,
+          fallback: `${heading} · ${state}`,
           text: access && !done ? activity + "\n" + access : activity,
           color: state === "failed" ? "#cc4a43" : done ? "#67728a" : "#087c70",
           actions,

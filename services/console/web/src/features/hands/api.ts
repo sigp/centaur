@@ -5,6 +5,7 @@ export interface Run {
   root: string;
   workflow: string;
   command: string;
+  title?: string | null;
   started: number;
   state: string;
   ended: boolean;
@@ -33,10 +34,16 @@ export interface Entry {
   channel?: string;
 }
 
+export interface LocalTerminalOpener {
+  label: string;
+  scheme: string;
+}
+
 export interface Directory {
   site: string;
   runs: Run[];
   commands: Entry[];
+  opener?: LocalTerminalOpener;
 }
 
 // This entry is served by the staff gateway. No operator session or API key crosses origins.
@@ -103,8 +110,7 @@ export async function stop(id: string) {
 }
 
 export function title(run: Run) {
-  if (run.command === "reproduce") return "Lighthouse reproduction";
-  if (run.command === "optimize") return "Lynx optimization";
+  if (run.title?.trim()) return run.title.trim();
   return run.workflow.replaceAll("_", " ");
 }
 

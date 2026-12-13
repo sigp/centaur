@@ -97,7 +97,46 @@ function fixture(shared = false, controls = false) {
 test("binding requires a verified active identity and strict origins", async () => {
   expect(configFromEnv({})).toBeUndefined();
   expect(() => configFromEnv({ WORKFLOW_WEB_ORIGIN: "http://unsafe" })).toThrow();
+  const baseEnv = {
+    WORKFLOW_WEB_ORIGIN: "https://work.example.org",
+    WORKFLOW_CALLBACK_ORIGIN: "http://bot:3001",
+    WORKFLOW_ACCESS_ISSUER: "https://work.cloudflareaccess.com",
+    WORKFLOW_ACCESS_AUD: "test",
+  };
+  expect(configFromEnv(baseEnv)?.opener).toBeUndefined();
+  expect(
+    configFromEnv({
+      ...baseEnv,
+      WORKFLOW_CLIENT_OPEN_LABEL: "Terminal App",
+      WORKFLOW_CLIENT_OPEN_SCHEME: "centaur-hand",
+    })?.opener,
+  ).toEqual({ label: "Terminal App", scheme: "centaur-hand" });
+  expect(() => configFromEnv({ ...baseEnv, WORKFLOW_CLIENT_OPEN_LABEL: "OnlyLabel" })).toThrow();
+  expect(() =>
+    configFromEnv({
+      ...baseEnv,
+      WORKFLOW_CLIENT_OPEN_LABEL: "Bad",
+      WORKFLOW_CLIENT_OPEN_SCHEME: "javascript",
+    }),
+  ).toThrow();
   await expect(identity(fixture().options, "invalid@example.org")).rejects.toThrow();
+});
+test("card uses configured title and includes local opener link only when configured", () => {
+  const { options } = fixture();
+  const plain = card(options, rule, root, id, run);
+  expect(plain.message).toContain("**offline**");
+  expect(plain.message).not.toContain("#open-");
+  expect(plain.message).not.toContain("#rex-");
+
+  const withOpener = card(
+    { ...options, runControl: { ...conf, opener: { label: "Terminal App", scheme: "centaur-hand" } } },
+    { ...rule, title: "Benchmark run" },
+    root,
+    id,
+    run,
+  );
+  expect(withOpener.message).toContain("**Benchmark run**");
+  expect(withOpener.message).toContain("[Open in Terminal App](https://work.example.org/runs/" + id + "#open-" + run.status.hand + ")");
 });
 test("card action is scoped to its signed context and stop can only link to confirmation", async () => {
   const { options, calls } = fixture();

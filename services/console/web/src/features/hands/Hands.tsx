@@ -297,6 +297,7 @@ export function Hands() {
               }
               run={current}
               site={data.site}
+              opener={data.opener}
               refresh={() => void runs.refetch()}
             />
           )}
