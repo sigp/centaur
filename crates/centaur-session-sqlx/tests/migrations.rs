@@ -278,6 +278,121 @@ async fn databases_keep_their_text_search_backend() -> Result<(), Box<dyn Error>
     server.drop_database(database, result).await
 }
 
+#[tokio::test]
+async fn renumbered_fork_migrations_reconcile_atomically_and_preserve_foreign_rows()
+-> Result<(), Box<dyn Error>> {
+    let Some(server) = TestServer::connect().await? else {
+        return Ok(());
+    };
+    let backend = TextSearchBackend::Postgres;
+    let reference = server.fresh_schema(backend).await?;
+
+    // 1. Fresh DB applies 1001 & 1002 cleanly and leaves 63 & 64 free.
+    {
+        let mut database = server.create_database().await?;
+        let result = AssertUnwindSafe(async {
+            migrate(&mut database.conn, backend).await?;
+            let versions: Vec<i64> =
+                sqlx::query_scalar("select version from _sqlx_migrations order by version")
+                    .fetch_all(&mut database.conn)
+                    .await?;
+            assert!(versions.contains(&1001));
+            assert!(versions.contains(&1002));
+            assert!(!versions.contains(&63));
+            assert!(!versions.contains(&64));
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .catch_unwind()
+        .await;
+        server.drop_database(database, result).await?;
+    }
+
+    // 2. Existing DB with versions 63 & 64 matching the exact checksums of 1001 & 1002
+    //    upgrades automatically to 1001 & 1002 and stays idempotent.
+    {
+        let mut database = server.create_database().await?;
+        let result = AssertUnwindSafe(async {
+            let legacy_numbered: Vec<Migration> = migration_list(backend)
+                .into_iter()
+                .map(|mut migration| {
+                    if migration.version == 1001 {
+                        migration.version = 63;
+                    } else if migration.version == 1002 {
+                        migration.version = 64;
+                    }
+                    migration
+                })
+                .collect();
+            run_list(&mut database.conn, legacy_numbered).await?;
+            let before_versions: Vec<i64> = sqlx::query_scalar(
+                "select version from _sqlx_migrations where version in (63, 64, 1001, 1002) order by version",
+            )
+            .fetch_all(&mut database.conn)
+            .await?;
+            assert_eq!(before_versions, vec![63, 64]);
+
+            migrate(&mut database.conn, backend).await?;
+            migrate(&mut database.conn, backend).await?;
+
+            let after_versions: Vec<i64> = sqlx::query_scalar(
+                "select version from _sqlx_migrations where version in (63, 64, 1001, 1002) order by version",
+            )
+            .fetch_all(&mut database.conn)
+            .await?;
+            assert_eq!(after_versions, vec![1001, 1002]);
+            let schema = schema_snapshot(&mut database.conn).await?;
+            assert_same_schema(&reference, &schema, "reconciled fork migrations");
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .catch_unwind()
+        .await;
+        server.drop_database(database, result).await?;
+    }
+
+    // 3. A foreign row at version 63 with a different checksum is never rewritten.
+    {
+        let mut database = server.create_database().await?;
+        let result = AssertUnwindSafe(async {
+            let pre_fork: Vec<Migration> = migration_list(backend)
+                .into_iter()
+                .filter(|migration| migration.version < 1001)
+                .collect();
+            run_list(&mut database.conn, pre_fork).await?;
+
+            let foreign_checksum = b"foreign-upstream-0063-checksum".to_vec();
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)
+                 VALUES (63, 'upstream migration', now(), true, $1, 1)",
+            )
+            .bind(&foreign_checksum)
+            .execute(&mut database.conn)
+            .await?;
+
+            // Reconciliation leaves foreign version 63 untouched, so SQLx rejects the
+            // unknown applied version rather than rewriting it to 1001.
+            let err = migrate(&mut database.conn, backend)
+                .await
+                .expect_err("foreign version 63 must not be silently rewritten to 1001");
+            assert!(
+                err.to_string().contains("63"),
+                "expected missing version 63 error, got: {err}"
+            );
+            let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+                "select version, checksum from _sqlx_migrations where version in (63, 1001) order by version",
+            )
+            .fetch_all(&mut database.conn)
+            .await?;
+            assert_eq!(rows, vec![(63, foreign_checksum)]);
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .catch_unwind()
+        .await;
+        server.drop_database(database, result).await?;
+    }
+
+    Ok(())
+}
+
 async fn has_keyword_index(
     conn: &mut PgConnection,
     backend: TextSearchBackend,

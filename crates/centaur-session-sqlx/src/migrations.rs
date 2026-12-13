@@ -9,7 +9,7 @@
 use std::{borrow::Cow, fmt, future::Future, pin::Pin, str::FromStr};
 
 use sqlx::{
-    PgConnection,
+    Connection, PgConnection,
     error::BoxDynError,
     migrate::{Migration, MigrationSource, Migrator},
 };
@@ -51,6 +51,15 @@ const LEGACY_CHECKSUMS: [(i64, &str); 6] = [
         "8e1ee367cc62f1ffde0b4fad158291266ef78598ab613136822c9703d4fe049b883fd588328b894cb05480b0765b393e",
     ),
 ];
+
+/// Fork migrations that moved from sequential core numbers (`0063`, `0064`)
+/// into the fork-reserved range (`1001`, `1002`) so upstream core migrations
+/// never collide with them. Matched strictly on the exact SHA-384 checksum.
+const RENUMBERED_FORK_MIGRATIONS: [(i64, i64); 2] = [(63, 1001), (64, 1002)];
+
+/// Distinct transaction-scoped advisory lock key for serializing fork
+/// migration version reconciliation across concurrent startups.
+const FORK_MIGRATION_RECONCILE_LOCK_KEY: i64 = 0x6365_6e74_6175_726d_i64;
 
 /// Tables that core migrations gave BM25 indexes before the backends split.
 const LEGACY_BM25_TABLES: [&str; 5] = [
@@ -138,10 +147,48 @@ pub async fn migrate(
     backend: TextSearchBackend,
 ) -> Result<(), SessionStoreError> {
     ensure_text_search_backend(conn, backend).await?;
+    reconcile_renumbered_fork_migrations(conn).await?;
     Migrator::new(MigrationList(migration_list(backend)))
         .await?
         .run(conn)
         .await?;
+    Ok(())
+}
+
+async fn reconcile_renumbered_fork_migrations(
+    conn: &mut PgConnection,
+) -> Result<(), SessionStoreError> {
+    let tracked: bool = sqlx::query_scalar("select to_regclass('_sqlx_migrations') is not null")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !tracked {
+        return Ok(());
+    }
+    let mut tx = conn.begin().await?;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(FORK_MIGRATION_RECONCILE_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    for (old_version, new_version) in RENUMBERED_FORK_MIGRATIONS {
+        let checksum = CORE_MIGRATOR
+            .iter()
+            .find(|migration| migration.version == new_version)
+            .map(|migration| migration.checksum.as_ref())
+            .expect("renumbered fork migration must exist in CORE_MIGRATOR");
+        sqlx::query(
+            "UPDATE _sqlx_migrations
+                SET version = $2
+              WHERE version = $1
+                AND checksum = $3
+                AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = $2)",
+        )
+        .bind(old_version)
+        .bind(new_version)
+        .bind(checksum)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
