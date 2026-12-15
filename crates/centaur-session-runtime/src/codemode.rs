@@ -585,6 +585,7 @@ mod tests {
     fn policy(principal_id: &str) -> ToolHostCallPolicy {
         ToolHostCallPolicy {
             principal_id: principal_id.to_owned(),
+            principal_foreign_id: None,
             tool_filter: crate::ToolHostToolFilter::default(),
             sandbox_capabilities: Default::default(),
         }

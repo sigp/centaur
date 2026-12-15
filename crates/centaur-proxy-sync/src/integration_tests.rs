@@ -1119,6 +1119,7 @@ fn turn_token(
         .sign(
             &TurnGrant {
                 principal: centaur_console_db::oid("prn", principal),
+                principal_foreign_id: None,
                 fallback_principal: None,
                 requester: requester.map(|id| centaur_console_db::oid("prn", id)),
                 thread_key: "slack:T1:C1:1.2".to_owned(),
@@ -1309,6 +1310,7 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
         .sign(
             &TurnGrant {
                 principal: centaur_console_db::oid("prn", user),
+                principal_foreign_id: None,
                 fallback_principal: Some(centaur_console_db::oid("prn", bot)),
                 requester: None,
                 thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
@@ -1492,6 +1494,7 @@ async fn fallback_principal_edge_cases_and_owner_only_isolation() {
         .sign(
             &TurnGrant {
                 principal: centaur_console_db::oid("prn", user),
+                principal_foreign_id: None,
                 fallback_principal: Some(centaur_console_db::oid("prn", bot)),
                 requester: None,
                 thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
@@ -1610,6 +1613,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
             .sign(
                 &TurnGrant {
                     principal: sub,
+                    principal_foreign_id: None,
                     fallback_principal: None,
                     requester: None,
                     thread_key: "slack:T1:C1:1.2".to_owned(),
