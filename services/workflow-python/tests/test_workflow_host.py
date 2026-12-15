@@ -104,6 +104,8 @@ class RequestRpc(FakeRpc):
             return {"slept": True}
         if message_type == "ctx.event.wait":
             return {"approved": True}
+        if message_type == "ctx.event.emit":
+            return {"ok": True}
         raise AssertionError(f"unexpected request {payload}")
 
 
@@ -260,6 +262,30 @@ class WorkflowHostTests(unittest.TestCase):
                     "event_type": "review",
                     "correlation_id": "change:42",
                     "timeout_seconds": 30.0,
+                }
+            ],
+        )
+
+    def test_emit_event_sends_durable_event_payload(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+        )
+
+        asyncio.run(ctx.emit_event("review", "change:42", {"approved": True}))
+
+        self.assertEqual(
+            rpc.requests,
+            [
+                {
+                    "type": "ctx.event.emit",
+                    "event_type": "review",
+                    "correlation_id": "change:42",
+                    "payload": {"approved": True},
                 }
             ],
         )

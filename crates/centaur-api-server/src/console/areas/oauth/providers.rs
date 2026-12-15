@@ -81,7 +81,7 @@ impl Identity {
 
 /// The registry order is the console provider list; the first entry is the
 /// form default.
-pub(crate) const PROVIDER_KEYS: [&str; 10] = [
+pub(crate) const PROVIDER_KEYS: [&str; 11] = [
     "attio",
     "custom",
     "github",
@@ -91,6 +91,7 @@ pub(crate) const PROVIDER_KEYS: [&str; 10] = [
     "mercator",
     "microsoft",
     "slack",
+    "xero",
     "zoom",
 ];
 
@@ -123,7 +124,7 @@ struct ProviderSpec {
     separator: &'static str,
 }
 
-const PROVIDERS: [ProviderSpec; 10] = [
+const PROVIDERS: [ProviderSpec; 11] = [
     ProviderSpec {
         key: "attio",
         display_name: "Attio",
@@ -215,6 +216,16 @@ const PROVIDERS: [ProviderSpec; 10] = [
         identity_scopes: &[],
         required_scopes: &["search:read"],
         separator: ",",
+    },
+    ProviderSpec {
+        key: "xero",
+        display_name: "Xero",
+        authorization_endpoint: Some("https://login.xero.com/identity/connect/authorize"),
+        token_endpoint: Some("https://identity.xero.com/connect/token"),
+        api_hosts: &["api.xero.com"],
+        identity_scopes: &[],
+        required_scopes: &["offline_access"],
+        separator: " ",
     },
     ProviderSpec {
         key: "zoom",
@@ -430,7 +441,7 @@ impl Provider {
     }
 
     pub(crate) fn token_endpoint_auth_method(&self) -> &'static str {
-        if self.kind == "zoom" {
+        if matches!(self.kind, "xero" | "zoom") {
             "client_secret_basic"
         } else {
             "client_secret_post"
@@ -597,6 +608,7 @@ impl Provider {
             "mercator" => self.mercator_identity(result).await,
             "microsoft" => self.microsoft_identity(result, client_id),
             "slack" => self.slack_identity(result, client_id),
+            "xero" => self.xero_identity(result).await,
             "zoom" => self.zoom_identity(result).await,
             CUSTOM_KEY => self.custom_identity(result).await,
             _ => Err(ExchangeError::with_code(
@@ -876,6 +888,60 @@ impl Provider {
         identity.name = nonempty_string(viewer.get("name"))
             .or_else(|| identity.email.clone())
             .or(Some(subject));
+        Ok(identity)
+    }
+
+    async fn xero_identity(&self, result: &CodeExchangeResult) -> Result<Identity, ExchangeError> {
+        if result.access_token.is_empty() {
+            return Err(missing_access_token());
+        }
+        let response = http::send(
+            reqwest::Method::GET,
+            "https://api.xero.com/connections",
+            &[
+                http::bearer(&result.access_token),
+                http::header("Accept", "application/json"),
+                http::header("User-Agent", "centaur-console"),
+            ],
+            None,
+            None,
+            Duration::from_secs(30),
+            64 * 1024,
+        )
+        .await;
+        let response =
+            response.map_err(|_| ExchangeError::with_code("network", "identity_lookup_failed"))?;
+        if !response.success() {
+            return Err(ExchangeError {
+                stage: "http",
+                code: Some("identity_lookup_failed".to_owned()),
+            });
+        }
+        let connections = match response.json() {
+            Some(Value::Array(items)) => items,
+            _ => {
+                return Err(ExchangeError::with_code(
+                    "parse",
+                    "invalid_identity_response",
+                ));
+            }
+        };
+        if let Some(tenant) = connections.first().and_then(Value::as_object)
+            && let Some(tenant_id) = nonempty_string(tenant.get("tenantId"))
+        {
+            let mut identity = Identity::new(tenant_id.clone());
+            identity.name = nonempty_string(tenant.get("tenantName")).or(Some(tenant_id.clone()));
+            identity
+                .labels
+                .insert("xero_tenant_id".to_owned(), Value::String(tenant_id));
+            return Ok(identity);
+        }
+        let claims = access_token_claims(&result.access_token)?;
+        let subject = self
+            .require_identity(claims.get("xero_userid").or_else(|| claims.get("sub")))?;
+        let mut identity = Identity::new(subject);
+        identity.email = nonempty_string(claims.get("email"));
+        identity.name = nonempty_string(claims.get("name"));
         Ok(identity)
     }
 
@@ -1530,6 +1596,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn xero_provider_uses_basic_auth_and_offline_access() {
+        let provider = Provider::registry("xero").expect("xero preset");
+        assert_eq!(provider.display_name(), "Xero");
+        assert_eq!(
+            provider.authorization_endpoint().as_deref(),
+            Some("https://login.xero.com/identity/connect/authorize")
+        );
+        assert_eq!(
+            provider.token_endpoint().as_deref(),
+            Some("https://identity.xero.com/connect/token")
+        );
+        assert_eq!(provider.token_endpoint_auth_method(), "client_secret_basic");
+        assert!(provider.requires_client_secret());
+        assert!(provider.refreshable());
+        assert!(provider.require_refresh_token());
+        assert_eq!(provider.api_hosts(), &["api.xero.com"]);
+        assert_eq!(provider.required_scopes(), &["offline_access"]);
     }
 
     fn custom_config_errors(config: &Map<String, Value>) -> Vec<String> {

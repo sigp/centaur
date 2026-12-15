@@ -3128,6 +3128,20 @@ async fn handle_python_context_request(
                 Err(error) => Err(error.to_string()),
             }
         }
+        Some("ctx.event.emit") => {
+            let event_type = required_python_string(message, "event_type", "ctx.event.emit")?;
+            let correlation_id =
+                required_python_string(message, "correlation_id", "ctx.event.emit")?;
+            let payload = message.get("payload").cloned().unwrap_or_else(|| json!({}));
+            let event_name = python_workflow_event_name(event_type, correlation_id);
+            match workflow_client
+                .emit_event(&event_name, payload, Some(WORKFLOW_QUEUE))
+                .await
+            {
+                Ok(()) => Ok(json!({ "ok": true, "event_name": event_name })),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         Some("ctx.artifact") => {
             session_runtime
                 .workflow_artifact(

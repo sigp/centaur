@@ -592,3 +592,24 @@ def test_handler_rejects_unknown_delivery_platform():
         )
 
     assert context.agent_calls == []
+
+
+def test_mattermost_chunk_limit_respects_env_override(monkeypatch):
+    monkeypatch.setenv("MATTERMOST_MAX_POST_CHARS", "12000")
+    context = FakeContext(result_text="m" * 10_000)
+    channel = "abcdefghij0123456789abcdef"
+
+    asyncio.run(
+        console_workflow.handler(
+            {
+                "prompt": "Summarize",
+                "principal": "console-user-author",
+                "channel": channel,
+                "delivery_platform": "mattermost",
+                "scheduled_task_id": "tsk_123",
+            },
+            context,
+        )
+    )
+
+    assert len(context.mattermost_calls) == 1

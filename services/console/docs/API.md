@@ -1209,7 +1209,7 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
 
 An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 
-The plain sandbox resources above (`permissions`, `oauth_apps`, `scheduled_tasks`, and `skills`) keep their entitlement-only behavior. There is no `/api/v1/sandbox/admin/*` namespace.
+The plain sandbox resources above (`permissions`, `oauth_apps`, `scheduled_tasks`, `skills`, and `workflows/runs`) keep their entitlement-only behavior. There is no `/api/v1/sandbox/admin/*` namespace.
 
 ## OAuth consent flow
 
@@ -1608,6 +1608,12 @@ These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy
 | `DELETE` | `/api/v1/sandbox/skills/:id/readers` | Revoke a read grant on an owned skill OID using `data.user`. Idempotent, and works for disabled users. |
 
 Editor responses include each editor's OID, email, name, and account status, plus the skill's current `lock_version`. The editor list follows skill visibility: every principal that can read a shared skill can also read its editor list, while a private skill's list remains visible only to its owner, readers, and editors. Adding an editor is idempotent. Reader responses (`id`, `visibility`, `readers`, `lock_version`) use the same user shape and are visible only to the owner. Read grants take effect on the next catalog request. Catalog responses include the skill ID and a checksum over the generated document. Read responses set `Cache-Control: no-store`.
+
+### Sandbox Workflow Runs
+
+`POST /api/v1/sandbox/workflows/runs`
+
+Starts a workflow that explicitly declares `"sandbox"` in `WORKFLOW_STARTERS`. Requests for workflows without `"sandbox"` in `WORKFLOW_STARTERS` (including workflows without `WORKFLOW_STARTERS`) fail closed with `403`. Body: `data.workflow_name`, optional `data.input` JSON object, and optional `data.idempotency_key`. The API injects an attested `_caller` object (`principal_id`, `principal_foreign_id`, `principal_kind`, `principal_name`, `channel_id`, `user_email`) from the sandbox entitlement JWT, overwriting any `_caller` key provided in `data.input`. Returns `201` (or `200` on idempotency hit) with `data.run_id`, `data.workflow_name`, and `data.created`.
 
 ## Proxies
 

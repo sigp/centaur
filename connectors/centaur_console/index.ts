@@ -10,6 +10,7 @@ const DEFAULT_BASE = "http://centaur-console:3000";
 const PERMISSIONS_PATH = "/api/v1/sandbox/permissions";
 const OAUTH_APPS_PATH = "/api/v1/sandbox/oauth_apps";
 const SCHEDULED_TASKS_PATH = "/api/v1/sandbox/scheduled_tasks";
+const SANDBOX_WORKFLOWS_PATH = "/api/v1/sandbox/workflows/runs";
 const BOTS_PATH = "/api/v1/sandbox/bots";
 const ADMIN_BOTS_PATH = "/api/v1/console/bots";
 const ADMIN_PRINCIPALS_PATH = "/api/v1/console/principals";
@@ -534,6 +535,35 @@ export async function run_scheduled_task(
 ): Promise<{ task: ScheduledTask }> {
   const path = `${SCHEDULED_TASKS_PATH}/${encodeURIComponent(args.task_id)}/run`;
   return { task: dataObject(await request(ctx, path, { method: "POST", label: sandbox }), sandbox) };
+}
+
+/**
+ * Start a durable workflow that explicitly opts into sandbox callers
+ * (`WORKFLOW_STARTERS = {"sandbox"}`). The server injects an attested `_caller` object naming the
+ * calling principal, channel and verified DM user email; workflows without `"sandbox"` in
+ * `WORKFLOW_STARTERS` are refused with HTTP 403.
+ */
+export async function start_workflow(
+  args: {
+    workflow_name: string;
+    input?: Record<string, unknown>;
+    idempotency_key?: string;
+  },
+  ctx: Ctx,
+): Promise<{ run: { run_id: string; workflow_name: string; created: boolean } }> {
+  const data: Record<string, unknown> = { workflow_name: args.workflow_name };
+  if (args.input !== undefined) data.input = args.input;
+  if (args.idempotency_key !== undefined) data.idempotency_key = args.idempotency_key;
+  return {
+    run: dataObject(
+      await request(ctx, SANDBOX_WORKFLOWS_PATH, {
+        method: "POST",
+        data: { data },
+        label: sandbox,
+      }),
+      sandbox,
+    ),
+  };
 }
 
 /**

@@ -8,5 +8,6 @@
   "mercator": { "refresh_scopes": true, "token_endpoint_auth_method": "client_secret_post" },
   "microsoft": { "refresh_scopes": true, "token_endpoint_auth_method": "client_secret_post" },
   "slack": { "refresh_scopes": false, "token_endpoint_auth_method": "client_secret_post" },
+  "xero": { "refresh_scopes": false, "token_endpoint_auth_method": "client_secret_basic" },
   "zoom": { "refresh_scopes": false, "token_endpoint_auth_method": "client_secret_basic" }
 }

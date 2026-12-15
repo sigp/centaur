@@ -1716,6 +1716,8 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
     );
 }
 
+static WORKFLOW_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The workflow runtime's in-process force-start path, against a real
 /// `WorkflowRuntime` and the absurd queue tables: the handler queues through
 /// the runtime production uses.
@@ -1736,8 +1738,6 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
         WorkflowRuntime,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     let Some(fixture) = Fixture::new().await else {
         return;
@@ -1866,7 +1866,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
     )
     .unwrap();
 
-    let _env_guard = ENV_LOCK.lock().await;
+    let _env_guard = WORKFLOW_ENV_LOCK.lock().await;
     let names = [
         "PYTHON_WORKFLOW_HOST_PATH",
         "WORKFLOW_DIRS",
@@ -2721,4 +2721,352 @@ async fn console_session_db_mattermost_scheduled_tasks_work_in_console_and_sandb
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn sandbox_workflows_create_run_enforces_sandbox_starter_and_injects_caller() {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use centaur_iron_control::{IronControlClient, IronControlError, Principal};
+    use centaur_sandbox_core::{
+        ObservedSandbox, SandboxBackend, SandboxError, SandboxHandle, SandboxId, SandboxIo,
+        SandboxResult, SandboxSpec, SandboxStatus,
+    };
+    use centaur_session_runtime::{SandboxRuntime, SessionPrincipalRegistrar, SessionRuntime};
+    use centaur_session_sqlx::PgSessionStore;
+    use centaur_workflows::{
+        WorkflowDiscoveryClient, WorkflowHostSandboxRuntime, WorkflowPrincipalRegistrar,
+        WorkflowRuntime,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+
+    let queues_exist: bool = sqlx::query_scalar("select to_regclass('absurd.queues') is not null")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    if !queues_exist {
+        sqlx::raw_sql(include_str!(
+            "../../../centaur-session-sqlx/migrations/0007_absurd_workflows.sql"
+        ))
+        .execute(&fixture.pool)
+        .await
+        .expect("install absurd schema in the test database");
+    }
+
+    struct TestBackend;
+    #[async_trait]
+    impl SandboxBackend for TestBackend {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        async fn create(&self, _spec: SandboxSpec) -> SandboxResult<SandboxHandle> {
+            Ok(SandboxHandle::new(
+                SandboxId::new("test-sandbox"),
+                self.name(),
+            ))
+        }
+        async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
+            Err(SandboxError::Unsupported {
+                backend: self.name(),
+                operation: "open_io",
+            })
+        }
+        async fn status(&self, _id: &SandboxId) -> SandboxResult<SandboxStatus> {
+            Ok(SandboxStatus::Running)
+        }
+        async fn observe(&self, id: &SandboxId) -> SandboxResult<ObservedSandbox> {
+            Ok(ObservedSandbox::new(
+                id.clone(),
+                self.name(),
+                SandboxStatus::Running,
+            ))
+        }
+        async fn list_observed(&self) -> SandboxResult<Vec<ObservedSandbox>> {
+            Ok(Vec::new())
+        }
+        async fn stop(&self, _id: &SandboxId) -> SandboxResult<()> {
+            Ok(())
+        }
+        async fn pause(&self, _id: &SandboxId) -> SandboxResult<()> {
+            Err(SandboxError::Unsupported {
+                backend: self.name(),
+                operation: "pause",
+            })
+        }
+        async fn resume(&self, _id: &SandboxId) -> SandboxResult<()> {
+            Err(SandboxError::Unsupported {
+                backend: self.name(),
+                operation: "resume",
+            })
+        }
+    }
+
+    struct TestRegistrar;
+    #[async_trait]
+    impl SessionPrincipalRegistrar for TestRegistrar {
+        async fn register_session(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Principal, IronControlError> {
+            Err(IronControlError::NotFound {
+                resource: "test principal",
+                ident: "sandbox-workflow".to_owned(),
+            })
+        }
+        async fn register_requester(
+            &self,
+            _thread_key: &str,
+            _metadata: Option<&Value>,
+            _create_if_missing: bool,
+        ) -> Result<Option<Principal>, IronControlError> {
+            Ok(None)
+        }
+        async fn get_tool_principal(
+            &self,
+            principal: &str,
+        ) -> Result<(Principal, Vec<String>), IronControlError> {
+            Err(IronControlError::NotFound {
+                resource: "test principal",
+                ident: principal.to_owned(),
+            })
+        }
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let allowed_name = fixture.name("sandbox-allowed");
+    let admin_only_name = fixture.name("admin-only");
+    let unrestricted_name = fixture.name("unrestricted");
+    let discovery_body = json!({
+        "workflows": [
+            {
+                "workflow_name": allowed_name,
+                "source_path": "/tmp/sandbox_allowed.py",
+                "starters": ["sandbox", "admin"]
+            },
+            {
+                "workflow_name": admin_only_name,
+                "source_path": "/tmp/admin_only.py",
+                "starters": ["admin"]
+            },
+            {
+                "workflow_name": unrestricted_name,
+                "source_path": "/tmp/unrestricted.py"
+            }
+        ]
+    })
+    .to_string();
+
+    let temp = TempDir(std::env::temp_dir().join(format!("centaur-sbx-wf-{}", fixture.unique)));
+    let workflows_dir = temp.0.join("workflows");
+    std::fs::create_dir_all(&workflows_dir).unwrap();
+    let host_path = temp.0.join("workflow_host.py");
+    std::fs::write(&host_path, "").unwrap();
+
+    let _env_guard = WORKFLOW_ENV_LOCK.lock().await;
+    let names = [
+        "PYTHON_WORKFLOW_HOST_PATH",
+        "WORKFLOW_DIRS",
+        "WORKFLOW_ENABLE_MODE",
+        "WORKFLOW_RECONCILE_INTERVAL_SECS",
+    ];
+    let saved: Vec<_> = names
+        .iter()
+        .map(|name| (*name, std::env::var_os(name)))
+        .collect();
+    // SAFETY: WORKFLOW_ENV_LOCK serializes process-environment mutation across tests.
+    unsafe {
+        std::env::set_var("PYTHON_WORKFLOW_HOST_PATH", &host_path);
+        std::env::set_var("WORKFLOW_DIRS", &workflows_dir);
+        std::env::set_var("WORKFLOW_ENABLE_MODE", "all");
+        std::env::set_var("WORKFLOW_RECONCILE_INTERVAL_SECS", "0");
+    }
+
+    let store = PgSessionStore::new(fixture.pool.clone());
+    let session_runtime = SessionRuntime::new(
+        store.clone(),
+        SandboxRuntime::backend(Arc::new(TestBackend), SandboxSpec::new("test")),
+        TestRegistrar,
+    );
+    let discovery_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let discovery_url = format!("http://{}", discovery_listener.local_addr().unwrap());
+    let server_body = discovery_body.clone();
+    let discovery_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = discovery_listener.accept().await else {
+                return;
+            };
+            let mut buffer = vec![0u8; 16 * 1024];
+            let _ = stream.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{server_body}",
+                server_body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    let workflows = WorkflowRuntime::new(
+        store,
+        session_runtime.clone(),
+        WorkflowHostSandboxRuntime::new(
+            SandboxRuntime::backend(Arc::new(TestBackend), SandboxSpec::new("test")),
+            SandboxSpec::new("workflow-host"),
+        ),
+        WorkflowDiscoveryClient::new(
+            &discovery_url,
+            &workflows_dir.to_string_lossy(),
+            std::collections::BTreeMap::new(),
+        ),
+        WorkflowPrincipalRegistrar::new(IronControlClient::new(fixture.pool.clone())),
+        None,
+    )
+    .await
+    .expect("build workflow runtime");
+
+    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+        .with_console_db(fixture.pool.clone())
+        .with_console_write_db(fixture.pool.clone())
+        .with_console_session(
+            ConsoleSessionConfig::from_settings(
+                Some(SESSION_SECRET),
+                Some("https://console.example.test"),
+            )
+            .unwrap()
+            .unwrap()
+            .with_sandbox_jwt(
+                SandboxJwtConfig::new(
+                    JWT_SECRET,
+                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                    crate::auth::SANDBOX_TOKEN_ISSUER,
+                )
+                .unwrap(),
+            ),
+        );
+    state.mark_ready(
+        session_runtime,
+        Some(workflows),
+        Some(fixture.pool.clone()),
+        None,
+    );
+    let app = build_router_with_app_state(state);
+
+    let (member_id, member_email) = fixture.user("sbx-wf-member", "active", false).await;
+    let channel_id = format!("m{}", &fixture.unique[..25]);
+    let foreign_id = format!("mattermost-channel-{channel_id}");
+    let principal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (name, foreign_id, kind, labels, console_user_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, 'mattermost_channel', '{}', $3, $4, now(), now()) RETURNING id",
+    )
+    .bind(fixture.name("sbx-wf-prn"))
+    .bind(&foreign_id)
+    .bind(member_id)
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let (proxy_id, proxy_name) = fixture.proxy(principal_id).await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let auth = format!(
+        "Bearer {}",
+        sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(
+                &oid("prx", proxy_id),
+                &proxy_name,
+                &oid("prn", principal_id),
+                now,
+            ),
+        )
+    );
+
+    // Workflows without "sandbox" in WORKFLOW_STARTERS fail closed (403).
+    for denied in [&admin_only_name, &unrestricted_name] {
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/v1/sandbox/workflows/runs",
+            &auth,
+            Some(json!({ "data": { "workflow_name": denied } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied} must fail closed");
+    }
+
+    // Opt-in workflow starts and overwrites any caller-supplied _caller object.
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/workflows/runs",
+        &auth,
+        Some(json!({
+            "data": {
+                "workflow_name": allowed_name,
+                "input": {
+                    "operation": "create_note",
+                    "_caller": {
+                        "user_email": "spoofed@example.test",
+                        "principal_foreign_id": "spoofed"
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["data"]["created"], true);
+    let run_id = created["data"]["run_id"].as_str().unwrap();
+
+    let queued_params: Value = sqlx::query_scalar(
+        "select params from absurd.t_centaur_workflows \
+         where params->>'workflow_name' = $1 \
+         limit 1",
+    )
+    .bind(&allowed_name)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(queued_params["input"]["operation"], json!("create_note"));
+    assert_eq!(
+        queued_params["input"]["_caller"]["principal_foreign_id"],
+        json!(foreign_id)
+    );
+    assert_eq!(
+        queued_params["input"]["_caller"]["channel_id"],
+        json!(channel_id)
+    );
+    assert_eq!(
+        queued_params["input"]["_caller"]["user_email"],
+        json!(member_email)
+    );
+    let queued_run: bool = sqlx::query_scalar(
+        "select exists(select 1 from absurd.r_centaur_workflows where run_id = $1::uuid)",
+    )
+    .bind(run_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(queued_run);
+
+    discovery_server.abort();
+    for (name, value) in saved {
+        // SAFETY: WORKFLOW_ENV_LOCK is still held while restoring env vars.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
 }

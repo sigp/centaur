@@ -161,6 +161,11 @@ pub(crate) fn sandbox(routes: GuardedRoutes) -> GuardedRoutes {
                 .delete(sandbox_skills_remove_reader),
             Capability::SandboxSkills,
         )
+        .sandbox(
+            "/workflows/runs",
+            post(sandbox_workflows_create_run),
+            Capability::SandboxPermissions,
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -1066,6 +1071,136 @@ fn sandbox_write_response(write: db::TaskWrite, status: StatusCode) -> Response 
             .into_response(),
         None => invalid(write.errors),
     }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SandboxWorkflowRunData {
+    #[serde(default)]
+    workflow_name: String,
+    #[serde(default)]
+    input: Option<Value>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+/// Start a workflow that explicitly opted into `WORKFLOW_STARTERS = {"sandbox"}`.
+///
+/// Always fail-closed for workflows without `"sandbox"` in `WORKFLOW_STARTERS`
+/// (including unrestricted workflows). Injects an unforgeable `_caller` object
+/// from the verified sandbox principal so the workflow knows which channel or
+/// user submitted the request.
+async fn sandbox_workflows_create_run(
+    State(state): State<AppState>,
+    context: SandboxContext,
+    ConsoleData(data): ConsoleData<SandboxWorkflowRunData>,
+) -> Result<Response, ApiError> {
+    let workflow_name = data.workflow_name.trim();
+    if workflow_name.is_empty() {
+        return Ok(no_store(
+            ConsoleError::unprocessable("workflow_name can't be blank").into_response(),
+        ));
+    }
+    let workflows = state.workflows().map_err(|error| {
+        ApiError::ServiceUnavailable(format!("workflow runtime is unavailable: {error}"))
+    })?;
+    let starters = workflows.workflow_starters(workflow_name);
+    if !starters.as_ref().is_some_and(|allowed| allowed.contains("sandbox")) {
+        return Ok(no_store(
+            ConsoleError::new(
+                StatusCode::FORBIDDEN,
+                format!("workflow {workflow_name:?} is not enabled for sandbox callers"),
+            )
+            .into_response(),
+        ));
+    }
+    let pool = pool(&state)?;
+    let Some(principal) = sandbox_principal(&pool, &context).await? else {
+        return Ok(no_store(sandbox_forbidden()));
+    };
+    let mut input = match data.input {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Ok(no_store(
+                ConsoleError::unprocessable("input must be a JSON object").into_response(),
+            ));
+        }
+    };
+    let channel_id = principal
+        .slack_channel_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            principal
+                .foreign_id
+                .as_deref()
+                .and_then(db::mattermost_channel_id_from_foreign_id)
+                .map(str::to_owned)
+        });
+    let user_id = if let Some(user_id) = principal.console_user_id {
+        Some(user_id)
+    } else if principal
+        .foreign_id
+        .as_deref()
+        .and_then(db::mattermost_channel_id_from_foreign_id)
+        .is_some()
+    {
+        db::mattermost_dm_owner_for_principal(&pool, principal.id)
+            .await
+            .map_err(internal)?
+    } else {
+        None
+    };
+    let user_email = match user_id {
+        Some(user_id) => centaur_console_db::find_console_user(&pool, user_id)
+            .await
+            .map_err(internal)?
+            .filter(|user| user.status == ConsoleUserStatus::Active)
+            .map(|user| user.email),
+        None => None,
+    };
+    input.insert(
+        "_caller".to_owned(),
+        json!({
+            "principal_id": model::Principal::oid(principal.id),
+            "principal_foreign_id": principal.foreign_id,
+            "principal_kind": principal.kind,
+            "principal_name": principal.name,
+            "channel_id": channel_id,
+            "user_email": user_email,
+        }),
+    );
+    let idempotency_key = data
+        .idempotency_key
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty());
+    let response = workflows
+        .create_run(CreateWorkflowRunRequest {
+            workflow_name: workflow_name.to_owned(),
+            input: Value::Object(input),
+            idempotency_key,
+            harness_type: None,
+            max_attempts: None,
+        })
+        .await?;
+    let status = if response.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok(no_store(
+        (
+            status,
+            Json(DataPayload {
+                data: json!({
+                    "run_id": response.run_id,
+                    "workflow_name": workflow_name,
+                    "created": response.created,
+                }),
+            }),
+        )
+            .into_response(),
+    ))
 }
 
 // ---------------------------------------------------------------------------

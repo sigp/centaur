@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -15,8 +16,9 @@ SLACK_MESSAGE_CHUNK_MAX_LENGTH = 3_800
 # Slack section block text is limited to 3,000 characters.
 SLACK_SECTION_MAX_LENGTH = 3_000
 MATTERMOST_MESSAGE_MAX_LENGTH = 50_000
-# Stay below Mattermost's 16,383-character post limit.
-MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH = 15_500
+# Stay below 4,000-character Mattermost server post limits by default; servers
+# with larger limits can raise this via MATTERMOST_MAX_POST_CHARS.
+MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH = 3_800
 SLACK_USER_ID_PATTERN = re.compile(r"[UW][A-Z0-9]{8,}")
 MATTERMOST_CHANNEL_ID_PATTERN = re.compile(r"[a-z0-9]{26}")
 SCHEDULED_TASK_FOOTER = "Sent by <@{slack_user_id}>'s scheduled task"
@@ -68,16 +70,29 @@ def _delivery_platform(params: dict[str, Any], channel: str) -> str:
     return platform
 
 
+def _mattermost_chunk_limit() -> int:
+    raw = os.environ.get("MATTERMOST_MAX_POST_CHARS", "").strip()
+    if raw:
+        try:
+            limit = int(raw)
+        except ValueError:
+            limit = 0
+        if limit >= 200:
+            return min(limit, MATTERMOST_MESSAGE_MAX_LENGTH)
+    return MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH
+
+
 async def _deliver_to_mattermost(
     ctx: Any,
     channel: str,
     text: str,
 ) -> Any:
+    chunk_limit = _mattermost_chunk_limit()
     footer = f"_{SCHEDULED_TASK_FOOTER_FALLBACK}_"
     footer_suffix = f"\n\n{footer}"
     body_limit = MATTERMOST_MESSAGE_MAX_LENGTH - len(footer_suffix)
-    chunks = _split_slack_text(text[:body_limit], MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH)
-    if len(chunks[-1]) + len(footer_suffix) <= MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH:
+    chunks = _split_slack_text(text[:body_limit], chunk_limit)
+    if len(chunks[-1]) + len(footer_suffix) <= chunk_limit:
         chunks[-1] = f"{chunks[-1]}{footer_suffix}"
     else:
         chunks.append(footer)

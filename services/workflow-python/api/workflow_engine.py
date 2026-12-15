@@ -143,6 +143,22 @@ class WorkflowContext:
             request["timeout_seconds"] = duration_seconds(timeout)
         return await self._rpc.request(request)
 
+    async def emit_event(
+        self,
+        event_type: str,
+        correlation_id: str,
+        payload: Any = None,
+    ) -> dict[str, Any]:
+        """Emit a durable workflow event to wake a matching wait_for_event."""
+        return await self._rpc.request(
+            {
+                "type": "ctx.event.emit",
+                "event_type": event_type,
+                "correlation_id": correlation_id,
+                "payload": {} if payload is None else payload,
+            }
+        )
+
     async def save_artifact(self, *, path: str, name: str, step: str | None = None) -> Any:
         """Save a file from this task's leased Hand. Use distinct steps for revisions."""
         async def save() -> Any:
