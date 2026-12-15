@@ -107,6 +107,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "repo-cache") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      # The pause container becomes PID 1 and reaps orphaned processes.
+      # repo-cache-sync doesn't reap processes it didn't start.
+      shareProcessNamespace: true
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}

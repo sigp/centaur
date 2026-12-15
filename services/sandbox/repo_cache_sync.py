@@ -202,6 +202,13 @@ class RepoCacheSync:
             ["config", "--global", "init.defaultBranch", "main"],
             "git init.defaultBranch",
         )
+        # Since git 2.47, every fetch starts a detached `git maintenance run
+        # --auto`, even with gc.auto=0. When this script runs as PID 1, nothing
+        # reaps that orphan, so each fetch would leave a zombie process behind.
+        self._run_git(
+            ["config", "--global", "maintenance.auto", "false"],
+            "git maintenance.auto",
+        )
 
     def _run_git(self, args: list[str], label: str) -> subprocess.CompletedProcess[str]:
         if self.git_env is None:
