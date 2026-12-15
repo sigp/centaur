@@ -14,9 +14,12 @@ An overlay is a separate Git repo listed in Helm values under
 the API pod reads those checkouts from `/var/lib/centaur/repos`, and sandbox
 pods read the same revisions from `/home/agent/github`.
 
-Later overlay sources shadow earlier ones when a tool, workflow, or skill name
-collides. This lets the base Centaur repo stay generic while each deployment
-layers in reviewed organization behavior.
+Later overlay sources shadow earlier ones when a tool or skill name collides.
+For workflows, the first overlay in `overlays.sources` wins when a workflow name
+or derived `workflow-<slug>` principal collides, so team overlays listed after a
+primary org overlay cannot shadow org-owned workflows. This lets the base Centaur
+repo stay generic while each deployment layers in reviewed organization and team
+behavior.
 
 ## Overlay layout
 
@@ -88,6 +91,50 @@ surface for a source:
 For compatibility, when `overlays.sources` is empty the chart maps
 `toolServer.repo`, `toolServer.ref`, `toolServer.subdir`, and
 `toolServer.extraSources[]` into the same ordered overlay list.
+
+## Scoped team workflow policies
+
+List trusted org-level overlays first without a `workflowPolicy`, and attach a
+`workflowPolicy` map to team overlays that ship their own workflows:
+
+```yaml
+overlays:
+  sources:
+    - repo: your-org/centaur-org
+      ref: main
+      visibility: private
+
+    - repo: your-org/centaur-team-ops
+      ref: main
+      visibility: private
+      workflowPolicy:
+        allowedMattermostChannels: ["aaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        allowCallerChannel: true
+        allowedAgentPrincipals: ["team-ops-worker"]
+```
+
+When a source sets `workflowPolicy` (even `{}`), `api-rs` renders it into
+`WORKFLOW_OVERLAY_POLICIES` and enforces least-privilege boundaries on every
+workflow discovered under that source:
+
+- **Isolated workflow principal**: workflows never inherit the shared
+  `workflow-host` principal; omitted `WORKFLOW_PRINCIPAL` derives an isolated
+  `workflow-<slug>` principal, and explicit principal references must appear in
+  `allowedPrincipals`.
+- **No database env by default**: `DATABASE_URL` and `CENTAUR_POSTGRES_DSN` are
+  stripped from the workflow-host sandbox unless `allowDatabase: true`.
+- **Scoped channels and buttons**: `ctx.post_to_mattermost`,
+  `ctx.update_mattermost`, `ctx.post_to_slack`, and `ctx.update_slack` only
+  allow channels listed in `allowedMattermostChannels` / `allowedSlackChannels`
+  (plus the server-attested sandbox caller channel when `allowCallerChannel: true`).
+  Signed workflow buttons can only target workflows in the same overlay or
+  `allowedStartWorkflows`.
+- **Scoped agents, child workflows, and events**: `ctx.agent_turn` /
+  `ctx.run_agents` default to the workflow's own principal, restrict explicit
+  principals to `allowedAgentPrincipals`, and reject explicit `thread_key`
+  overrides unless `allowArbitraryThreadKeys: true`. `ctx.start_workflow` is
+  limited to same-overlay workflows plus `allowedStartWorkflows`, durable events
+  are auto-namespaced per overlay, and HTTP webhooks require `allowWebhooks: true`.
 
 ## Mount paths
 

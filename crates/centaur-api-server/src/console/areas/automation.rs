@@ -1175,13 +1175,16 @@ async fn sandbox_workflows_create_run(
         .map(|key| key.trim().to_owned())
         .filter(|key| !key.is_empty());
     let response = workflows
-        .create_run(CreateWorkflowRunRequest {
-            workflow_name: workflow_name.to_owned(),
-            input: Value::Object(input),
-            idempotency_key,
-            harness_type: None,
-            max_attempts: None,
-        })
+        .create_sandbox_run(
+            CreateWorkflowRunRequest {
+                workflow_name: workflow_name.to_owned(),
+                input: Value::Object(input),
+                idempotency_key,
+                harness_type: None,
+                max_attempts: None,
+            },
+            channel_id,
+        )
         .await?;
     let status = if response.created {
         StatusCode::CREATED

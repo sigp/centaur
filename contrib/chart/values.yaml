@@ -270,6 +270,19 @@ overlays:
   #   toolsSubdir: ""
   #   skillsSubdir: ""
   #   connectorsSubdir: ""
+  #   # Optional per-overlay workflow isolation policy. Set to `{}` for strict
+  #   # defaults (own derived workflow-<slug> principal, no DB access, no foreign
+  #   # channels/principals/events/webhooks) and allowlist only what the team needs.
+  #   workflowPolicy:
+  #     allowedMattermostChannels: []
+  #     allowCallerChannel: false
+  #     allowedSlackChannels: []
+  #     allowedAgentPrincipals: []
+  #     allowedPrincipals: []
+  #     allowedStartWorkflows: []
+  #     allowDatabase: false
+  #     allowArbitraryThreadKeys: false
+  #     allowWebhooks: false
 
 codex:
   # Operator-defined OpenAI-compatible Responses providers. Each provider is

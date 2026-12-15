@@ -1562,6 +1562,29 @@ class DiscoveryServerTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual([w["workflow_name"] for w in body["workflows"]], ["same"])
 
+    def test_cross_overlay_duplicate_keeps_first_overlay_without_failing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / "primary"
+            second = Path(tmp) / "secondary"
+            first.mkdir()
+            second.mkdir()
+            (first / "sync.py").write_text(
+                'WORKFLOW_NAME = "shared_sync"\n\nasync def handler(inp, ctx):\n    return "primary"\n'
+            )
+            (second / "shadow.py").write_text(
+                'WORKFLOW_NAME = "shared_sync"\n\nasync def handler(inp, ctx):\n    return "shadow"\n'
+            )
+            (second / "own.py").write_text(
+                'WORKFLOW_NAME = "secondary_own"\n\nasync def handler(inp, ctx):\n    return "own"\n'
+            )
+            with self.discovery_server() as base:
+                status, body = discover(base, f"{first}:{second}")
+                self.assertEqual(status, 200)
+                by_name = {w["workflow_name"]: w["source_path"] for w in body["workflows"]}
+                self.assertEqual(sorted(by_name), ["secondary_own", "shared_sync"])
+                self.assertTrue(by_name["shared_sync"].endswith("/primary/sync.py"))
+                self.assertTrue(by_name["secondary_own"].endswith("/secondary/own.py"))
+
     def test_output_from_workflow_code_does_not_affect_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "noisy.py").write_text(

@@ -218,7 +218,38 @@
               "skillsSubdir": { "type": "string" },
               "connectorsSubdir": { "type": "string" },
               "promptPath": { "type": "string" },
-              "personasSubdir": { "type": "string" }
+              "personasSubdir": { "type": "string" },
+              "workflowPolicy": {
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "allowedPrincipals": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "allowedAgentPrincipals": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "allowedMattermostChannels": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "allowCallerChannel": { "type": "boolean" },
+                  "allowedSlackChannels": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "allowedStartWorkflows": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 }
+                  },
+                  "allowDatabase": { "type": "boolean" },
+                  "allowArbitraryThreadKeys": { "type": "boolean" },
+                  "allowWebhooks": { "type": "boolean" }
+                }
+              }
             },
             "required": ["repo"]
           }

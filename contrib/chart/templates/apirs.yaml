@@ -20,6 +20,7 @@
 {{- $connectorDirs := list -}}
 {{- $overlayPromptPaths := list -}}
 {{- $sandboxWorkflowDirList := list -}}
+{{- $workflowOverlayPolicies := list -}}
 {{- $skillDirs := list -}}
 {{- $publicSkillDirs := list -}}
 {{- $overlayRepoDirs := list -}}
@@ -47,7 +48,12 @@
 {{- end -}}
 {{- end -}}
 {{- with (get $source "workflowsSubdir") -}}
-{{- $sandboxWorkflowDirList = append $sandboxWorkflowDirList (printf "/home/agent/github/%s/%s" $repo .) -}}
+{{- $workflowDir := printf "/home/agent/github/%s/%s" $repo . -}}
+{{- $sandboxWorkflowDirList = append $sandboxWorkflowDirList $workflowDir -}}
+{{- if and (hasKey $source "workflowPolicy") (kindIs "map" (get $source "workflowPolicy")) -}}
+{{- $policy := mergeOverwrite (dict "id" $repo "path_prefix" $workflowDir) (deepCopy (get $source "workflowPolicy")) -}}
+{{- $workflowOverlayPolicies = append $workflowOverlayPolicies $policy -}}
+{{- end -}}
 {{- end -}}
 {{- with (get $source "skillsSubdir") -}}
 {{- $skillDir := printf "/home/agent/github/%s/%s" $repo . -}}
@@ -484,6 +490,10 @@ spec:
 {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
             - name: KUBERNETES_WORKFLOW_DIRS
               value: {{ $sandboxWorkflowDirs | quote }}
+{{- end }}
+{{- if and .Values.repoCache.enabled (gt (len $workflowOverlayPolicies) 0) (not (hasKey .Values.apiRs.extraEnv "WORKFLOW_OVERLAY_POLICIES")) }}
+            - name: WORKFLOW_OVERLAY_POLICIES
+              value: {{ toJson $workflowOverlayPolicies | quote }}
 {{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "WORKFLOW_ENABLE_MODE") }}
             - name: WORKFLOW_ENABLE_MODE

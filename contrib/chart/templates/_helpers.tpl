@@ -238,6 +238,9 @@ runtime, so the defaults are safe for repos that only carry some surfaces.
 {{- $_ := set $source "promptPath" "services/sandbox/SYSTEM_PROMPT.md" -}}
 {{- end -}}
 {{- with .personasSubdir }}{{- $_ := set $source "personasSubdir" . -}}{{- end -}}
+{{- if and (hasKey . "workflowPolicy") (kindIs "map" .workflowPolicy) -}}
+{{- $_ := set $source "workflowPolicy" .workflowPolicy -}}
+{{- end -}}
 {{- $sources = append $sources $source -}}
 {{- end -}}
 {{- end -}}

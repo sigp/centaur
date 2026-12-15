@@ -647,6 +647,19 @@ trigger key is configured, Centaur uses the raw body SHA-256 hash.
 The webhook endpoint returns `202` when it creates a new run and `200` when the
 same trigger key maps to an existing run.
 
+## Per-overlay isolation (`workflowPolicy`)
+
+To let team overlay repos own workflows safely alongside org-level workflows,
+attach `workflowPolicy` to each team source in `overlays.sources` (rendered as
+`WORKFLOW_OVERLAY_POLICIES` on `api-rs`). Workflows in a scoped overlay always
+run under an isolated `workflow-<slug>` principal (never the shared
+`workflow-host`), have database connection strings stripped by default, have
+durable events namespaced to their overlay, and can only post to allowlisted
+channels, start same-overlay workflows, or run agent turns as their own
+principal or `allowedAgentPrincipals`. See
+[Using an overlay](/extend/overlay#scoped-team-workflow-policies) for the full
+policy schema.
+
 ## Verify
 
 After deploying an overlay, check the `workflow-discovery` pod's logs for

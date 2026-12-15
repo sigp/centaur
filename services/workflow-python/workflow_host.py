@@ -136,13 +136,15 @@ def workflow_enabled(workflow_name: str) -> bool:
 
 
 def configure_workflow_import_paths(dirs: list[Path]) -> None:
+    # Append in overlay order so earlier/primary overlays keep import precedence
+    # and later overlays cannot shadow stdlib or earlier overlay helper modules.
     for directory in dirs:
         candidate_paths = [directory.parent, directory]
         if directory.name == "workflows":
             candidate_paths.append(directory.parent / "services" / "api")
         for path in candidate_paths:
             if path.is_dir() and str(path) not in sys.path:
-                sys.path.insert(0, str(path))
+                sys.path.append(str(path))
 
 
 def module_name_for(path: Path) -> str:
@@ -218,6 +220,7 @@ def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkf
     dirs = workflow_dirs(raw_dirs)
     configure_workflow_import_paths(dirs)
     discovered: dict[str, RegisteredWorkflow] = {}
+    discovered_dirs: dict[str, Path] = {}
     for directory in dirs:
         for path in sorted(directory.rglob("*.py")):
             if path.name == "__init__.py" or path.name.startswith("_"):
@@ -226,6 +229,15 @@ def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkf
             if workflow_name is None:
                 continue
             if not workflow_enabled(workflow_name):
+                continue
+            if workflow_name in discovered and discovered_dirs[workflow_name] != directory:
+                # First overlay directory wins; a later overlay must neither shadow
+                # an earlier overlay's workflow nor crash cluster-wide discovery.
+                print(
+                    f"workflow_cross_overlay_duplicate_ignored name={workflow_name!r} "
+                    f"kept={discovered[workflow_name].source_path} ignored={path}",
+                    file=sys.stderr,
+                )
                 continue
             try:
                 registered = load_workflow_file(path)
@@ -242,8 +254,16 @@ def discover_workflows(raw_dirs: str | None = None) -> dict[str, RegisteredWorkf
                 )
                 continue
             if registered.workflow_name in discovered:
+                if discovered_dirs[registered.workflow_name] != directory:
+                    print(
+                        f"workflow_cross_overlay_duplicate_ignored name={registered.workflow_name!r} "
+                        f"kept={discovered[registered.workflow_name].source_path} ignored={path}",
+                        file=sys.stderr,
+                    )
+                    continue
                 raise RuntimeError(f"duplicate workflow name {registered.workflow_name!r}")
             discovered[registered.workflow_name] = registered
+            discovered_dirs[registered.workflow_name] = directory
     return discovered
 
 

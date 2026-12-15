@@ -50,6 +50,54 @@ pub fn is_valid_channel_id(channel_id: &str) -> bool {
             .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
 }
 
+/// Collect every `workflow_name` targeted by workflow action buttons inside a
+/// Mattermost post's `props` tree before signing.
+pub fn inspect_target_workflows(props: &Value) -> Result<Vec<String>, WorkflowRuntimeError> {
+    fn visit(value: &Value, targets: &mut Vec<String>) -> Result<(), WorkflowRuntimeError> {
+        if let Some(integration) = value.get("integration").and_then(Value::as_object) {
+            if let Some(context) = integration.get("context").and_then(Value::as_object)
+                && context
+                    .get("centaur_workflow_action")
+                    .and_then(Value::as_str)
+                    .and_then(|action_id| action_id.strip_prefix(PREFIX))
+                    .is_some()
+            {
+                let invalid = || WorkflowRuntimeError::BadRequest(INVALID.into());
+                let target: Target = serde_json::from_str(
+                    context
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(invalid)?,
+                )
+                .map_err(|_| invalid())?;
+                if target.workflow_name.trim().is_empty() {
+                    return Err(invalid());
+                }
+                targets.push(target.workflow_name);
+            }
+            return Ok(());
+        }
+        match value {
+            Value::Array(values) => {
+                for item in values {
+                    visit(item, targets)?;
+                }
+            }
+            Value::Object(values) => {
+                for item in values.values() {
+                    visit(item, targets)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let mut targets = Vec::new();
+    visit(props, &mut targets)?;
+    Ok(targets)
+}
+
 /// Sign workflow actions in a Mattermost post's `props` tree.
 ///
 /// Plain Mattermost posts are left unchanged and do not require the public
@@ -332,5 +380,13 @@ mod tests {
             message: None,
         };
         assert!(crate::slack_buttons::verify(slack, b"test-secret").is_err());
+    }
+
+    #[test]
+    fn inspect_target_workflows_lists_action_targets() {
+        let posted = message();
+        let targets = inspect_target_workflows(&posted["props"]).unwrap();
+        assert_eq!(targets, vec!["review"]);
+        assert!(inspect_target_workflows(&json!({"attachments": []})).unwrap().is_empty());
     }
 }

@@ -56,6 +56,44 @@ pub fn sign_message(message: &mut Value, secret: &[u8]) -> Result<(), WorkflowRu
     sign_message_for_bot(message, secret, None)
 }
 
+/// Inspect Slack `blocks` for workflow action buttons and return every
+/// target `workflow_name` they request signing for.
+pub fn inspect_target_workflows(blocks: &Value) -> Result<Vec<String>, WorkflowRuntimeError> {
+    fn visit(value: &Value, targets: &mut Vec<String>) -> Result<(), WorkflowRuntimeError> {
+        if value["type"] == "button"
+            && value["action_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(PREFIX))
+        {
+            let invalid = || WorkflowRuntimeError::BadRequest(INVALID.into());
+            let target: Target = serde_json::from_str(value["value"].as_str().ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            let name = target.workflow_name.trim();
+            if name.is_empty() {
+                return Err(invalid());
+            }
+            targets.push(name.to_owned());
+        }
+        match value {
+            Value::Array(values) => {
+                for item in values {
+                    visit(item, targets)?;
+                }
+            }
+            Value::Object(values) => {
+                for item in values.values() {
+                    visit(item, targets)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut targets = Vec::new();
+    visit(blocks, &mut targets)?;
+    Ok(targets)
+}
+
 /// Sign workflow buttons in `message`, binding an optional `bot_id` into the
 /// authenticated claims so button feedback updates use the same Slack bot.
 pub fn sign_message_for_bot(
@@ -280,5 +318,14 @@ mod tests {
             parts[2]
         );
         assert!(verify(invocation(forged), b"test-secret").is_err());
+    }
+
+    #[test]
+    fn inspect_target_workflows_lists_slack_button_targets() {
+        let posted = message();
+        assert_eq!(
+            inspect_target_workflows(&posted["blocks"]).unwrap(),
+            vec!["review".to_owned()]
+        );
     }
 }

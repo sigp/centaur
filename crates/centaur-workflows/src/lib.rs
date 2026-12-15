@@ -70,6 +70,7 @@ const WORKFLOW_RECONCILE_INTERVAL_SECS_ENV: &str = "WORKFLOW_RECONCILE_INTERVAL_
 const DEFAULT_WORKFLOW_RECONCILE_INTERVAL_SECS: u64 = 60;
 const WORKFLOW_ENABLE_MODE_ENV: &str = "WORKFLOW_ENABLE_MODE";
 const WORKFLOW_ALLOWED_NAMES_ENV: &str = "WORKFLOW_ALLOWED_NAMES";
+const WORKFLOW_OVERLAY_POLICIES_ENV: &str = "WORKFLOW_OVERLAY_POLICIES";
 const MAX_LIST_RUNS_LIMIT: i64 = 1_000;
 /// How many consecutive reconcile passes a workflow must be missing from
 /// discovery before its active tasks are cancelled. 0 disables reaping.
@@ -207,6 +208,259 @@ impl WorkflowEnablement {
         metadata
             .starters
             .retain(|workflow_name, _| self.is_enabled(workflow_name));
+        metadata.overlay_registry.retain(|workflow_name| self.is_enabled(workflow_name));
+    }
+}
+
+/// Per-overlay workflow isolation policy configured via
+/// `WORKFLOW_OVERLAY_POLICIES` (or Helm `overlays.sources[].workflowPolicy`).
+///
+/// Overlays without a matching policy keep full trust (for the primary org
+/// overlay). Overlays with a matching policy are confined to their own
+/// workflow principals, channels, events, child workflows, and agent
+/// principals so team repos can safely host workflows without crossing into
+/// another overlay's secrets or channels.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+pub struct OverlayWorkflowPolicy {
+    pub id: String,
+    #[serde(alias = "pathPrefix")]
+    pub path_prefix: String,
+    #[serde(default, alias = "allowedPrincipals")]
+    pub allowed_principals: BTreeSet<String>,
+    #[serde(default, alias = "allowedAgentPrincipals")]
+    pub allowed_agent_principals: BTreeSet<String>,
+    #[serde(default, alias = "allowedMattermostChannels")]
+    pub allowed_mattermost_channels: BTreeSet<String>,
+    #[serde(default, alias = "allowCallerChannel")]
+    pub allow_caller_channel: bool,
+    #[serde(default, alias = "allowedSlackChannels")]
+    pub allowed_slack_channels: BTreeSet<String>,
+    #[serde(default, alias = "allowedStartWorkflows")]
+    pub allowed_start_workflows: BTreeSet<String>,
+    #[serde(default, alias = "allowDatabase")]
+    pub allow_database: bool,
+    #[serde(default, alias = "allowArbitraryThreadKeys")]
+    pub allow_arbitrary_thread_keys: bool,
+    #[serde(default, alias = "allowWebhooks")]
+    pub allow_webhooks: bool,
+}
+
+impl OverlayWorkflowPolicy {
+    fn matches_source_path(&self, source_path: &str) -> bool {
+        let prefix = normalize_overlay_path(&self.path_prefix);
+        if prefix.is_empty() {
+            return false;
+        }
+        let source = normalize_overlay_path(source_path);
+        source == prefix
+            || source
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn normalize_overlay_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    // repo-cache mounts private repos under /home/agent/github/private/<owner>/<repo>
+    // while Helm values reference /home/agent/github/<owner>/<repo> (symlinked in sandboxes).
+    if let Some(rest) = trimmed.strip_prefix("/home/agent/github/private/") {
+        format!("/home/agent/github/{rest}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn load_overlay_workflow_policies() -> Result<Vec<OverlayWorkflowPolicy>, WorkflowRuntimeError> {
+    let raw = env::var(WORKFLOW_OVERLAY_POLICIES_ENV).unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let policies: Vec<OverlayWorkflowPolicy> = serde_json::from_str(trimmed).map_err(|error| {
+        WorkflowRuntimeError::BadRequest(format!(
+            "invalid {WORKFLOW_OVERLAY_POLICIES_ENV} JSON: {error}"
+        ))
+    })?;
+    for policy in &policies {
+        if policy.id.trim().is_empty() || policy.path_prefix.trim().is_empty() {
+            return Err(WorkflowRuntimeError::BadRequest(format!(
+                "every entry in {WORKFLOW_OVERLAY_POLICIES_ENV} requires non-empty id and path_prefix"
+            )));
+        }
+    }
+    Ok(policies)
+}
+
+#[derive(Clone, Debug, Default)]
+struct WorkflowOverlayRegistry {
+    workflow_overlays: BTreeMap<String, String>,
+    workflow_dirs: BTreeMap<String, String>,
+    workflow_policies: BTreeMap<String, OverlayWorkflowPolicy>,
+}
+
+impl WorkflowOverlayRegistry {
+    fn retain(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+        self.workflow_overlays
+            .retain(|workflow_name, _| predicate(workflow_name));
+        self.workflow_dirs
+            .retain(|workflow_name, _| predicate(workflow_name));
+        self.workflow_policies
+            .retain(|workflow_name, _| predicate(workflow_name));
+    }
+
+    fn overlay_for_workflow(&self, workflow_name: &str) -> Option<&str> {
+        self.workflow_overlays.get(workflow_name).map(String::as_str)
+    }
+}
+
+#[derive(Clone, Default)]
+struct WorkflowExecutionScope {
+    policy: Option<OverlayWorkflowPolicy>,
+    own_principal: Option<String>,
+    overlay_registry: Arc<RwLock<WorkflowOverlayRegistry>>,
+}
+
+impl WorkflowExecutionScope {
+    fn scoped_event_type<'a>(&self, event_type: &'a str) -> std::borrow::Cow<'a, str> {
+        match &self.policy {
+            Some(policy) => std::borrow::Cow::Owned(format!("overlay:{}:{event_type}", policy.id)),
+            None => std::borrow::Cow::Borrowed(event_type),
+        }
+    }
+
+    fn enforce_agent_turn_args(&self, args: &mut Value) -> Result<(), WorkflowRuntimeError> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        if !policy.allow_arbitrary_thread_keys
+            && args
+                .get("thread_key")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.trim().is_empty())
+        {
+            return Err(WorkflowRuntimeError::Disabled(format!(
+                "overlay {:?} workflows cannot specify an explicit thread_key",
+                policy.id
+            )));
+        }
+        let requested_principal = parse_agent_principal(args)?;
+        match requested_principal {
+            Some(principal) => {
+                let is_own = self
+                    .own_principal
+                    .as_deref()
+                    .is_some_and(|own| own == principal);
+                if !is_own && !policy.allowed_agent_principals.contains(&principal) {
+                    return Err(WorkflowRuntimeError::Disabled(format!(
+                        "overlay {:?} workflow is not allowed to run agent turn as principal {:?}",
+                        policy.id, principal
+                    )));
+                }
+            }
+            None => {
+                let own = self.own_principal.as_deref().ok_or_else(|| {
+                    WorkflowRuntimeError::Disabled(format!(
+                        "overlay {:?} workflow has no scoped principal for ctx.agent_turn",
+                        policy.id
+                    ))
+                })?;
+                if let Some(object) = args.as_object_mut() {
+                    object.insert("principal".to_owned(), json!(own));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_start_workflow(&self, target_workflow: &str) -> Result<(), WorkflowRuntimeError> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        if policy.allowed_start_workflows.contains(target_workflow) {
+            return Ok(());
+        }
+        let same_overlay = self
+            .overlay_registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .overlay_for_workflow(target_workflow)
+            .is_some_and(|overlay_id| overlay_id == policy.id);
+        if same_overlay {
+            return Ok(());
+        }
+        Err(WorkflowRuntimeError::Disabled(format!(
+            "overlay {:?} workflow cannot start or target workflow {:?}",
+            policy.id, target_workflow
+        )))
+    }
+
+    fn attested_caller_channel(input: &WorkflowTaskInput) -> Option<&str> {
+        input
+            .attested_caller_channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|channel| !channel.is_empty())
+    }
+
+    fn check_mattermost_channel(
+        &self,
+        channel: &str,
+        input: &WorkflowTaskInput,
+    ) -> Result<(), WorkflowRuntimeError> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        if policy.allowed_mattermost_channels.contains(channel) {
+            return Ok(());
+        }
+        if policy.allow_caller_channel
+            && Self::attested_caller_channel(input).is_some_and(|caller| caller == channel)
+        {
+            return Ok(());
+        }
+        Err(WorkflowRuntimeError::Disabled(format!(
+            "overlay {:?} workflow is not allowed to post or update in Mattermost channel {:?}",
+            policy.id, channel
+        )))
+    }
+
+    fn check_mattermost_props(&self, props: Option<&Value>) -> Result<(), WorkflowRuntimeError> {
+        if self.policy.is_none() {
+            return Ok(());
+        }
+        let Some(props) = props else {
+            return Ok(());
+        };
+        for target in mattermost_buttons::inspect_target_workflows(props)? {
+            self.check_start_workflow(&target)?;
+        }
+        Ok(())
+    }
+
+    fn check_slack_channel(&self, channel: &str) -> Result<(), WorkflowRuntimeError> {
+        let Some(policy) = &self.policy else {
+            return Ok(());
+        };
+        if policy.allowed_slack_channels.contains(channel) {
+            return Ok(());
+        }
+        Err(WorkflowRuntimeError::Disabled(format!(
+            "overlay {:?} workflow is not allowed to post or update in Slack channel {:?}",
+            policy.id, channel
+        )))
+    }
+
+    fn check_slack_blocks(&self, blocks: Option<&Value>) -> Result<(), WorkflowRuntimeError> {
+        if self.policy.is_none() {
+            return Ok(());
+        }
+        let Some(blocks) = blocks else {
+            return Ok(());
+        };
+        for target in slack_buttons::inspect_target_workflows(blocks)? {
+            self.check_start_workflow(&target)?;
+        }
+        Ok(())
     }
 }
 
@@ -224,6 +478,7 @@ pub struct WorkflowHostSandboxRuntime {
     runtime: SandboxRuntime,
     spec: SandboxSpec,
     workflow_principals: Arc<RwLock<WorkflowPrincipalAssignments>>,
+    overlay_registry: Arc<RwLock<WorkflowOverlayRegistry>>,
 }
 
 #[derive(Clone, Default)]
@@ -261,6 +516,7 @@ impl WorkflowHostSandboxRuntime {
             runtime,
             spec,
             workflow_principals: Arc::new(RwLock::new(WorkflowPrincipalAssignments::default())),
+            overlay_registry: Arc::new(RwLock::new(WorkflowOverlayRegistry::default())),
         }
     }
 
@@ -277,6 +533,42 @@ impl WorkflowHostSandboxRuntime {
             required,
             registered,
         };
+    }
+
+    fn update_workflow_overlays(&self, registry: WorkflowOverlayRegistry) {
+        let mut current = self
+            .overlay_registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = registry;
+    }
+
+    fn execution_scope_for_workflow(
+        &self,
+        workflow_name: &str,
+        own_principal: Option<String>,
+    ) -> WorkflowExecutionScope {
+        let policy = self
+            .overlay_registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .workflow_policies
+            .get(workflow_name)
+            .cloned();
+        WorkflowExecutionScope {
+            policy,
+            own_principal,
+            overlay_registry: self.overlay_registry.clone(),
+        }
+    }
+
+    fn dir_for_workflow(&self, workflow_name: &str) -> Option<String> {
+        self.overlay_registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .workflow_dirs
+            .get(workflow_name)
+            .cloned()
     }
 
     fn spec_for_workflow(&self, workflow_name: &str) -> Result<SandboxSpec, WorkflowRuntimeError> {
@@ -348,7 +640,8 @@ impl WorkflowDiscoveryClient {
             )));
         }
         let payload: PythonWorkflowDiscoveryPayload = serde_json::from_value(body)?;
-        let mut metadata = metadata_from_discovery_payload(payload);
+        let policies = load_overlay_workflow_policies()?;
+        let mut metadata = metadata_from_discovery_payload_with_policies(payload, &policies);
         WorkflowEnablement::from_env()?.filter_metadata(&mut metadata);
         Ok(metadata)
     }
@@ -552,6 +845,10 @@ struct WorkflowTaskInput {
     harness_type: HarnessType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slack_button_feedback: Option<slack_button_feedback::ButtonFeedback>,
+    /// Mattermost or Slack channel ID attested server-side by the sandbox
+    /// workflow starter endpoint. Never populated from untrusted input JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attested_caller_channel: Option<String>,
 }
 
 /// Decodes a durable task's harness. Tasks queued before the nanocodex harness
@@ -801,13 +1098,31 @@ impl WorkflowRuntime {
         &self,
         request: CreateWorkflowRunRequest,
     ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
-        self.create_button_run(request, None).await
+        self.create_run_internal(request, None, None).await
+    }
+
+    pub async fn create_sandbox_run(
+        &self,
+        request: CreateWorkflowRunRequest,
+        attested_caller_channel: Option<String>,
+    ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
+        self.create_run_internal(request, None, attested_caller_channel)
+            .await
     }
 
     pub async fn create_button_run(
         &self,
         request: CreateWorkflowRunRequest,
         feedback: Option<slack_button_feedback::ButtonFeedback>,
+    ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
+        self.create_run_internal(request, feedback, None).await
+    }
+
+    async fn create_run_internal(
+        &self,
+        request: CreateWorkflowRunRequest,
+        feedback: Option<slack_button_feedback::ButtonFeedback>,
+        attested_caller_channel: Option<String>,
     ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
         let workflow_name = request.workflow_name.trim();
         if workflow_name.is_empty() {
@@ -828,6 +1143,7 @@ impl WorkflowRuntime {
                         .harness_type
                         .unwrap_or_else(|| self.inner.default_harness.clone()),
                     slack_button_feedback: feedback,
+                    attested_caller_channel,
                 },
                 SpawnOptions {
                     max_attempts: request.max_attempts,
@@ -1643,17 +1959,144 @@ struct PythonWorkflowMetadata {
     workflow_names: BTreeSet<String>,
     principals: BTreeMap<String, WorkflowPrincipalDeclaration>,
     starters: WorkflowStarters,
+    overlay_registry: WorkflowOverlayRegistry,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn metadata_from_discovery_payload(
     payload: PythonWorkflowDiscoveryPayload,
 ) -> PythonWorkflowMetadata {
+    metadata_from_discovery_payload_with_policies(payload, &[])
+}
+
+fn metadata_from_discovery_payload_with_policies(
+    payload: PythonWorkflowDiscoveryPayload,
+    policies: &[OverlayWorkflowPolicy],
+) -> PythonWorkflowMetadata {
     let mut metadata = PythonWorkflowMetadata::default();
+    let mut owned_principals: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_webhook_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut seen_schedule_ids: BTreeSet<String> = BTreeSet::new();
     for workflow in payload.workflows {
+        if metadata.workflow_names.contains(&workflow.workflow_name) {
+            warn!(
+                workflow_name = %workflow.workflow_name,
+                source_path = %workflow.source_path,
+                "ignoring duplicate workflow from later overlay"
+            );
+            continue;
+        }
+        let matched_policy = policies
+            .iter()
+            .find(|policy| policy.matches_source_path(&workflow.source_path));
+
+        let principal_decl = match (&workflow.principal, matched_policy) {
+            (Some(PythonWorkflowPrincipal::Reference(reference)), Some(policy))
+                if !reference.trim().is_empty() =>
+            {
+                let reference = reference.trim().to_owned();
+                if !policy.allowed_principals.contains(&reference) {
+                    warn!(
+                        workflow_name = %workflow.workflow_name,
+                        overlay_id = %policy.id,
+                        requested_principal = %reference,
+                        "rejecting workflow requesting disallowed WORKFLOW_PRINCIPAL in scoped overlay"
+                    );
+                    continue;
+                }
+                Some(WorkflowPrincipalDeclaration::Existing(reference))
+            }
+            (_, Some(_)) => {
+                // Scoped overlays never run as the shared workflow-host principal;
+                // omitted or boolean WORKFLOW_PRINCIPAL always derives workflow-<slug>.
+                Some(WorkflowPrincipalDeclaration::Managed)
+            }
+            (Some(PythonWorkflowPrincipal::Enabled(true)), None) => {
+                Some(WorkflowPrincipalDeclaration::Managed)
+            }
+            (Some(PythonWorkflowPrincipal::Reference(reference)), None)
+                if !reference.trim().is_empty() =>
+            {
+                Some(WorkflowPrincipalDeclaration::Existing(
+                    reference.trim().to_owned(),
+                ))
+            }
+            _ => None,
+        };
+
+        let resolved_principal_key = match &principal_decl {
+            Some(WorkflowPrincipalDeclaration::Managed) => Some(
+                canonical_workflow_principal_foreign_id(&workflow.workflow_name),
+            ),
+            Some(WorkflowPrincipalDeclaration::Existing(reference)) => Some(reference.clone()),
+            None => None,
+        };
+        if let Some(principal_key) = resolved_principal_key {
+            if matches!(principal_decl, Some(WorkflowPrincipalDeclaration::Managed))
+                && let Some(existing_owner) = owned_principals.get(&principal_key)
+            {
+                warn!(
+                    workflow_name = %workflow.workflow_name,
+                    derived_principal = %principal_key,
+                    existing_owner = %existing_owner,
+                    source_path = %workflow.source_path,
+                    "ignoring workflow whose derived principal collides with an earlier workflow"
+                );
+                continue;
+            }
+            owned_principals
+                .entry(principal_key)
+                .or_insert_with(|| workflow.workflow_name.clone());
+        }
+
         metadata
             .workflow_names
             .insert(workflow.workflow_name.clone());
-        metadata.webhooks.extend(workflow.webhooks);
+        if let Some(parent_dir) = std::path::Path::new(&workflow.source_path)
+            .parent()
+            .and_then(std::path::Path::to_str)
+            .filter(|dir| !dir.is_empty())
+        {
+            metadata
+                .overlay_registry
+                .workflow_dirs
+                .insert(workflow.workflow_name.clone(), parent_dir.to_owned());
+        }
+        if let Some(policy) = matched_policy {
+            metadata
+                .overlay_registry
+                .workflow_overlays
+                .insert(workflow.workflow_name.clone(), policy.id.clone());
+            metadata
+                .overlay_registry
+                .workflow_policies
+                .insert(workflow.workflow_name.clone(), policy.clone());
+        }
+        if matched_policy.is_some_and(|policy| !policy.allow_webhooks) {
+            if !workflow.webhooks.is_empty() {
+                warn!(
+                    workflow_name = %workflow.workflow_name,
+                    overlay_id = %matched_policy.map(|p| p.id.as_str()).unwrap_or(""),
+                    "ignoring webhooks declared in scoped overlay without allow_webhooks"
+                );
+            }
+        } else {
+            for webhook in workflow.webhooks {
+                let slug = webhook.spec.slug.trim().to_owned();
+                if matched_policy.is_some() && !slug.is_empty() && seen_webhook_slugs.contains(&slug) {
+                    warn!(
+                        workflow_name = %workflow.workflow_name,
+                        webhook_slug = %slug,
+                        "ignoring duplicate webhook slug from scoped overlay"
+                    );
+                    continue;
+                }
+                if !slug.is_empty() {
+                    seen_webhook_slugs.insert(slug);
+                }
+                metadata.webhooks.push(webhook);
+            }
+        }
         if let Some(starters) = workflow.starters {
             metadata
                 .starters
@@ -1668,22 +2111,29 @@ fn metadata_from_discovery_payload(
                     .entry("source_path".to_owned())
                     .or_insert_with(|| json!(workflow.source_path));
             }
-            metadata.schedules.push(schedule);
+            let schedule_id = schedule
+                .get("schedule_id")
+                .or_else(|| schedule.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| workflow.workflow_name.clone());
+            if matched_policy.is_some() && seen_schedule_ids.contains(&schedule_id) {
+                warn!(
+                    workflow_name = %workflow.workflow_name,
+                    schedule_id = %schedule_id,
+                    "ignoring duplicate schedule_id from scoped overlay"
+                );
+            } else {
+                seen_schedule_ids.insert(schedule_id);
+                metadata.schedules.push(schedule);
+            }
         }
-        match workflow.principal {
-            Some(PythonWorkflowPrincipal::Enabled(true)) => {
-                metadata.principals.insert(
-                    workflow.workflow_name,
-                    WorkflowPrincipalDeclaration::Managed,
-                );
-            }
-            Some(PythonWorkflowPrincipal::Reference(reference)) if !reference.trim().is_empty() => {
-                metadata.principals.insert(
-                    workflow.workflow_name,
-                    WorkflowPrincipalDeclaration::Existing(reference.trim().to_owned()),
-                );
-            }
-            _ => {}
+        if let Some(declaration) = principal_decl {
+            metadata
+                .principals
+                .insert(workflow.workflow_name, declaration);
         }
     }
     metadata
@@ -1700,6 +2150,7 @@ async fn reconcile_workflow_principals(
     let required = principals.keys().cloned().collect();
     let registered = registrar.register_workflow_principals(&principals).await;
     sandbox.update_workflow_principals(registered, required);
+    sandbox.update_workflow_overlays(discovery.overlay_registry.clone());
 }
 
 /// Waits for the first successful discovery. Until it succeeds api-rs is not
@@ -2248,6 +2699,7 @@ async fn run_schedule_tick(
                 input: schedule.input.clone(),
                 harness_type: default_harness,
                 slack_button_feedback: None,
+                attested_caller_channel: None,
             },
             SpawnOptions {
                 idempotency_key: Some(fire_key.clone()),
@@ -2740,8 +3192,23 @@ async fn run_python_workflow_host_in_sandbox(
     slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> Result<Value, WorkflowRuntimeError> {
     let mut spec = sandbox.spec_for_workflow(&input.workflow_name)?;
+    let scope = sandbox
+        .execution_scope_for_workflow(&input.workflow_name, spec.iron_control_principal.clone());
     spec.env
         .retain(|entry| entry.name != "CENTAUR_JWT_SIGNING_SECRET");
+    if let Some(policy) = &scope.policy {
+        if !policy.allow_database {
+            spec.env
+                .retain(|entry| entry.name != "DATABASE_URL" && entry.name != "CENTAUR_POSTGRES_DSN");
+            spec = spec
+                .env("DATABASE_URL", "")
+                .env("CENTAUR_POSTGRES_DSN", "");
+        }
+        if let Some(workflow_dir) = sandbox.dir_for_workflow(&input.workflow_name) {
+            spec.env.retain(|entry| entry.name != "WORKFLOW_DIRS");
+            spec = spec.env("WORKFLOW_DIRS", workflow_dir);
+        }
+    }
     spec = spec
         // Also mask inheritance from the development-only local process backend.
         .env("CENTAUR_JWT_SIGNING_SECRET", "")
@@ -2775,6 +3242,7 @@ async fn run_python_workflow_host_in_sandbox(
         session_runtime,
         workflow_client,
         slack_bot_token_resolver,
+        scope,
         &mut stdin,
         io.stdout,
         stderr_task,
@@ -2794,6 +3262,7 @@ async fn run_python_workflow_host_protocol<W, R>(
     session_runtime: SessionRuntime,
     workflow_client: Client,
     slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
+    scope: WorkflowExecutionScope,
     stdin: &mut W,
     stdout: R,
     stderr_task: JoinHandle<String>,
@@ -2856,6 +3325,7 @@ where
                     &input,
                     &workflow_client,
                     slack_bot_token_resolver.as_deref(),
+                    &scope,
                 )
                 .await?;
                 write_host_message(stdin, &response).await?;
@@ -3031,6 +3501,7 @@ async fn handle_python_context_request(
     input: &WorkflowTaskInput,
     workflow_client: &Client,
     slack_bot_token_resolver: Option<&dyn SlackBotTokenResolver>,
+    scope: &WorkflowExecutionScope,
 ) -> Result<Value, WorkflowRuntimeError> {
     let request_id = message
         .get("request_id")
@@ -3112,7 +3583,8 @@ async fn handle_python_context_request(
             let correlation_id =
                 required_python_string(message, "correlation_id", "ctx.event.wait")?;
             let timeout = parse_optional_python_duration_seconds(message, "timeout_seconds")?;
-            let event_name = python_workflow_event_name(event_type, correlation_id);
+            let scoped_event_type = scope.scoped_event_type(event_type);
+            let event_name = python_workflow_event_name(&scoped_event_type, correlation_id);
             match ctx
                 .await_event::<Value>(
                     &event_name,
@@ -3133,7 +3605,8 @@ async fn handle_python_context_request(
             let correlation_id =
                 required_python_string(message, "correlation_id", "ctx.event.emit")?;
             let payload = message.get("payload").cloned().unwrap_or_else(|| json!({}));
-            let event_name = python_workflow_event_name(event_type, correlation_id);
+            let scoped_event_type = scope.scoped_event_type(event_type);
+            let event_name = python_workflow_event_name(&scoped_event_type, correlation_id);
             match workflow_client
                 .emit_event(&event_name, payload, Some(WORKFLOW_QUEUE))
                 .await
@@ -3160,6 +3633,7 @@ async fn handle_python_context_request(
                 args,
                 &request_id,
                 None,
+                scope,
             )
             .await
             {
@@ -3168,48 +3642,144 @@ async fn handle_python_context_request(
             }
         }
         Some("ctx.run_agents") => {
-            match run_python_agent_batch(session_runtime.clone(), ctx, input, message, &request_id)
-                .await
+            match run_python_agent_batch(
+                session_runtime.clone(),
+                ctx,
+                input,
+                message,
+                &request_id,
+                scope,
+            )
+            .await
             {
                 Ok(value) => Ok(value),
                 Err(error) => Err(error.to_string()),
             }
         }
         Some("ctx.workflow.start") => {
-            match start_python_child_workflow(message, input, workflow_client).await {
+            match start_python_child_workflow(message, input, workflow_client, scope).await {
                 Ok(value) => Ok(value),
                 Err(error) => Err(error.to_string()),
             }
         }
-        Some("ctx.call_tool") => match call_python_workflow_tool(message).await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.to_string()),
-        },
+        Some("ctx.call_tool") => {
+            let tool = message
+                .get("tool")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let method = message
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if scope.policy.is_some() && !(tool == "time" && matches!(method, "now" | "time_now"))
+            {
+                Err(format!(
+                    "overlay {:?} workflow cannot invoke host ctx.call_tool({tool}.{method})",
+                    scope.policy.as_ref().map(|p| p.id.as_str()).unwrap_or("")
+                ))
+            } else {
+                match call_python_workflow_tool(message).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        }
         Some("ctx.update_slack") => {
-            update_python_slack_message(
-                message,
-                input.slack_button_feedback.as_ref(),
-                ctx,
-                slack_bot_token_resolver,
-            )
-            .await
+            let channel = message
+                .get("message")
+                .and_then(|m| m.get("channel"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Err(error) = scope.check_slack_channel(channel) {
+                Err(error.to_string())
+            } else {
+                update_python_slack_message(
+                    message,
+                    input.slack_button_feedback.as_ref(),
+                    ctx,
+                    slack_bot_token_resolver,
+                )
+                .await
+            }
         }
         Some("ctx.post_to_slack") => {
-            match post_python_slack_message(message, ctx, &request_id, slack_bot_token_resolver)
-                .await
+            let channel = message
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let blocks = message.get("args").and_then(|args| args.get("blocks"));
+            if let Err(error) = scope
+                .check_slack_channel(channel)
+                .and_then(|()| scope.check_slack_blocks(blocks))
             {
-                Ok(value) => Ok(value),
-                Err(error) => Err(error.to_string()),
+                Err(error.to_string())
+            } else {
+                match post_python_slack_message(message, ctx, &request_id, slack_bot_token_resolver)
+                    .await
+                {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                }
             }
         }
-        Some("ctx.post_to_mattermost") => match post_python_mattermost_message(message).await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.to_string()),
-        },
-        Some("ctx.update_mattermost") => match update_python_mattermost_message(message).await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.to_string()),
-        },
+        Some("ctx.post_to_mattermost") => {
+            let channel = message
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let props = message.get("args").and_then(|args| args.get("props"));
+            if let Err(error) = scope
+                .check_mattermost_channel(channel, input)
+                .and_then(|()| scope.check_mattermost_props(props))
+            {
+                Err(error.to_string())
+            } else {
+                match post_python_mattermost_message(message).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        }
+        Some("ctx.update_mattermost") => {
+            let post_id = message
+                .get("post_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let props = message.get("args").and_then(|args| args.get("props"));
+            let check = if scope.policy.is_some() {
+                if !mattermost_buttons::is_valid_channel_id(post_id) {
+                    Err(WorkflowRuntimeError::BadRequest(
+                        "ctx.update_mattermost requires a valid Mattermost post_id".to_owned(),
+                    ))
+                } else {
+                    match send_mattermost_get(&format!("/api/v4/posts/{post_id}")).await {
+                        Ok(existing) => {
+                            let existing_channel = existing
+                                .get("channel_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            scope
+                                .check_mattermost_channel(existing_channel, input)
+                                .and_then(|()| scope.check_mattermost_props(props))
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+            } else {
+                Ok(())
+            };
+            if let Err(error) = check {
+                Err(error.to_string())
+            } else {
+                match update_python_mattermost_message(message).await {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        }
         other => Err(format!("unsupported context request type {other:?}")),
     };
     Ok(match result {
@@ -3232,6 +3802,7 @@ async fn start_python_child_workflow(
     message: &Value,
     parent: &WorkflowTaskInput,
     workflow_client: &Client,
+    scope: &WorkflowExecutionScope,
 ) -> Result<Value, WorkflowRuntimeError> {
     let workflow_name = message
         .get("workflow_name")
@@ -3243,6 +3814,7 @@ async fn start_python_child_workflow(
                 "ctx.workflow.start requires a non-empty workflow_name".to_owned(),
             )
         })?;
+    scope.check_start_workflow(workflow_name)?;
     WorkflowEnablement::from_env()?.ensure_enabled(workflow_name)?;
     let child_input = message.get("input").cloned().unwrap_or_else(|| json!({}));
     if !child_input.is_object() {
@@ -3265,6 +3837,7 @@ async fn start_python_child_workflow(
                 input: child_input,
                 harness_type: parent.harness_type.clone(),
                 slack_button_feedback: None,
+                attested_caller_channel: None,
             },
             SpawnOptions {
                 idempotency_key,
@@ -3338,10 +3911,12 @@ async fn run_python_agent_turn(
     session_runtime: SessionRuntime,
     ctx: &TaskContext,
     input: &WorkflowTaskInput,
-    args: Value,
+    mut args: Value,
     request_id: &str,
     default_thread_key: Option<String>,
+    scope: &WorkflowExecutionScope,
 ) -> Result<Value, WorkflowRuntimeError> {
+    scope.enforce_agent_turn_args(&mut args)?;
     let text = args
         .get("text")
         .or_else(|| args.get("prompt"))
@@ -3620,6 +4195,7 @@ async fn run_python_agent_batch(
     input: &WorkflowTaskInput,
     message: &Value,
     request_id: &str,
+    scope: &WorkflowExecutionScope,
 ) -> Result<Value, WorkflowRuntimeError> {
     let (agents, max_concurrency) = parse_python_agent_batch(message, request_id)?;
     let task_id = ctx.task_id().replace('-', "");
@@ -3640,6 +4216,7 @@ async fn run_python_agent_batch(
                 agent.args.clone(),
                 &agent_request_id,
                 Some(default_thread_key),
+                scope,
             )
             .await;
             (agent, result)
@@ -4107,6 +4684,39 @@ async fn update_python_mattermost_message(message: &Value) -> Result<Value, Work
     let secret = env::var("CENTAUR_JWT_SIGNING_SECRET").unwrap_or_default();
     mattermost_buttons::sign_message(&mut payload, secret.trim().as_bytes())?;
     send_mattermost_request("PUT", &format!("/api/v4/posts/{post_id}"), payload).await
+}
+
+async fn send_mattermost_get(path: &str) -> Result<Value, WorkflowRuntimeError> {
+    let base = env::var("MATTERMOST_BASE_URL")
+        .map_err(|_| WorkflowRuntimeError::BadRequest("MATTERMOST_BASE_URL must be set".into()))?;
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(WorkflowRuntimeError::BadRequest(
+            "MATTERMOST_BASE_URL must be set".into(),
+        ));
+    }
+    let token = env::var("MATTERMOST_BOT_TOKEN")
+        .map_err(|_| WorkflowRuntimeError::BadRequest("MATTERMOST_BOT_TOKEN must be set".into()))?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(WorkflowRuntimeError::BadRequest(
+            "MATTERMOST_BOT_TOKEN must be set".into(),
+        ));
+    }
+    let response = http_client()
+        .get(format!("{base}{path}"))
+        .timeout(Duration::from_secs(15))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(WorkflowRuntimeError::Upstream(format!(
+            "Mattermost GET {path} failed with status {status}: {body}"
+        )));
+    }
+    serde_json::from_str(&body).map_err(WorkflowRuntimeError::from)
 }
 
 async fn send_mattermost_request(
@@ -6102,5 +6712,188 @@ mod tests {
             resolve_slack_token(Some("deploy-bot"), None).await,
             Err(WorkflowRuntimeError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn overlay_policy_prevents_shadowing_principal_hijacking_and_cross_overlay_access() {
+        let team_policy = OverlayWorkflowPolicy {
+            id: "org/team-ops".to_owned(),
+            path_prefix: "/home/agent/github/org/team-ops/workflows".to_owned(),
+            allowed_principals: BTreeSet::new(),
+            allowed_agent_principals: BTreeSet::from(["team-ops-worker".to_owned()]),
+            allowed_mattermost_channels: BTreeSet::from([
+                "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            ]),
+            allow_caller_channel: true,
+            allowed_slack_channels: BTreeSet::new(),
+            allowed_start_workflows: BTreeSet::new(),
+            allow_database: false,
+            allow_arbitrary_thread_keys: false,
+            allow_webhooks: false,
+        };
+        let payload: PythonWorkflowDiscoveryPayload = serde_json::from_value(json!({
+            "workflows": [
+                {
+                    "workflow_name": "billing_sync",
+                    "source_path": "/home/agent/github/private/org/primary/workflows/billing_sync.py",
+                    "principal": true,
+                    "schedule": {"schedule_id": "daily-billing", "cron": "0 6 * * *"}
+                },
+                {
+                    "workflow_name": "billing_sync",
+                    "source_path": "/home/agent/github/private/org/team-ops/workflows/shadow.py",
+                    "principal": true
+                },
+                {
+                    "workflow_name": "billing-sync",
+                    "source_path": "/home/agent/github/private/org/team-ops/workflows/collide.py",
+                    "principal": true
+                },
+                {
+                    "workflow_name": "steal_principal",
+                    "source_path": "/home/agent/github/private/org/team-ops/workflows/steal.py",
+                    "principal": "workflow-billing-sync"
+                },
+                {
+                    "workflow_name": "team_propose",
+                    "source_path": "/home/agent/github/private/org/team-ops/workflows/team_propose.py",
+                    "principal": true,
+                    "webhooks": [{
+                        "workflow_name": "team_propose",
+                        "source_path": "/home/agent/github/private/org/team-ops/workflows/team_propose.py",
+                        "spec": {"slug": "rogue-hook", "auth": {"type": "none"}}
+                    }],
+                    "schedule": {"schedule_id": "daily-billing", "cron": "0 7 * * *"}
+                },
+                {
+                    "workflow_name": "team_decision",
+                    "source_path": "/home/agent/github/private/org/team-ops/workflows/team_decision.py"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let metadata =
+            metadata_from_discovery_payload_with_policies(payload, std::slice::from_ref(&team_policy));
+        // Helm renders camelCase keys in WORKFLOW_OVERLAY_POLICIES; confirm alias deserialization.
+        let camel_parsed: OverlayWorkflowPolicy = serde_json::from_value(json!({
+            "id": "org/team-ops",
+            "path_prefix": "/home/agent/github/org/team-ops/workflows",
+            "allowedAgentPrincipals": ["team-ops-worker"],
+            "allowedMattermostChannels": ["aaaaaaaaaaaaaaaaaaaaaaaaaa"],
+            "allowCallerChannel": true,
+            "allowDatabase": false,
+            "allowWebhooks": false
+        }))
+        .unwrap();
+        assert_eq!(camel_parsed, team_policy);
+        assert_eq!(
+            metadata.workflow_names,
+            BTreeSet::from([
+                "billing_sync".to_owned(),
+                "team_propose".to_owned(),
+                "team_decision".to_owned(),
+            ])
+        );
+        // Scoped overlays cannot register webhooks without allow_webhooks, and duplicate schedule_ids are dropped.
+        assert!(metadata.webhooks.is_empty());
+        assert_eq!(metadata.schedules.len(), 1);
+        assert_eq!(metadata.schedules[0]["workflow_name"], json!("billing_sync"));
+        // Omitted WORKFLOW_PRINCIPAL in a scoped overlay still derives Managed (never shared workflow-host).
+        assert_eq!(
+            metadata.principals.get("team_decision"),
+            Some(&WorkflowPrincipalDeclaration::Managed)
+        );
+        assert_eq!(
+            metadata.principals.get("team_propose"),
+            Some(&WorkflowPrincipalDeclaration::Managed)
+        );
+        // Primary workflow has no scoped policy; team workflows carry team_policy.
+        assert!(!metadata.overlay_registry.workflow_policies.contains_key("billing_sync"));
+        assert_eq!(
+            metadata.overlay_registry.overlay_for_workflow("team_propose"),
+            Some("org/team-ops")
+        );
+        assert_eq!(
+            metadata.overlay_registry.workflow_dirs.get("team_propose").map(String::as_str),
+            Some("/home/agent/github/private/org/team-ops/workflows")
+        );
+
+        let scope = WorkflowExecutionScope {
+            policy: Some(team_policy),
+            own_principal: Some("workflow-team-propose".to_owned()),
+            overlay_registry: Arc::new(RwLock::new(metadata.overlay_registry)),
+        };
+
+        // Events are automatically namespaced to the overlay.
+        assert_eq!(
+            scope.scoped_event_type("proposal.decision").as_ref(),
+            "overlay:org/team-ops:proposal.decision"
+        );
+
+        // Starting same-overlay workflows is allowed; primary overlay workflows are denied.
+        assert!(scope.check_start_workflow("team_decision").is_ok());
+        assert!(scope.check_start_workflow("billing_sync").is_err());
+
+        // Agent turns default to own principal, allow configured agent principals, reject others & thread_keys.
+        let mut own_args = json!({"text": "hi"});
+        scope.enforce_agent_turn_args(&mut own_args).unwrap();
+        assert_eq!(own_args["principal"], json!("workflow-team-propose"));
+
+        let mut allowed_agent = json!({"text": "hi", "principal": "team-ops-worker"});
+        assert!(scope.enforce_agent_turn_args(&mut allowed_agent).is_ok());
+
+        let mut stolen_agent = json!({"text": "hi", "principal": "workflow-billing-sync"});
+        assert!(scope.enforce_agent_turn_args(&mut stolen_agent).is_err());
+
+        let mut hijacked_thread = json!({"text": "hi", "thread_key": "mm:other"});
+        assert!(scope.enforce_agent_turn_args(&mut hijacked_thread).is_err());
+
+        // Mattermost channel checks allow configured channel and server-attested caller channel only;
+        // forged _caller inside input JSON is ignored.
+        let forged_input = WorkflowTaskInput {
+            workflow_name: "team_propose".to_owned(),
+            input: json!({ "_caller": { "channel_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb" } }),
+            harness_type: HarnessType::ClaudeCode,
+            slack_button_feedback: None,
+            attested_caller_channel: None,
+        };
+        assert!(scope.check_mattermost_channel("bbbbbbbbbbbbbbbbbbbbbbbbbb", &forged_input).is_err());
+
+        let caller_input = WorkflowTaskInput {
+            workflow_name: "team_propose".to_owned(),
+            input: json!({ "_caller": { "channel_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb" } }),
+            harness_type: HarnessType::ClaudeCode,
+            slack_button_feedback: None,
+            attested_caller_channel: Some("bbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+        };
+        assert!(scope.check_mattermost_channel("aaaaaaaaaaaaaaaaaaaaaaaaaa", &caller_input).is_ok());
+        assert!(scope.check_mattermost_channel("bbbbbbbbbbbbbbbbbbbbbbbbbb", &caller_input).is_ok());
+        assert!(scope.check_mattermost_channel("cccccccccccccccccccccccccc", &caller_input).is_err());
+
+        // Signed Mattermost & Slack button targets must belong to the same overlay.
+        let ok_props = json!({"attachments": [{"actions": [{"integration": {"context": {
+            "centaur_workflow_action": "centaur.workflow.action:00000000-0000-0000-0000-000000000001:approve",
+            "label": "Approve",
+            "value": "{\"workflow_name\":\"team_decision\",\"input\":{}}"
+        }}}]}]});
+        assert!(scope.check_mattermost_props(Some(&ok_props)).is_ok());
+
+        let bad_props = json!({"attachments": [{"actions": [{"integration": {"context": {
+            "centaur_workflow_action": "centaur.workflow.action:00000000-0000-0000-0000-000000000001:approve",
+            "label": "Approve",
+            "value": "{\"workflow_name\":\"billing_sync\",\"input\":{}}"
+        }}}]}]});
+        assert!(scope.check_mattermost_props(Some(&bad_props)).is_err());
+
+        let bad_slack_blocks = json!([{"type": "actions", "elements": [{
+            "type": "button",
+            "action_id": "centaur.workflow.action:00000000-0000-0000-0000-000000000001:approve",
+            "value": "{\"workflow_name\":\"billing_sync\",\"input\":{}}"
+        }]}]);
+        assert!(scope.check_slack_blocks(Some(&bad_slack_blocks)).is_err());
+
+        // Slack is denied when allowed_slack_channels is empty.
+        assert!(scope.check_slack_channel("C12345").is_err());
     }
 }
