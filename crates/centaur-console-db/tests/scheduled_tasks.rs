@@ -766,3 +766,241 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     assert_eq!(cleared_rest.harness, None);
     assert_eq!(cleared_rest.reasoning, None);
 }
+
+#[tokio::test]
+async fn mattermost_dm_public_private_and_channel_tasks() {
+    use centaur_console_db::areas::automation::{
+        TaskDraft, TaskOwner, console_payload_for, create_task, delivery_channel_options,
+        delivery_policy_for_user,
+    };
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    let pool = &fixture.admin_pool;
+
+    // Verified Google login matching the author's Console email.
+    sqlx::query(
+        "INSERT INTO user_identities (provider, subject, email, email_verified, user_id, created_at, updated_at) \
+         VALUES ('google', $1, $2, true, $3, now(), now())",
+    )
+    .bind(format!("google-sub-{}", fixture.unique))
+    .bind(&fixture.author_email)
+    .bind(fixture.author)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Helper to build a deterministic 26-char lowercase Mattermost ID.
+    let mm_id = |prefix: &str| -> String {
+        let raw = format!("{prefix}{}", fixture.unique);
+        raw.chars().take(26).collect::<String>()
+    };
+    let mm_dm = format!("{:0<26}", mm_id("mmdm"));
+    let mm_pub = format!("{:0<26}", mm_id("mmpub"));
+    let mm_priv = format!("{:0<26}", mm_id("mmprv"));
+    let mm_team = format!("{:0<26}", mm_id("mmtm"));
+    let mm_bot = format!("{:0<26}", mm_id("mmbt"));
+
+    // Verified Mattermost DM principal (matches mattermost_dm_owners.sql).
+    sqlx::query(
+        "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Mattermost DM', 'mattermost_channel', $2, $3, now(), now())",
+    )
+    .bind(format!("mattermost-channel-{mm_dm}"))
+    .bind(json!({
+        "email": fixture.author_email,
+        "centaur.mattermost_dm_email": fixture.author_email,
+        "mattermost_channel_id": mm_dm,
+    }))
+    .bind(fixture.author)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Public and private (initially unrefreshed) Mattermost bot channels.
+    sqlx::query(
+        "INSERT INTO mattermost_bot_channels \
+           (channel_id, team_id, team_name, bot_user_id, name, display_name, private, archived, active, created_at, updated_at) \
+         VALUES ($1, $3, 'team', $4, 'town-square', 'Town Square', false, false, true, now(), now()), \
+                ($2, $3, 'team', $4, 'secret-ops', 'Secret Ops', true, false, true, now(), now())",
+    )
+    .bind(&mm_pub)
+    .bind(&mm_priv)
+    .bind(&mm_team)
+    .bind(&mm_bot)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let policy = delivery_policy_for_user(pool, fixture.author).await.unwrap();
+    assert_eq!(policy.mattermost.dm_channel_id.as_deref(), Some(mm_dm.as_str()));
+    assert_eq!(
+        policy.mattermost.verified_email.as_deref(),
+        Some(fixture.author_email.to_ascii_lowercase().as_str())
+    );
+    assert_eq!(policy.direct_message_destination(), Some(mm_dm.as_str()));
+
+    // Before private membership is refreshed, only the public channel is offered.
+    let options = delivery_channel_options(pool, &policy, None, 20)
+        .await
+        .unwrap();
+    let option_ids: Vec<&str> = options.iter().map(|opt| opt.channel_id.as_str()).collect();
+    assert!(option_ids.contains(&mm_pub.as_str()));
+    assert!(!option_ids.contains(&mm_priv.as_str()));
+
+    let owner = TaskOwner::Author(fixture.author);
+    let draft = |name: &str, channel: &str| TaskDraft {
+        name: Some(format!("{name}-{}", fixture.unique)),
+        prompt: Some("Check status.".to_owned()),
+        delivery_channel: Some(Some(channel.to_owned())),
+        ..TaskDraft::default()
+    };
+
+    // Unrefreshed private channel is refused.
+    let unrefreshed = create_task(pool, owner, draft("Private unrefreshed", &mm_priv))
+        .await
+        .unwrap();
+    assert!(unrefreshed.task.is_none());
+
+    // Refreshed private channel without the author's email is still refused.
+    sqlx::query(
+        "UPDATE mattermost_bot_channels \
+         SET member_emails = $2, membership_refreshed_at = now() WHERE channel_id = $1",
+    )
+    .bind(&mm_priv)
+    .bind(vec!["someone-else@example.com".to_owned()])
+    .execute(pool)
+    .await
+    .unwrap();
+    let non_member = create_task(pool, owner, draft("Private non-member", &mm_priv))
+        .await
+        .unwrap();
+    assert!(non_member.task.is_none());
+
+    // Once the author's verified email is in member_emails, the private channel works.
+    sqlx::query("UPDATE mattermost_bot_channels SET member_emails = $2 WHERE channel_id = $1")
+        .bind(&mm_priv)
+        .bind(vec![fixture.author_email.to_ascii_lowercase()])
+        .execute(pool)
+        .await
+        .unwrap();
+    let options = delivery_channel_options(pool, &policy, Some("secret"), 20)
+        .await
+        .unwrap();
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].channel_id, mm_priv);
+    assert_eq!(options[0].label, "~secret-ops");
+
+    let priv_task = create_task(pool, owner, draft("Private allowed", &mm_priv))
+        .await
+        .unwrap()
+        .task
+        .expect("private Mattermost channel task should save");
+    let priv_payload = console_payload_for(pool, &priv_task).await.unwrap();
+    assert_eq!(priv_payload.delivery_mode, "channel");
+    assert_eq!(priv_payload.delivery_name.as_deref(), Some("~secret-ops"));
+
+    // DM task resolves delivery_mode = "dm" and runs with delivery_platform = "mattermost".
+    let dm_task = create_task(pool, owner, draft("Personal MM DM", &mm_dm))
+        .await
+        .unwrap()
+        .task
+        .expect("Mattermost DM task should save");
+    let dm_payload = console_payload_for(pool, &dm_task).await.unwrap();
+    assert_eq!(dm_payload.delivery_mode, "dm");
+    assert_eq!(
+        dm_payload.delivery_name.as_deref(),
+        Some("Direct message to you")
+    );
+    assert_eq!(
+        dm_payload.direct_message_user_id.as_deref(),
+        Some(mm_dm.as_str())
+    );
+
+    let starter = Starter::ok();
+    let dm_run = scheduled_tasks::run_now(
+        &fixture.pool,
+        dm_task.id,
+        None,
+        at("2026-08-19T12:05:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dm_run, ManualRun::Started { .. }));
+    let dm_input = &starter.requests()[0].input;
+    assert_eq!(dm_input["channel"], json!(mm_dm));
+    assert_eq!(dm_input["delivery_platform"], json!("mattermost"));
+    assert_eq!(
+        dm_input["principal"],
+        json!(console_user_foreign_id(&fixture.author_email))
+    );
+    assert!(dm_input.get("slack_user_id").is_none());
+
+    // Removing the author from the private channel prevents future runs.
+    sqlx::query("UPDATE mattermost_bot_channels SET member_emails = '{}' WHERE channel_id = $1")
+        .bind(&mm_priv)
+        .execute(pool)
+        .await
+        .unwrap();
+    let revoked = scheduled_tasks::run_now(
+        &fixture.pool,
+        priv_task.id,
+        None,
+        at("2026-08-19T12:06:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    let ManualRun::Failed(error) = revoked else {
+        panic!("expected failure after membership removal, got {revoked:?}");
+    };
+    assert_eq!(
+        error.message,
+        "Mattermost delivery destination is no longer available to the task owner"
+    );
+
+    // Channel-owned Mattermost task runs as the channel principal and delivers to it.
+    let mm_chan_foreign_id = format!("mattermost-channel-{mm_pub}");
+    let mm_chan_principal_id: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Mattermost Channel ~town-square', 'mattermost_channel', '{}', $2, now(), now()) RETURNING id",
+    )
+    .bind(&mm_chan_foreign_id)
+    .bind(fixture.author)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let chan_task = create_task(
+        pool,
+        TaskOwner::Channel(mm_chan_principal_id),
+        TaskDraft {
+            name: Some(format!("Channel digest-{}", fixture.unique)),
+            prompt: Some("Post daily digest.".to_owned()),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .expect("Mattermost channel-owned task should save");
+    assert_eq!(chan_task.delivery_channel, mm_pub);
+
+    let chan_run = scheduled_tasks::run_now(
+        &fixture.pool,
+        chan_task.id,
+        None,
+        at("2026-08-19T12:07:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(chan_run, ManualRun::Started { .. }));
+    let requests = starter.requests();
+    let chan_input = &requests.last().unwrap().input;
+    assert_eq!(chan_input["principal"], json!(mm_chan_foreign_id));
+    assert_eq!(chan_input["channel"], json!(mm_pub));
+    assert_eq!(chan_input["delivery_platform"], json!("mattermost"));
+}

@@ -83,6 +83,112 @@ pub async fn catalog_is_stale(pool: &PgPool, max_age_secs: i64) -> Result<bool> 
     .await?)
 }
 
+/// A channel whose membership is due for a refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleMembership {
+    pub id: i64,
+    pub channel_id: String,
+}
+
+/// Active private channels whose members were last refreshed more than
+/// `refreshed_before_secs` ago (or never), skipping those attempted within
+/// `attempted_before_secs`; never-refreshed first, at most `limit`.
+pub async fn stale_memberships(
+    pool: &PgPool,
+    refreshed_before_secs: i64,
+    attempted_before_secs: i64,
+    limit: i64,
+) -> Result<Vec<StaleMembership>> {
+    let rows = sqlx::query(
+        "SELECT id, channel_id FROM mattermost_bot_channels \
+         WHERE active AND NOT archived AND private \
+           AND (membership_refreshed_at IS NULL \
+                OR membership_refreshed_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => $1)) \
+           AND (membership_last_attempted_at IS NULL \
+                OR membership_last_attempted_at < (now() AT TIME ZONE 'UTC') - make_interval(secs => $2)) \
+         ORDER BY membership_refreshed_at ASC NULLS FIRST, id \
+         LIMIT $3",
+    )
+    .bind(refreshed_before_secs as f64)
+    .bind(attempted_before_secs as f64)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(StaleMembership {
+                id: row.try_get("id")?,
+                channel_id: row.try_get("channel_id")?,
+            })
+        })
+        .collect()
+}
+
+/// Record that a membership refresh of channel `id` started.
+pub async fn start_membership_attempt(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE mattermost_bot_channels SET membership_last_attempted_at = (now() AT TIME ZONE 'UTC'), \
+           membership_error = NULL, updated_at = (now() AT TIME ZONE 'UTC') WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Store channel `id`'s active member emails (lowercased, sorted, unique) as
+/// freshly refreshed.
+pub async fn record_members(pool: &PgPool, id: i64, member_emails: &[String]) -> Result<()> {
+    sqlx::query(
+        "UPDATE mattermost_bot_channels SET member_emails = $2, \
+           membership_refreshed_at = (now() AT TIME ZONE 'UTC'), membership_error = NULL, \
+           updated_at = (now() AT TIME ZONE 'UTC') WHERE id = $1",
+    )
+    .bind(id)
+    .bind(member_emails)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Record a failed membership refresh; the channel waits out the retry
+/// interval before the next attempt.
+pub async fn record_membership_error(pool: &PgPool, id: i64, message: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE mattermost_bot_channels SET membership_last_attempted_at = (now() AT TIME ZONE 'UTC'), \
+           membership_error = $2, updated_at = (now() AT TIME ZONE 'UTC') WHERE id = $1",
+    )
+    .bind(id)
+    .bind(message)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Forget an attempt after a transient failure, so the next pass retries
+/// channel `id`.
+pub async fn forget_membership_attempt(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE mattermost_bot_channels SET membership_last_attempted_at = NULL, \
+           updated_at = (now() AT TIME ZONE 'UTC') WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether any active private Mattermost channel has never had its membership
+/// refreshed.
+pub async fn private_memberships_loading(pool: &PgPool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mattermost_bot_channels \
+         WHERE active AND NOT archived AND private AND membership_refreshed_at IS NULL)",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
 /// Whether this process has the settings the catalog refresh needs.
 pub fn catalog_configured() -> bool {
     [BASE_URL_ENV, BOT_TOKEN_ENV].iter().all(|name| {

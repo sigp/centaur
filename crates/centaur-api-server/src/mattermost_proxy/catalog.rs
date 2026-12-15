@@ -5,10 +5,13 @@
 //! advisory lock keeps each pass to one api-rs replica at a time, and a pass
 //! skips the refresh when another replica refreshed the catalog moments ago.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+};
 
-use centaur_console_db::mattermost_channels::{self, RemoteChannel};
-use serde_json::Value;
+use centaur_console_db::mattermost_channels::{self, RemoteChannel, StaleMembership};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
@@ -20,7 +23,14 @@ const PASS_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Shorter than a pass, so each pass refreshes while replicas that wake
 /// together do not repeat it.
 const CATALOG_MAX_AGE_SECS: i64 = 5 * 60;
+const MEMBERSHIP_TTL_SECS: i64 = 60 * 60;
+const MEMBERSHIP_RETRY_SECS: i64 = 15 * 60;
+const MEMBERSHIP_BATCH_SIZE: i64 = 100;
+const MEMBERS_PER_PAGE: usize = 200;
+const MAX_MEMBER_PAGES: usize = 50;
+const USERS_BATCH_SIZE: usize = 200;
 const CATALOG_LOCK: i64 = 0x6d6d_6361_7463_6174; // "mmcatcat"
+const MEMBERSHIP_LOCK: i64 = 0x6d6d_6361_746d_656d; // "mmcatmem"
 
 /// Refresh the catalog until the process exits, when the Mattermost settings
 /// are present. `console_db` must allow writes.
@@ -63,6 +73,9 @@ async fn refresh(pool: &PgPool, config: &MattermostProxyConfig, policy: Option<&
     .await;
     if let Err(error) = result {
         warn!(%error, "Mattermost channel catalog refresh failed");
+    }
+    if let Err(error) = with_lock(pool, MEMBERSHIP_LOCK, sync_memberships(pool, config)).await {
+        warn!(%error, "Mattermost channel membership refresh failed");
     }
 }
 
@@ -132,6 +145,124 @@ async fn sync_channels(pool: &PgPool, config: &MattermostProxyConfig) -> Result<
     Ok(channels.len())
 }
 
+/// Refresh a batch of stale private channel memberships, resolving each active
+/// non-bot member's email so scheduled-task delivery can enforce private
+/// channel membership.
+async fn sync_memberships(pool: &PgPool, config: &MattermostProxyConfig) -> Result<(), ApiError> {
+    let channels = mattermost_channels::stale_memberships(
+        pool,
+        MEMBERSHIP_TTL_SECS,
+        MEMBERSHIP_RETRY_SECS,
+        MEMBERSHIP_BATCH_SIZE,
+    )
+    .await?;
+    if channels.is_empty() {
+        return Ok(());
+    }
+    let mut user_emails: HashMap<String, Option<String>> = HashMap::new();
+    for StaleMembership { id, channel_id } in &channels {
+        mattermost_channels::start_membership_attempt(pool, *id).await?;
+        match fetch_channel_member_emails(config, channel_id, &mut user_emails).await {
+            Ok(emails) => {
+                mattermost_channels::record_members(pool, *id, &emails).await?;
+            }
+            Err(error @ (ApiError::ServiceUnavailable(_) | ApiError::Internal(_))) => {
+                mattermost_channels::forget_membership_attempt(pool, *id).await?;
+                return Err(error);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                warn!(channel_id, error = %message, "could not refresh Mattermost channel membership");
+                mattermost_channels::record_membership_error(pool, *id, &message).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_channel_member_emails(
+    config: &MattermostProxyConfig,
+    channel_id: &str,
+    user_emails: &mut HashMap<String, Option<String>>,
+) -> Result<Vec<String>, ApiError> {
+    let mut member_user_ids = Vec::new();
+    for page in 0..MAX_MEMBER_PAGES {
+        let rows = config
+            .get(
+                &format!("/channels/{channel_id}/members"),
+                &[
+                    ("page", page.to_string()),
+                    ("per_page", MEMBERS_PER_PAGE.to_string()),
+                ],
+            )
+            .await?;
+        let rows = rows.as_array().ok_or_else(|| {
+            ApiError::Internal("Mattermost returned no member list for a channel".to_owned())
+        })?;
+        for row in rows {
+            if let Some(user_id) = str_field(row, "user_id").filter(|id| is_valid_id(id)) {
+                member_user_ids.push(user_id.to_owned());
+            }
+        }
+        if rows.len() < MEMBERS_PER_PAGE {
+            break;
+        }
+    }
+    member_user_ids.sort();
+    member_user_ids.dedup();
+
+    let missing: Vec<String> = member_user_ids
+        .iter()
+        .filter(|id| !user_emails.contains_key(*id))
+        .cloned()
+        .collect();
+    for chunk in missing.chunks(USERS_BATCH_SIZE) {
+        let users = config.post_json("/users/ids", &json!(chunk)).await?;
+        let users = users.as_array().ok_or_else(|| {
+            ApiError::Internal("Mattermost /users/ids returned no user list".to_owned())
+        })?;
+        for id in chunk {
+            user_emails.entry(id.clone()).or_insert(None);
+        }
+        for user in users {
+            let Some(user_id) = str_field(user, "id").filter(|id| is_valid_id(id)) else {
+                continue;
+            };
+            user_emails.insert(user_id.to_owned(), eligible_member_email(user));
+        }
+    }
+
+    let mut emails: Vec<String> = member_user_ids
+        .iter()
+        .filter_map(|id| user_emails.get(id).and_then(Option::as_ref))
+        .cloned()
+        .collect();
+    emails.sort();
+    emails.dedup();
+    Ok(emails)
+}
+
+/// Lowercased email for an active, non-bot Mattermost account whose email is
+/// not explicitly unverified.
+fn eligible_member_email(user: &Value) -> Option<String> {
+    if user
+        .get("delete_at")
+        .and_then(Value::as_i64)
+        .is_some_and(|delete_at| delete_at > 0)
+    {
+        return None;
+    }
+    if user.get("is_bot").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if user.get("email_verified").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    str_field(user, "email")
+        .map(|email| email.trim().to_ascii_lowercase())
+        .filter(|email| !email.is_empty())
+}
+
 /// A public or private channel with a valid ID. Direct and group messages are
 /// not catalogued.
 fn parse_channel(channel: &Value, team_id: &str, team_name: &str) -> Option<RemoteChannel> {
@@ -167,7 +298,11 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use axum::{Json, Router, extract::Path, routing::get};
+    use axum::{
+        Json, Router,
+        extract::Path,
+        routing::{get, post},
+    };
     use serde_json::json;
     use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
 
@@ -285,6 +420,48 @@ mod tests {
                         ]))
                     }
                 }),
+            )
+            .route(
+                "/api/v4/channels/{channel_id}/members",
+                get({
+                    let counted = counted.clone();
+                    let bot = bot.clone();
+                    move |Path(channel_id): Path<String>| {
+                        let counted = counted.clone();
+                        let bot = bot.clone();
+                        async move {
+                            *counted.lock().unwrap() += 1;
+                            assert_eq!(channel_id, mid("secret"));
+                            Json(json!([
+                                {"channel_id": channel_id, "user_id": bot},
+                                {"channel_id": channel_id, "user_id": mid("alice")},
+                                {"channel_id": channel_id, "user_id": mid("deleted")},
+                                {"channel_id": channel_id, "user_id": mid("unverified")}
+                            ]))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v4/users/ids",
+                post({
+                    let counted = counted.clone();
+                    let bot = bot.clone();
+                    move |Json(ids): Json<Vec<String>>| {
+                        let counted = counted.clone();
+                        let bot = bot.clone();
+                        async move {
+                            *counted.lock().unwrap() += 1;
+                            assert!(!ids.is_empty());
+                            Json(json!([
+                                {"id": bot, "email": "bot@example.test", "is_bot": true, "delete_at": 0},
+                                {"id": mid("alice"), "email": "Alice@Example.Test ", "delete_at": 0},
+                                {"id": mid("deleted"), "email": "gone@example.test", "delete_at": 1000},
+                                {"id": mid("unverified"), "email": "nope@example.test", "delete_at": 0, "email_verified": false}
+                            ]))
+                        }
+                    }
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -323,8 +500,17 @@ mod tests {
                 row("secret", [true, false, true]),
             ]
         );
+        let secret_members: (Vec<String>, bool) = sqlx::query_as(
+            "SELECT member_emails, membership_refreshed_at IS NOT NULL \
+             FROM mattermost_bot_channels WHERE channel_id = $1",
+        )
+        .bind(mid("secret"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(secret_members, (vec!["alice@example.test".to_owned()], true));
 
-        // The catalog is fresh, so a second pass calls Mattermost for nothing.
+        // The catalog and private memberships are fresh, so a second pass calls Mattermost for nothing.
         let answered = *calls.lock().unwrap();
         refresh(&pool, &config, None).await;
         assert_eq!(*calls.lock().unwrap(), answered);

@@ -2500,3 +2500,225 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
         S::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn console_session_db_mattermost_scheduled_tasks_work_in_console_and_sandbox() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let author = fixture.skill_user("mmtask").await;
+    let cookie = session_cookie(&app, &author.email).await;
+
+    // Verified Google login for the author.
+    sqlx::query(
+        "INSERT INTO user_identities (provider, subject, email, email_verified, user_id, created_at, updated_at) \
+         VALUES ('google', $1, $2, true, $3, now(), now())",
+    )
+    .bind(format!("google-mmtask-{}", fixture.unique))
+    .bind(&author.email)
+    .bind(author.id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let mm_id = |prefix: &str| -> String {
+        let mut s = format!("{prefix}{}", fixture.unique);
+        s.truncate(26);
+        format!("{s:0<26}")
+    };
+    let mm_dm = mm_id("dm");
+    let mm_pub = mm_id("pub");
+    let mm_priv = mm_id("prv");
+    let mm_group = mm_id("grp");
+    let mm_team = mm_id("tm");
+    let mm_bot = mm_id("bt");
+
+    let dm_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Mattermost DM', 'mattermost_channel', $2, $3, now(), now()) RETURNING id",
+    )
+    .bind(format!("mattermost-channel-{mm_dm}"))
+    .bind(json!({
+        "email": author.email,
+        "centaur.mattermost_dm_email": author.email,
+        "mattermost_channel_id": mm_dm,
+    }))
+    .bind(author.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let chan_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Mattermost Channel ~pub', 'mattermost_channel', '{}', $2, now(), now()) RETURNING id",
+    )
+    .bind(format!("mattermost-channel-{mm_pub}"))
+    .bind(author.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let group_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'Mattermost Group', 'mattermost_channel', '{}', $2, now(), now()) RETURNING id",
+    )
+    .bind(format!("mattermost-channel-{mm_group}"))
+    .bind(author.id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO mattermost_bot_channels \
+           (channel_id, team_id, team_name, bot_user_id, name, display_name, private, archived, active, \
+            member_emails, membership_refreshed_at, created_at, updated_at) \
+         VALUES ($1, $3, 'team', $4, 'mm-pub', 'MM Pub', false, false, true, '{}', now(), now(), now()), \
+                ($2, $3, 'team', $4, 'mm-priv', 'MM Priv', true, false, true, $5, now(), now(), now())",
+    )
+    .bind(&mm_pub)
+    .bind(&mm_priv)
+    .bind(&mm_team)
+    .bind(&mm_bot)
+    .bind(vec![author.email.to_ascii_lowercase()])
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // Console `/new` detects the author's Mattermost DM.
+    let (status, new_task) = call(
+        &app,
+        Method::GET,
+        "/api/v1/console/scheduled_tasks/new",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(new_task["data"]["delivery_mode"], json!("dm"));
+    assert_eq!(new_task["data"]["direct_message_user_id"], json!(mm_dm));
+
+    // Console `/channel_options` lists Mattermost public + member-accessible private channels.
+    let (status, options) = call(
+        &app,
+        Method::GET,
+        "/api/v1/console/scheduled_tasks/channel_options?q=mm-",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let option_ids: Vec<&str> = options["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["channel_id"].as_str())
+        .collect();
+    assert!(option_ids.contains(&mm_pub.as_str()));
+    assert!(option_ids.contains(&mm_priv.as_str()));
+
+    // Console create DM task -> saves with Mattermost DM channel ID and delivery_mode = "dm".
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/console/scheduled_tasks",
+        &cookie,
+        Some(json!({ "data": {
+            "name": fixture.name("mm-dm-task"),
+            "prompt": "Check inbox",
+            "delivery_mode": "dm",
+            "schedule_preset": "manual",
+            "enabled": true,
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["data"]["delivery_channel"], json!(mm_dm));
+    assert_eq!(created["data"]["delivery_mode"], json!("dm"));
+    assert_eq!(
+        created["data"]["delivery_name"],
+        json!("Direct message to you")
+    );
+
+    // Sandbox tokens for Mattermost DM, Mattermost team channel, and non-catalogued group DM.
+    let sandbox_bearer = async |principal_id: i64| -> String {
+        let (proxy, name) = fixture.proxy(principal_id).await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let token = sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(&oid("prx", proxy), &name, &oid("prn", principal_id), now),
+        );
+        format!("Bearer {token}")
+    };
+    let dm_auth = sandbox_bearer(dm_principal).await;
+    let chan_auth = sandbox_bearer(chan_principal).await;
+    let group_auth = sandbox_bearer(group_principal).await;
+
+    // Mattermost DM sandbox creates a personal task defaulting to its Mattermost DM.
+    let (status, dm_created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/scheduled_tasks",
+        &dm_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("mm-sandbox-dm"),
+            "prompt": "Morning check",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(dm_created["data"]["delivery_channel"], json!(mm_dm));
+
+    // Mattermost channel sandbox creates a channel task delivering only to that channel.
+    let (status, chan_created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/scheduled_tasks",
+        &chan_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("mm-sandbox-chan"),
+            "prompt": "Channel report",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(chan_created["data"]["delivery_channel"], json!(mm_pub));
+
+    // Channel sandbox cannot redirect delivery to another channel or request owner = "me".
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/scheduled_tasks",
+        &chan_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("mm-sandbox-redirect"),
+            "prompt": "Redirected",
+            "delivery_channel": mm_priv,
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/scheduled_tasks",
+        &chan_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("mm-sandbox-personal"),
+            "prompt": "Personal from channel",
+            "owner": "me",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Non-catalogued Mattermost group DM is forbidden from managing scheduled tasks.
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/sandbox/scheduled_tasks",
+        &group_auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

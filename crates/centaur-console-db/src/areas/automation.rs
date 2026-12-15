@@ -154,8 +154,8 @@ async fn query_tasks(pool: &PgPool, query: String, owner: i64) -> Result<Vec<Sch
 // Payloads
 // ---------------------------------------------------------------------------
 
-/// The `#`-prefixed names of the channels `tasks` deliver to, keyed by channel
-/// id.
+/// The `#`-prefixed (Slack) or `~`-prefixed (Mattermost) names of the channels
+/// `tasks` deliver to, keyed by channel id.
 async fn channel_names(pool: &PgPool, tasks: &[ScheduledTask]) -> Result<HashMap<String, String>> {
     let channels: Vec<String> = tasks
         .iter()
@@ -168,44 +168,71 @@ async fn channel_names(pool: &PgPool, tasks: &[ScheduledTask]) -> Result<HashMap
     if channels.is_empty() {
         return Ok(names);
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let slack_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT channel_id, name FROM slack_bot_channels WHERE channel_id = ANY($1)",
     )
     .bind(&channels)
     .fetch_all(pool)
     .await?;
-    for (channel_id, name) in rows {
+    for (channel_id, name) in slack_rows {
         names.insert(channel_id, format!("#{name}"));
+    }
+    let mattermost_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT channel_id, name FROM mattermost_bot_channels WHERE channel_id = ANY($1)",
+    )
+    .bind(&channels)
+    .fetch_all(pool)
+    .await?;
+    for (channel_id, name) in mattermost_rows {
+        names.insert(channel_id, format!("~{name}"));
     }
     Ok(names)
 }
 
-/// The console payloads for `tasks`: `slack_channel_names` plus the author's
-/// direct message id, resolved once per author.
+/// Which chat delivery providers are configured in this process.
+pub fn configured_delivery_providers() -> Vec<&'static str> {
+    let mut providers = Vec::new();
+    if super::principals::slack_catalog_configured() {
+        providers.push("slack");
+    }
+    if crate::mattermost_channels::catalog_configured() {
+        providers.push("mattermost");
+    }
+    providers
+}
+
+/// The console payloads for `tasks`: channel names plus the author's direct
+/// message id, resolved once per author.
 pub async fn console_payloads(
     pool: &PgPool,
     tasks: &[ScheduledTask],
 ) -> Result<Vec<ConsoleTaskPayload>> {
     let names = channel_names(pool, tasks).await?;
-    let mut direct_messages: HashMap<i64, Option<String>> = HashMap::new();
+    let mut policies: HashMap<i64, DeliveryPolicy> = HashMap::new();
     let mut payloads = Vec::with_capacity(tasks.len());
     for task in tasks {
-        let direct_message = match task.author_id {
-            Some(author_id) => match direct_messages.get(&author_id) {
-                Some(direct_message) => direct_message.clone(),
+        let policy = match task.author_id {
+            Some(author_id) => match policies.get(&author_id) {
+                Some(policy) => Some(policy.clone()),
                 None => {
-                    let direct_message =
-                        slack_policy_for_user(pool, author_id).await?.slack_user_id;
-                    direct_messages.insert(author_id, direct_message.clone());
-                    direct_message
+                    let policy = delivery_policy_for_user(pool, author_id).await?;
+                    policies.insert(author_id, policy.clone());
+                    Some(policy)
                 }
             },
             None => None,
         };
+        let direct_message = policy
+            .as_ref()
+            .and_then(|policy| policy.direct_message_for_task(&task.delivery_channel));
+        let delivers_to_dm = policy
+            .as_ref()
+            .is_some_and(|policy| policy.is_direct_message(&task.delivery_channel));
         payloads.push(ConsoleTaskPayload::new(
             task,
             &names,
-            direct_message.as_deref(),
+            direct_message,
+            delivers_to_dm,
         ));
     }
     Ok(payloads)
@@ -218,14 +245,21 @@ pub async fn console_payload_for(
     task: &ScheduledTask,
 ) -> Result<ConsoleTaskPayload> {
     let names = channel_names(pool, std::slice::from_ref(task)).await?;
-    let direct_message = match task.author_id {
-        Some(author_id) => slack_policy_for_user(pool, author_id).await?.slack_user_id,
+    let policy = match task.author_id {
+        Some(author_id) => Some(delivery_policy_for_user(pool, author_id).await?),
         None => None,
     };
+    let direct_message = policy
+        .as_ref()
+        .and_then(|policy| policy.direct_message_for_task(&task.delivery_channel));
+    let delivers_to_dm = policy
+        .as_ref()
+        .is_some_and(|policy| policy.is_direct_message(&task.delivery_channel));
     Ok(ConsoleTaskPayload::new(
         task,
         &names,
-        direct_message.as_deref(),
+        direct_message,
+        delivers_to_dm,
     ))
 }
 
@@ -242,6 +276,7 @@ pub struct ConsoleTaskPayload {
     pub delivery_mode: &'static str,
     pub delivery_name: Option<String>,
     pub direct_message_user_id: Option<String>,
+    pub delivery_providers: Vec<&'static str>,
     pub cron_expression: Option<String>,
     pub timezone: String,
     pub schedule_preset: &'static str,
@@ -271,9 +306,8 @@ impl ConsoleTaskPayload {
         task: &ScheduledTask,
         names: &HashMap<String, String>,
         direct_message: Option<&str>,
+        delivers_to_dm: bool,
     ) -> Self {
-        let delivers_to_dm = !task.delivery_channel.is_empty()
-            && direct_message == Some(task.delivery_channel.as_str());
         Self {
             id: model::ScheduledTask::oid(task.id),
             name: task.name.clone(),
@@ -282,13 +316,14 @@ impl ConsoleTaskPayload {
             principal_id: task.principal_id.map(model::Principal::oid),
             delivery_channel: (!task.delivery_channel.is_empty())
                 .then(|| task.delivery_channel.clone()),
-            delivery_mode: delivery_mode(task, direct_message),
+            delivery_mode: delivery_mode(task, direct_message, delivers_to_dm),
             delivery_name: if delivers_to_dm {
                 Some("Direct message to you".to_owned())
             } else {
                 names.get(&task.delivery_channel).cloned()
             },
             direct_message_user_id: direct_message.map(str::to_owned),
+            delivery_providers: configured_delivery_providers(),
             cron_expression: task.cron_expression.clone(),
             timezone: task
                 .timezone
@@ -314,7 +349,7 @@ impl ConsoleTaskPayload {
 }
 
 /// `new`'s form defaults: an unsaved task with the daily preset, enabled, and
-/// the caller's Slack DM as the destination when one is linked.
+/// the caller's DM as the destination when one is linked.
 pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTaskPayload {
     let cron = SCHEDULE_PRESETS[0].1;
     let (custom_days, custom_time) =
@@ -333,6 +368,7 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         },
         delivery_name: None,
         direct_message_user_id: direct_message.map(str::to_owned),
+        delivery_providers: configured_delivery_providers(),
         cron_expression: cron.to_owned(),
         timezone: DEFAULT_TIMEZONE.to_owned(),
         schedule_preset: schedule_preset_for(Some(cron)),
@@ -365,6 +401,7 @@ pub struct NewTaskPayload {
     pub delivery_mode: &'static str,
     pub delivery_name: Option<String>,
     pub direct_message_user_id: Option<String>,
+    pub delivery_providers: Vec<&'static str>,
     pub cron_expression: String,
     pub timezone: String,
     pub schedule_preset: &'static str,
@@ -389,10 +426,14 @@ pub struct NewTaskPayload {
     pub updated_at: Option<PrimitiveDateTime>,
 }
 
-/// A user id destination is a DM, any other destination a channel; a task
-/// without a destination defaults to the DM when one is linked.
-fn delivery_mode(task: &ScheduledTask, direct_message: Option<&str>) -> &'static str {
-    if task.delivery_channel.starts_with(['U', 'W']) {
+/// A Slack user id or verified DM destination is a DM, any other destination a
+/// channel; a task without a destination defaults to the DM when one is linked.
+fn delivery_mode(
+    task: &ScheduledTask,
+    direct_message: Option<&str>,
+    delivers_to_dm: bool,
+) -> &'static str {
+    if task.delivery_channel.starts_with(['U', 'W']) || delivers_to_dm {
         return "dm";
     }
     if !task.delivery_channel.is_empty() {
@@ -771,6 +812,41 @@ pub async fn catalog_error(pool: &PgPool, policy: &SlackPolicy) -> Result<Option
     Ok(loading.then(|| "Slack channel memberships are loading.".to_owned()))
 }
 
+/// The Mattermost catalog-loading notice, if any.
+pub async fn mattermost_catalog_error(pool: &PgPool) -> Result<Option<String>> {
+    if let Some(error) = crate::mattermost_channels::catalog_error(pool).await? {
+        return Ok(Some(error.to_owned()));
+    }
+    let loading = crate::mattermost_channels::private_memberships_loading(pool).await?;
+    Ok(loading.then(|| "Mattermost channel memberships are loading.".to_owned()))
+}
+
+/// Combined catalog notice across whichever chat providers are configured.
+pub async fn delivery_catalog_error(
+    pool: &PgPool,
+    policy: &DeliveryPolicy,
+) -> Result<Option<String>> {
+    let slack = super::principals::slack_catalog_configured();
+    let mattermost = crate::mattermost_channels::catalog_configured();
+    match (slack, mattermost) {
+        (false, false) => Ok(Some(
+            "No chat delivery integration (Slack or Mattermost) is configured.".to_owned(),
+        )),
+        (true, false) => catalog_error(pool, &policy.slack).await,
+        (false, true) => mattermost_catalog_error(pool).await,
+        (true, true) => {
+            let mut errors = Vec::new();
+            if let Some(error) = catalog_error(pool, &policy.slack).await? {
+                errors.push(error);
+            }
+            if let Some(error) = mattermost_catalog_error(pool).await? {
+                errors.push(error);
+            }
+            Ok((!errors.is_empty()).then(|| errors.join(" ")))
+        }
+    }
+}
+
 /// One console delivery option: `slack_channel_option`'s payload.
 pub async fn slack_channel_options(
     pool: &PgPool,
@@ -778,19 +854,7 @@ pub async fn slack_channel_options(
     query: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ChannelOption>> {
-    let needle = query.unwrap_or_default().trim();
-    let matching = format!(
-        "%{}%",
-        needle
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
-    let needle = if needle.is_empty() {
-        None
-    } else {
-        Some(matching)
-    };
+    let needle = search_pattern(query);
     let rows: Vec<ChannelOptionRow> = sqlx::query_as(
         "SELECT channel_id, name, private FROM slack_bot_channels \
          WHERE active = true AND archived = false \
@@ -808,6 +872,66 @@ pub async fn slack_channel_options(
     .fetch_all(pool)
     .await?;
     Ok(rows.iter().map(ChannelOption::from).collect())
+}
+
+/// Mattermost channels available to `policy` (public channels the bot is in,
+/// plus private channels whose refreshed membership includes the user's
+/// verified email).
+pub async fn mattermost_channel_options(
+    pool: &PgPool,
+    policy: &MattermostPolicy,
+    query: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ChannelOption>> {
+    let needle = search_pattern(query);
+    let rows: Vec<MattermostChannelOptionRow> = sqlx::query_as(
+        "SELECT channel_id, team_name, name, private FROM mattermost_bot_channels \
+         WHERE active = true AND archived = false \
+           AND (private = false OR (membership_refreshed_at IS NOT NULL \
+                AND $1::text IS NOT NULL AND member_emails @> ARRAY[$1::text])) \
+           AND ($2::text IS NULL OR name ILIKE $2 OR display_name ILIKE $2 OR channel_id ILIKE $2) \
+         ORDER BY lower(name) ASC, channel_id ASC \
+         LIMIT $3",
+    )
+    .bind(policy.verified_email.as_deref())
+    .bind(needle)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(ChannelOption::from).collect())
+}
+
+/// Combined Slack and Mattermost channel options for the console picker.
+pub async fn delivery_channel_options(
+    pool: &PgPool,
+    policy: &DeliveryPolicy,
+    query: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ChannelOption>> {
+    let mut options = slack_channel_options(pool, &policy.slack, query, limit).await?;
+    options.extend(mattermost_channel_options(pool, &policy.mattermost, query, limit).await?);
+    options.sort_by(|a, b| {
+        (a.name.to_ascii_lowercase(), &a.channel_id)
+            .cmp(&(b.name.to_ascii_lowercase(), &b.channel_id))
+    });
+    if limit >= 0 {
+        options.truncate(limit as usize);
+    }
+    Ok(options)
+}
+
+fn search_pattern(query: Option<&str>) -> Option<String> {
+    let needle = query.unwrap_or_default().trim();
+    if needle.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "%{}%",
+        needle
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    ))
 }
 
 /// One selector option of the console's channel picker.
@@ -833,6 +957,19 @@ impl From<&ChannelOptionRow> for ChannelOption {
     }
 }
 
+impl From<&MattermostChannelOptionRow> for ChannelOption {
+    fn from(row: &MattermostChannelOptionRow) -> Self {
+        let state = if row.private { "Private" } else { "Public" };
+        Self {
+            channel_id: row.channel_id.clone(),
+            name: row.name.clone(),
+            private: row.private,
+            label: format!("~{}", row.name),
+            description: format!("{} · {} · {state}", row.team_name, row.channel_id),
+        }
+    }
+}
+
 /// The columns [`slack_channel_options`] reads per option.
 #[derive(Debug, sqlx::FromRow)]
 struct ChannelOptionRow {
@@ -841,9 +978,172 @@ struct ChannelOptionRow {
     private: bool,
 }
 
+/// The columns [`mattermost_channel_options`] reads per option.
+#[derive(Debug, sqlx::FromRow)]
+struct MattermostChannelOptionRow {
+    channel_id: String,
+    team_name: String,
+    name: String,
+    private: bool,
+}
+
 // ---------------------------------------------------------------------------
-// Slack delivery policy
+// Delivery policies (Slack and Mattermost)
 // ---------------------------------------------------------------------------
+
+/// Which Mattermost identity a Console user speaks as: their verified work
+/// email (for private channel membership checks) and their unambiguous verified
+/// Mattermost DM channel ID (from `mattermost_dm_owners.sql`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MattermostPolicy {
+    pub dm_channel_id: Option<String>,
+    pub verified_email: Option<String>,
+}
+
+/// Combined Slack and Mattermost delivery identities for one Console user.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryPolicy {
+    pub slack: SlackPolicy,
+    pub mattermost: MattermostPolicy,
+}
+
+impl DeliveryPolicy {
+    /// The default DM destination for this user (Slack user ID or Mattermost DM
+    /// channel ID).
+    pub fn direct_message_destination(&self) -> Option<&str> {
+        match (
+            self.slack.slack_user_id.as_deref(),
+            self.mattermost.dm_channel_id.as_deref(),
+        ) {
+            (Some(slack), None) => Some(slack),
+            (None, Some(mm)) => Some(mm),
+            (Some(slack), Some(mm)) => {
+                if crate::mattermost_channels::catalog_configured()
+                    && !super::principals::slack_catalog_configured()
+                {
+                    Some(mm)
+                } else {
+                    Some(slack)
+                }
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// Whether `destination` is one of this user's own verified DM destinations.
+    pub fn is_direct_message(&self, destination: &str) -> bool {
+        !destination.is_empty()
+            && (self.slack.slack_user_id.as_deref() == Some(destination)
+                || self.mattermost.dm_channel_id.as_deref() == Some(destination))
+    }
+
+    /// The DM destination associated with an existing task (keeping its current
+    /// platform when it already targets one of the user's DMs).
+    pub fn direct_message_for_task(&self, destination: &str) -> Option<&str> {
+        if !destination.is_empty() {
+            if self.mattermost.dm_channel_id.as_deref() == Some(destination) {
+                return self.mattermost.dm_channel_id.as_deref();
+            }
+            if self.slack.slack_user_id.as_deref() == Some(destination) {
+                return self.slack.slack_user_id.as_deref();
+            }
+        }
+        self.direct_message_destination()
+    }
+}
+
+/// Resolve both Slack and Mattermost delivery policies for `user_id`.
+pub async fn delivery_policy_for_user(pool: &PgPool, user_id: i64) -> Result<DeliveryPolicy> {
+    let mut connection = pool.acquire().await?;
+    Ok(DeliveryPolicy {
+        slack: slack_policy(&mut connection, user_id).await?,
+        mattermost: mattermost_policy(&mut connection, user_id).await?,
+    })
+}
+
+/// Resolve the Mattermost delivery policy for `user_id`.
+pub async fn mattermost_policy_for_user(pool: &PgPool, user_id: i64) -> Result<MattermostPolicy> {
+    let mut connection = pool.acquire().await?;
+    mattermost_policy(&mut connection, user_id).await
+}
+
+pub(crate) async fn mattermost_policy(
+    connection: &mut PgConnection,
+    user_id: i64,
+) -> Result<MattermostPolicy> {
+    let verified_email: Option<String> = sqlx::query_scalar(
+        "SELECT lower(trim(u.email)) \
+         FROM users u \
+         JOIN user_identities ui \
+           ON ui.user_id = u.id \
+          AND ui.provider = 'google' \
+          AND ui.email_verified \
+          AND lower(trim(ui.email)) = lower(trim(u.email)) \
+         WHERE u.id = $1 AND u.status = 'active' \
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    let dm_foreign_ids: Vec<String> = sqlx::query_scalar(concat!(
+        "SELECT p.foreign_id FROM (",
+        include_str!("../../sql/mattermost_dm_owners.sql"),
+        ") dm JOIN principals p ON p.id = dm.principal_id \
+         WHERE dm.user_id = $1 ORDER BY p.id ASC"
+    ))
+    .bind(user_id)
+    .fetch_all(&mut *connection)
+    .await?;
+
+    let mut dm_channels: Vec<String> = dm_foreign_ids
+        .iter()
+        .filter_map(|foreign_id| mattermost_channel_id_from_foreign_id(foreign_id))
+        .map(str::to_owned)
+        .collect();
+    dm_channels.sort();
+    dm_channels.dedup();
+    let dm_channel_id = match dm_channels.as_slice() {
+        [channel_id] => Some(channel_id.clone()),
+        _ => None,
+    };
+
+    Ok(MattermostPolicy {
+        dm_channel_id,
+        verified_email,
+    })
+}
+
+/// The active Console user who owns Mattermost DM principal `principal_id`,
+/// verified through `mattermost_dm_owners.sql`.
+pub async fn mattermost_dm_owner_for_principal(
+    pool: &PgPool,
+    principal_id: i64,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT dm.user_id FROM (",
+        include_str!("../../sql/mattermost_dm_owners.sql"),
+        ") dm WHERE dm.principal_id = $1"
+    ))
+    .bind(principal_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Whether `channel_id` is an active, non-archived channel in the Mattermost
+/// bot catalog.
+pub async fn is_active_mattermost_bot_channel(pool: &PgPool, channel_id: &str) -> Result<bool> {
+    if !mattermost_channel_id_valid(channel_id) {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mattermost_bot_channels \
+         WHERE active = true AND archived = false AND channel_id = $1)",
+    )
+    .bind(channel_id)
+    .fetch_one(pool)
+    .await?)
+}
 
 /// `SlackDeliveryPolicy`'s answer to "which Slack identity does this user
 /// speak as", which decides the direct message destination and the channels
@@ -950,9 +1250,25 @@ pub(crate) fn slack_team_id_valid(value: &str) -> bool {
     slack_id_valid(value, b"TE")
 }
 
-/// The delivery-destination format.
+/// Mattermost channel IDs are strictly 26 lowercase alphanumeric characters.
+pub fn mattermost_channel_id_valid(value: &str) -> bool {
+    value.len() == 26
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+/// Extract a Mattermost channel ID from a principal's `mattermost-channel-<id>`
+/// foreign ID.
+pub fn mattermost_channel_id_from_foreign_id(foreign_id: &str) -> Option<&str> {
+    foreign_id
+        .strip_prefix("mattermost-channel-")
+        .filter(|channel_id| mattermost_channel_id_valid(channel_id))
+}
+
+/// The delivery-destination format (Slack channel/user ID or Mattermost channel ID).
 fn delivery_destination_valid(value: &str) -> bool {
-    slack_id_valid(value, b"CDGUW")
+    slack_id_valid(value, b"CDGUW") || mattermost_channel_id_valid(value)
 }
 
 /// Whether the destination is one the policy allows.
@@ -961,7 +1277,55 @@ async fn delivery_destination_available(
     owner: TaskOwner,
     destination: &str,
 ) -> Result<bool> {
-    let destination = destination.trim().to_uppercase();
+    let trimmed = destination.trim();
+    if mattermost_channel_id_valid(trimmed) {
+        return match owner {
+            TaskOwner::Author(user_id) => {
+                let policy = mattermost_policy(connection, user_id).await?;
+                if policy.dm_channel_id.as_deref() == Some(trimmed) {
+                    return Ok(true);
+                }
+                let found: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM mattermost_bot_channels \
+                     WHERE active = true AND archived = false \
+                       AND channel_id = $1 \
+                       AND (private = false OR (membership_refreshed_at IS NOT NULL \
+                            AND $2::text IS NOT NULL AND member_emails @> ARRAY[$2::text])))",
+                )
+                .bind(trimmed)
+                .bind(policy.verified_email.as_deref())
+                .fetch_one(&mut *connection)
+                .await?;
+                Ok(found)
+            }
+            TaskOwner::Channel(principal_id) => {
+                let foreign_id: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT foreign_id FROM principals WHERE id = $1",
+                )
+                .bind(principal_id)
+                .fetch_optional(&mut *connection)
+                .await?
+                .flatten();
+                if foreign_id
+                    .as_deref()
+                    .and_then(mattermost_channel_id_from_foreign_id)
+                    != Some(trimmed)
+                {
+                    return Ok(false);
+                }
+                let found: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM mattermost_bot_channels \
+                     WHERE active = true AND archived = false AND channel_id = $1)",
+                )
+                .bind(trimmed)
+                .fetch_one(&mut *connection)
+                .await?;
+                Ok(found)
+            }
+        };
+    }
+
+    let destination = trimmed.to_uppercase();
     match owner {
         TaskOwner::Author(user_id) => {
             let policy = slack_policy(connection, user_id).await?;
@@ -1160,13 +1524,23 @@ async fn save_task(
     }
     // `before_validation :set_channel_delivery, if: :principal`
     if let TaskOwner::Channel(principal_id) = owner {
-        let channel: Option<String> =
-            sqlx::query_scalar("SELECT slack_channel_id FROM principals WHERE id = $1")
+        let row: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT slack_channel_id, foreign_id FROM principals WHERE id = $1")
                 .bind(principal_id)
                 .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
-        candidate.delivery_channel = channel.unwrap_or_default().trim().to_owned();
+                .await?;
+        let channel = row.and_then(|(slack_channel, foreign_id)| {
+            slack_channel
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    foreign_id
+                        .as_deref()
+                        .and_then(mattermost_channel_id_from_foreign_id)
+                        .map(str::to_owned)
+                })
+        });
+        candidate.delivery_channel = channel.unwrap_or_default();
     }
     // `before_validation :set_default_timezone`
     if candidate
@@ -1337,8 +1711,8 @@ struct Candidate {
     // A present prompt of at most 64 KiB.
     #[garde(length(chars, min = 1, max = 65536))]
     prompt: String,
-    // Present, and a Slack channel or user id.
-    #[garde(length(chars, min = 1), pattern(r"^[CDGUW][A-Z0-9]{8,}$"))]
+    // Present, and a Slack channel/user id or Mattermost channel id.
+    #[garde(length(chars, min = 1), custom(task_rules::delivery_destination))]
     delivery_channel: String,
     // Valid cron, read in the record's timezone.
     #[garde(custom(task_rules::cron_schedule(self.timezone.as_deref())))]
@@ -1398,8 +1772,20 @@ impl From<Option<ScheduledTask>> for Candidate {
 
 /// The field rules garde has no built-in for.
 mod task_rules {
-    use super::{HARNESS_TYPES, REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
+    use super::{
+        HARNESS_TYPES, REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid,
+        delivery_destination_valid,
+    };
     use crate::validation::rules::INCLUSION_MESSAGE;
+
+    /// The delivery destination is a Slack channel/user ID or a Mattermost
+    /// channel ID.
+    pub(super) fn delivery_destination(value: &str, _: &()) -> garde::Result {
+        if !value.is_empty() && !delivery_destination_valid(value) {
+            return Err(garde::Error::new("is invalid"));
+        }
+        Ok(())
+    }
 
     /// The harness is one of [`HARNESS_TYPES`].
     pub(super) fn harness_included(value: &Option<String>, _: &()) -> garde::Result {
@@ -3651,6 +4037,9 @@ mod tests {
     #[test]
     fn a_valid_task_candidate_passes_the_field_rules() {
         assert!(candidate().validate_fields().is_ok());
+        let mut mattermost = candidate();
+        mattermost.delivery_channel = "abcdefghij0123456789abcdef".to_owned();
+        assert!(mattermost.validate_fields().is_ok());
         let mut without_schedule = candidate();
         without_schedule.cron_expression = None;
         assert!(without_schedule.validate_fields().is_ok());

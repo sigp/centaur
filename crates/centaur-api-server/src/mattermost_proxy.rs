@@ -156,7 +156,7 @@ impl MattermostProxyConfig {
         send_json(self.request(reqwest::Method::GET, &path)).await
     }
 
-    async fn post_json(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
+    pub(super) async fn post_json(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
         send_json(self.request(reqwest::Method::POST, path).json(body)).await
     }
 }
