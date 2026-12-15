@@ -66,12 +66,97 @@ export function useRuns() {
   });
 }
 
-interface Artifact {
+export interface Artifact {
   id: string;
   name: string;
   size: number;
   sha256: string;
   expires: number | null;
+}
+
+export const ARTIFACT_PREVIEW_BYTES = 1024 * 1024;
+
+export interface ArtifactPreview {
+  text: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export async function fetchArtifactPreview(
+  run: string,
+  id: string,
+  signal?: AbortSignal,
+): Promise<ArtifactPreview> {
+  const response = await fetch("/api/runs/" + run + "/artifacts/" + encodeURIComponent(id), {
+    redirect: "manual",
+    cache: "no-store",
+    signal,
+  });
+  if (response.type === "opaqueredirect" || response.status === 401)
+    throw new Error("Session expired. Reload to sign in.");
+  if (!response.ok) {
+    const failure = await response.json().catch(() => null);
+    throw new Error(failure?.error || "Could not load this file. Check your access and try again.");
+  }
+
+  let bytes: Uint8Array;
+  let truncated = false;
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = ARTIFACT_PREVIEW_BYTES - total;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            total += remaining;
+          }
+          truncated = true;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const full = new Uint8Array(await response.arrayBuffer());
+    if (full.byteLength > ARTIFACT_PREVIEW_BYTES) {
+      bytes = full.subarray(0, ARTIFACT_PREVIEW_BYTES);
+      truncated = true;
+    } else {
+      bytes = full;
+    }
+  }
+
+  if (bytes.includes(0)) {
+    return { text: "", truncated, binary: true };
+  }
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  return { text, truncated, binary: false };
+}
+
+export function useArtifactPreview(runId: string, artifactId: string | null) {
+  return useQuery({
+    queryKey: ["hands", runId, "artifact-preview", artifactId],
+    queryFn: ({ signal }) => fetchArtifactPreview(runId, artifactId!, signal),
+    enabled: Boolean(artifactId),
+    retry: false,
+    gcTime: 0,
+  });
 }
 
 export async function deleteArtifact(run: string, id: string) {

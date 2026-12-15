@@ -25,7 +25,18 @@ function page(runs: Run[], url: string, localOpener?: LocalTerminalOpener) {
   const fetch = vi.fn(async (path: string) => {
     if (path.endsWith("/artifacts")) return Response.json([
       { id: "artifact-id", name: "samples.json", size: 42, sha256: "f".repeat(64), expires: 1900000000 },
+      { id: "binary-id", name: "archive.tar.gz", size: 128, sha256: "a".repeat(64), expires: 1900000000 },
     ]);
+    if (path.endsWith("/artifacts/artifact-id")) {
+      return new Response('{"delta_us":33.49,"html":"<img onerror=alert(1)>"}', {
+        headers: { "content-type": "application/octet-stream" },
+      });
+    }
+    if (path.endsWith("/artifacts/binary-id")) {
+      return new Response(new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00]), {
+        headers: { "content-type": "application/octet-stream" },
+      });
+    }
     if (path.endsWith("/stop")) return Response.json({ state: "cancelled" });
     return Response.json(
       path === "/api/runs"
@@ -121,11 +132,29 @@ it("shows a Copy CLI button instead of a local opener when no opener is configur
 it("keeps owner downloads available after the Hand is gone", async () => {
   const fetch = page([{ ...run, ended: true, state: "completed", hand: null, attachable: false }], id);
   fireEvent.click(await screen.findByRole("button", { name: "Artifacts" }));
-  expect(await screen.findByText("samples.json")).toBeVisible();
-  expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute(
+  expect(await screen.findByRole("button", { name: "samples.json" })).toBeVisible();
+  expect(screen.getAllByRole("link", { name: "Download" })[0]).toHaveAttribute(
     "href", "/api/runs/" + run.run_id + "/artifacts/artifact-id",
   );
   expect(fetch.mock.calls.map(([path]) => path)).toEqual(["/api/runs", "/api/runs/" + run.run_id + "/artifacts"]);
+});
+
+it("views text and JSON artifacts inline when clicking the filename and blocks binary previews", async () => {
+  const fetch = page([{ ...run, ended: true, state: "completed", hand: null, attachable: false }], id);
+  fireEvent.click(await screen.findByRole("button", { name: "Artifacts" }));
+  fireEvent.click(await screen.findByRole("button", { name: "samples.json" }));
+
+  const viewer = await screen.findByLabelText("Contents of samples.json");
+  expect(viewer.textContent).toContain('"delta_us": 33.49');
+  expect(viewer.textContent).toContain("<img onerror=alert(1)>");
+  expect(fetch.mock.calls.some(([path]) => path === "/api/runs/" + run.run_id + "/artifacts/artifact-id")).toBe(true);
+
+  fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+  expect(viewer.textContent).toBe('{"delta_us":33.49,"html":"<img onerror=alert(1)>"}');
+
+  fireEvent.click(screen.getByRole("button", { name: "Files" }));
+  fireEvent.click(await screen.findByRole("button", { name: "archive.tar.gz" }));
+  expect(await screen.findByText(/Binary file cannot be previewed inline/)).toBeVisible();
 });
 
 it("shows a member the thread without fetching job output", async () => {

@@ -42,12 +42,15 @@ pub(crate) enum Action {
         #[arg(long, value_parser = gateway_name)]
         gateway: Option<String>,
     },
-    /// List files saved by a workflow or download one to a new file.
+    /// List files saved by a workflow, print one inline, or download one to a new file.
     Artifacts {
         run: Uuid,
-        #[arg(long, requires = "output")]
+        /// Print a saved file's text contents to stdout without writing to disk (UUID or filename).
+        #[arg(long, conflicts_with_all = ["download", "output"])]
+        view: Option<String>,
+        #[arg(long, requires = "output", conflicts_with = "view")]
         download: Option<Uuid>,
-        #[arg(long, requires = "download")]
+        #[arg(long, requires = "download", conflicts_with = "view")]
         output: Option<PathBuf>,
         /// Named workflow gateway configured under ~/.config/centaur/workflow-origins/<name>.
         #[arg(long, value_parser = gateway_name)]
@@ -340,23 +343,136 @@ impl Gateway {
             http,
         })
     }
+}
+
+pub(crate) const ARTIFACT_PREVIEW_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Artifact {
+    pub id: Uuid,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArtifactPreview {
+    pub text: String,
+    pub truncated: bool,
+    pub binary: bool,
+}
+
+pub(crate) fn resolve_artifact<'a>(files: &'a [Artifact], query: &str) -> Result<&'a Artifact> {
+    if let Ok(id) = Uuid::parse_str(query) {
+        return files
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| eyre!("Artifact unavailable"));
+    }
+    let mut matches = files.iter().filter(|f| f.name == query);
+    let Some(first) = matches.next() else {
+        bail!("Artifact unavailable");
+    };
+    ensure!(
+        matches.next().is_none(),
+        "Multiple artifacts share the name {}; pass an artifact UUID instead.",
+        safe(query)
+    );
+    Ok(first)
+}
+
+impl Gateway {
+    pub(crate) async fn list_artifacts(&self, run: Uuid) -> Result<Vec<Artifact>> {
+        self.get(&format!("/{run}/artifacts")).await
+    }
+
+    pub(crate) async fn artifact_preview(
+        &self,
+        run: Uuid,
+        file: &Artifact,
+        max_bytes: Option<usize>,
+    ) -> Result<ArtifactPreview> {
+        use sha2::{Digest, Sha256};
+        let mut res = self
+            .http
+            .get(format!(
+                "{}{}/{run}/artifacts/{}",
+                self.origin, self.runs_base_path, file.id
+            ))
+            .header(COOKIE, self.cookie.clone())
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await?;
+        ensure!(res.status().as_u16() == 200, "Artifact unavailable");
+
+        let mut buf = Vec::new();
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let mut truncated = false;
+
+        while let Some(chunk) = res.chunk().await? {
+            if let Some(cap) = max_bytes {
+                let remaining = cap.saturating_sub(buf.len());
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+            }
+            total += chunk.len() as u64;
+            ensure!(total <= file.size, "Unexpected artifact size");
+            hash.update(&chunk);
+            buf.extend_from_slice(&chunk);
+        }
+
+        if !truncated {
+            ensure!(
+                total == file.size && hex::encode(hash.finalize()) == file.sha256,
+                "Artifact integrity check failed"
+            );
+        }
+
+        if buf.contains(&0) {
+            return Ok(ArtifactPreview {
+                text: String::new(),
+                truncated,
+                binary: true,
+            });
+        }
+        Ok(ArtifactPreview {
+            text: safe(&String::from_utf8_lossy(&buf)),
+            truncated,
+            binary: false,
+        })
+    }
 
     async fn artifacts(
         &self,
         run: Uuid,
+        view: Option<String>,
         download: Option<Uuid>,
         output: Option<PathBuf>,
     ) -> Result<()> {
         use sha2::{Digest, Sha256};
-        #[derive(Deserialize)]
-        struct File {
-            id: Uuid,
-            name: String,
-            size: u64,
-            sha256: String,
-        }
         let path = format!("/{run}/artifacts");
-        let files: Vec<File> = self.get(&path).await?;
+        let files = self.list_artifacts(run).await?;
+        if let Some(query) = view {
+            let file = resolve_artifact(&files, &query)?;
+            let preview = self.artifact_preview(run, file, None).await?;
+            ensure!(
+                !preview.binary,
+                "Binary artifact cannot be viewed inline; use --download instead."
+            );
+            print!("{}", preview.text);
+            if io::stdout().is_terminal()
+                && !preview.text.is_empty()
+                && !preview.text.ends_with('\n')
+            {
+                println!();
+            }
+            io::stdout().flush()?;
+            return Ok(());
+        }
         let (Some(id), Some(destination)) = (download, output) else {
             for file in files {
                 println!(
@@ -487,10 +603,11 @@ pub(crate) async fn run(action: Action, tui: bool) -> Result<()> {
     match action {
         Action::Artifacts {
             run,
+            view,
             download,
             output,
             ..
-        } => gateway.artifacts(run, download, output).await?,
+        } => gateway.artifacts(run, view, download, output).await?,
         Action::Hands { tui: false, .. } if !tui => {
             let mut found = false;
             for r in gateway
@@ -775,5 +892,73 @@ mod tests {
         };
         assert_eq!(custom.page(Some(id)), "https://app.example.org");
         assert_eq!(custom.page(None), "https://app.example.org");
+    }
+
+    #[test]
+    fn artifacts_view_flag_and_resolution() {
+        let id = fixture().run_id.to_string();
+        let file_id = Uuid::from_u128(42);
+        let parsed = crate::Args::try_parse_from([
+            "centaur",
+            "artifacts",
+            &id,
+            "--view",
+            "logs-summary.txt",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.workflow,
+            Some(Action::Artifacts {
+                view: Some(ref name),
+                download: None,
+                output: None,
+                ..
+            }) if name == "logs-summary.txt"
+        ));
+        assert!(
+            crate::Args::try_parse_from([
+                "centaur",
+                "artifacts",
+                &id,
+                "--view",
+                "logs-summary.txt",
+                "--download",
+                &file_id.to_string(),
+                "--output",
+                "out.txt",
+            ])
+            .is_err()
+        );
+
+        let files = vec![
+            Artifact {
+                id: file_id,
+                name: "logs-summary.txt".into(),
+                size: 12,
+                sha256: "a".repeat(64),
+            },
+            Artifact {
+                id: Uuid::from_u128(43),
+                name: "dup.txt".into(),
+                size: 5,
+                sha256: "b".repeat(64),
+            },
+            Artifact {
+                id: Uuid::from_u128(44),
+                name: "dup.txt".into(),
+                size: 6,
+                sha256: "c".repeat(64),
+            },
+        ];
+        assert_eq!(
+            resolve_artifact(&files, "logs-summary.txt").unwrap().id,
+            file_id
+        );
+        assert_eq!(
+            resolve_artifact(&files, &file_id.to_string()).unwrap().name,
+            "logs-summary.txt"
+        );
+        assert!(resolve_artifact(&files, "missing.txt").is_err());
+        assert!(resolve_artifact(&files, "dup.txt").is_err());
     }
 }

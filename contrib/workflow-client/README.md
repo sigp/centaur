@@ -4,7 +4,7 @@ Use the workflow mode of `centaur-session-cli` to see the same runs as the Hands
 
 From the repository root, install Rust and `cloudflared`, then run `python3 contrib/workflow-client/install.py https://hands.example.org` with your team's HTTPS origin. The installer builds the locked Rust client and installs it under `~/.local/bin`. Add that directory to your PATH.
 
-Run `centaur` or `centaur-session-cli hands --tui`. Use the arrow keys or **j** and **k** to select a run, **l** for recent job output on your own runs or those with shared channel controls, **o** for the corresponding web view, **r** to refresh, and **q** to quit. Press **Enter** and **y** to open a separate shell on your own Hand or one shared with your private Mattermost channel. **Ctrl+]** detaches and returns to the picker. The agent continues running. Your shell shares the agent's files and processes, so commands can change the results.
+Run `centaur` or `centaur-session-cli hands --tui`. Use the arrow keys or **j** and **k** to select a run, **l** for recent job output on your own runs or those with shared channel controls, **a** to browse and view saved artifacts inline (press **Enter** on a file name to open it, **Esc** to go back), **o** for the corresponding web view, **r** to refresh, and **q** to quit. Press **Enter** and **y** to open a separate shell on your own Hand or one shared with your private Mattermost channel. **Ctrl+]** detaches and returns to the picker. The agent continues running. Your shell shares the agent's files and processes, so commands can change the results.
 
 - `centaur hands` lists your active workflows and channel runs you can connect to.
 - `centaur attach` opens the picker. `centaur attach <run-uuid> --hand <hand-id>` pins the original worker.
@@ -19,6 +19,7 @@ does not grant access to saved files.
 
 ```sh
 centaur artifacts <run-uuid>
+centaur artifacts <run-uuid> --view logs-summary.txt
 centaur artifacts <run-uuid> --download <artifact-uuid> --output ./results.json
 ```
 
