@@ -25,7 +25,10 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use time::OffsetDateTime;
 
-use crate::areas::automation::{SlackPolicy, begin_write, slack_policy};
+use crate::areas::automation::{
+    MattermostPolicy, SlackPolicy, begin_write, mattermost_channel_id_from_foreign_id,
+    mattermost_channel_id_valid, mattermost_policy, slack_policy,
+};
 use crate::timestamp::{from_chrono, to_chrono};
 use crate::{Result, cron::Schedule, oid::oid};
 
@@ -47,6 +50,8 @@ const RETRY_WINDOW: chrono::Duration = chrono::Duration::minutes(15);
 
 const DESTINATION_UNAVAILABLE: &str =
     "Slack delivery destination is no longer available to the task owner";
+const MATTERMOST_DESTINATION_UNAVAILABLE: &str =
+    "Mattermost delivery destination is no longer available to the task owner";
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
      cron_expression, timezone, enabled, harness, model, reasoning, \
@@ -285,26 +290,42 @@ async fn run_input(
 ) -> Result<std::result::Result<Value, String>> {
     let mut input = Map::new();
     input.insert("prompt".to_owned(), json!(task.prompt));
+    let trimmed_channel = task.delivery_channel.trim();
+    let is_mattermost = mattermost_channel_id_valid(trimmed_channel);
+
     if let Some(principal_id) = task.principal_id {
         let row = sqlx::query("SELECT foreign_id, slack_team_id FROM principals WHERE id = $1")
             .bind(principal_id)
             .fetch_optional(&mut *connection)
             .await?;
         let Some(row) = row else {
-            return Ok(Err(
+            return Ok(Err(if is_mattermost {
+                "the task's Mattermost channel principal no longer exists".to_owned()
+            } else {
                 "the task's Slack channel principal no longer exists".to_owned()
-            ));
+            }));
         };
         let Some(foreign_id) = row.try_get::<Option<String>, _>("foreign_id")? else {
-            return Ok(Err(
+            return Ok(Err(if is_mattermost {
+                "the task's Mattermost channel principal has no foreign ID".to_owned()
+            } else {
                 "the task's Slack channel principal has no foreign ID".to_owned()
-            ));
+            }));
         };
-        let team_id = present(row.try_get("slack_team_id")?);
-        if !bot_channel_available(connection, &task.delivery_channel, team_id.as_deref(), None)
-            .await?
-        {
-            return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+        if is_mattermost {
+            if mattermost_channel_id_from_foreign_id(&foreign_id) != Some(trimmed_channel)
+                || !mattermost_bot_channel_available(connection, trimmed_channel, None).await?
+            {
+                return Ok(Err(MATTERMOST_DESTINATION_UNAVAILABLE.to_owned()));
+            }
+            input.insert("delivery_platform".to_owned(), json!("mattermost"));
+        } else {
+            let team_id = present(row.try_get("slack_team_id")?);
+            if !bot_channel_available(connection, &task.delivery_channel, team_id.as_deref(), None)
+                .await?
+            {
+                return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+            }
         }
         input.insert("principal".to_owned(), json!(foreign_id));
     } else if let Some(author_id) = task.author_id {
@@ -327,18 +348,27 @@ async fn run_input(
                     .to_owned(),
             ));
         }
-        let identity = slack_policy(connection, author_id).await?;
-        if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
-            return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
-        }
-        input.insert("principal".to_owned(), json!(foreign_id));
-        if let Some(slack_user_id) = identity.slack_user_id {
-            input.insert("slack_user_id".to_owned(), json!(slack_user_id));
+        if is_mattermost {
+            let policy = mattermost_policy(connection, author_id).await?;
+            if !author_may_deliver_mattermost(connection, trimmed_channel, &policy).await? {
+                return Ok(Err(MATTERMOST_DESTINATION_UNAVAILABLE.to_owned()));
+            }
+            input.insert("principal".to_owned(), json!(foreign_id));
+            input.insert("delivery_platform".to_owned(), json!("mattermost"));
+        } else {
+            let identity = slack_policy(connection, author_id).await?;
+            if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
+                return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
+            }
+            input.insert("principal".to_owned(), json!(foreign_id));
+            if let Some(slack_user_id) = identity.slack_user_id {
+                input.insert("slack_user_id".to_owned(), json!(slack_user_id));
+            }
         }
     } else {
         return Ok(Err("the task has no owner".to_owned()));
     }
-    input.insert("channel".to_owned(), json!(task.delivery_channel));
+    input.insert("channel".to_owned(), json!(trimmed_channel));
     input.insert(
         "scheduled_task_id".to_owned(),
         json!(oid(OID_PREFIX, task.id)),
@@ -355,6 +385,53 @@ async fn run_input(
         }
     }
     Ok(Ok(Value::Object(input)))
+}
+
+/// Whether the author may deliver to Mattermost `destination`: their verified
+/// DM channel, a public channel the bot is in, or a private channel whose
+/// refreshed membership includes their verified email.
+async fn author_may_deliver_mattermost(
+    connection: &mut PgConnection,
+    destination: &str,
+    policy: &MattermostPolicy,
+) -> Result<bool> {
+    if policy.dm_channel_id.as_deref() == Some(destination) {
+        return Ok(true);
+    }
+    mattermost_bot_channel_available(
+        connection,
+        destination,
+        Some(policy.verified_email.as_deref()),
+    )
+    .await
+}
+
+/// Whether Mattermost `channel` is an active non-archived channel the bot is
+/// in. `private_member_email` restricts private channels: `None` allows any
+/// (channel-owned task), `Some(None)` none, and `Some(Some(email))` those
+/// whose refreshed membership includes `email`.
+async fn mattermost_bot_channel_available(
+    connection: &mut PgConnection,
+    channel: &str,
+    private_member_email: Option<Option<&str>>,
+) -> Result<bool> {
+    let (restrict_private, email) = match private_member_email {
+        None => (false, None),
+        Some(email) => (true, email),
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mattermost_bot_channels \
+         WHERE active AND NOT archived AND channel_id = $1 \
+           AND (NOT $2 OR NOT private \
+                OR (membership_refreshed_at IS NOT NULL \
+                    AND $3::text IS NOT NULL \
+                    AND member_emails @> ARRAY[$3::text])))",
+    )
+    .bind(channel)
+    .bind(restrict_private)
+    .bind(email)
+    .fetch_one(&mut *connection)
+    .await?)
 }
 
 /// Whether the author may deliver to `destination`: their own DM, a public

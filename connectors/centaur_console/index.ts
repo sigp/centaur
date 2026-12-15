@@ -68,7 +68,7 @@ export interface ScheduledTask {
   id: string;
   name: string;
   prompt: string;
-  /** Slack channel or user id that receives the run's output. */
+  /** Slack channel/user id or Mattermost channel id that receives the run's output. */
   delivery_channel: string;
   /** Five-field cron expression in the task's timezone; null for a manual task. */
   cron_expression: string | null;
@@ -400,9 +400,9 @@ export async function oauth_apps(
 }
 
 /**
- * Scheduled tasks the caller owns: the current Console user's, or the current Slack channel's in a
- * channel thread. Each task carries its prompt, delivery destination, cron expression, timezone,
- * next run and last run outcome.
+ * Scheduled tasks the caller owns: the current Console user's, or the current channel's in a
+ * Slack or Mattermost channel thread. Each task carries its prompt, delivery destination, cron
+ * expression, timezone, next run and last run outcome.
  */
 export async function scheduled_tasks(
   args: Record<string, never>,
@@ -425,14 +425,14 @@ export async function scheduled_task(
 /**
  * Create a scheduled task owned by the caller. Omit `cron_expression` for a manual (run-on-demand)
  * task; otherwise pass five cron fields, interpreted in Pacific Time. Omit `delivery_channel` to
- * deliver to the caller's DM, or to the current channel in a Slack channel thread. `enabled`
- * defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for the person
- * who sent the current message instead of the channel: it runs with their permissions and always
- * delivers to their DM (any other `delivery_channel` is refused). It cannot target anyone else, and
- * such tasks are listed and managed from that person's DM, not the channel. Set `harness` (codex,
- * amp, claudecode, nanocode, hermes, pi, omp), `model` (an exact model ID the selected harness
- * serves), or `reasoning` (none, minimal, low, medium, high, xhigh, max, ultra) only when the user
- * names them; omitted, each run uses the deployment defaults.
+ * deliver to the caller's DM, or to the current channel in a Slack or Mattermost channel thread.
+ * `enabled` defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for
+ * the person who sent the current message instead of the channel: it runs with their permissions
+ * and always delivers to their DM (any other `delivery_channel` is refused). It cannot target
+ * anyone else, and such tasks are listed and managed from that person's DM, not the channel. Set
+ * `harness` (codex, amp, claudecode, nanocode, hermes, pi, omp), `model` (an exact model ID the
+ * selected harness serves), or `reasoning` (none, minimal, low, medium, high, xhigh, max, ultra)
+ * only when the user names them; omitted, each run uses the deployment defaults.
  */
 export async function create_scheduled_task(
   args: {

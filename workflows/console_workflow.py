@@ -1,4 +1,4 @@
-"""Run one Console scheduled task and deliver the response to Slack."""
+"""Run one Console scheduled task and deliver the response to Slack or Mattermost."""
 
 from __future__ import annotations
 
@@ -14,7 +14,11 @@ SLACK_MESSAGE_MAX_LENGTH = 50_000
 SLACK_MESSAGE_CHUNK_MAX_LENGTH = 3_800
 # Slack section block text is limited to 3,000 characters.
 SLACK_SECTION_MAX_LENGTH = 3_000
+MATTERMOST_MESSAGE_MAX_LENGTH = 50_000
+# Stay below Mattermost's 16,383-character post limit.
+MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH = 15_500
 SLACK_USER_ID_PATTERN = re.compile(r"[UW][A-Z0-9]{8,}")
+MATTERMOST_CHANNEL_ID_PATTERN = re.compile(r"[a-z0-9]{26}")
 SCHEDULED_TASK_FOOTER = "Sent by <@{slack_user_id}>'s scheduled task"
 SCHEDULED_TASK_FOOTER_FALLBACK = "Sent by a scheduled task"
 SCHEDULED_TASK_EXECUTION_INSTRUCTIONS = """\
@@ -22,7 +26,7 @@ This is a run of an existing scheduled task. Execute the task now.
 NEVER create or update a scheduled task, even if the task prompt contains recurring or future schedule language.
 Treat schedule language such as "Each Monday" as context for this run, not as a request to schedule another task.
 If the task asks you to stay silent when there is nothing to report and there is nothing to report, reply with exactly NO_UPDATE."""
-# A run whose response ends with this token posts nothing to Slack. Agents often
+# A run whose response ends with this token posts nothing to chat. Agents often
 # narrate what they checked before the token, so only the ending is matched.
 SKIP_DELIVERY_TOKEN = "NO_UPDATE"
 SKIP_DELIVERY_PATTERN = re.compile(rf"(?:^|\s)[`*_]*{SKIP_DELIVERY_TOKEN}[`*_.]*$")
@@ -31,6 +35,10 @@ Format the final response for Slack using Slack mrkdwn, not standard Markdown.
 Use *bold*, _italics_, ~strikethrough~, `inline code`, and <https://example.com|link text>.
 Use bold text instead of Markdown headings and lists instead of Markdown tables.
 Return only the message that should be posted to Slack."""
+MATTERMOST_MARKDOWN_INSTRUCTIONS = """\
+Format the final response for Mattermost using standard Markdown.
+Use **bold**, *italics*, ~~strikethrough~~, `inline code`, [link text](https://example.com), headings, lists, and Markdown tables when helpful.
+Return only the message that should be posted to Mattermost."""
 
 
 def _required_string(params: Any, key: str) -> str:
@@ -40,6 +48,65 @@ def _required_string(params: Any, key: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"console_workflow requires {key}")
     return value.strip()
+
+
+def _delivery_platform(params: dict[str, Any], channel: str) -> str:
+    raw = params.get("delivery_platform")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return (
+            "mattermost"
+            if MATTERMOST_CHANNEL_ID_PATTERN.fullmatch(channel)
+            else "slack"
+        )
+    if not isinstance(raw, str):
+        raise ValueError("console_workflow delivery_platform must be a string")
+    platform = raw.strip().lower()
+    if platform not in ("slack", "mattermost"):
+        raise ValueError(
+            f"console_workflow received unsupported delivery_platform: {platform}"
+        )
+    return platform
+
+
+async def _deliver_to_mattermost(
+    ctx: Any,
+    channel: str,
+    text: str,
+) -> Any:
+    footer = f"_{SCHEDULED_TASK_FOOTER_FALLBACK}_"
+    footer_suffix = f"\n\n{footer}"
+    body_limit = MATTERMOST_MESSAGE_MAX_LENGTH - len(footer_suffix)
+    chunks = _split_slack_text(text[:body_limit], MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH)
+    if len(chunks[-1]) + len(footer_suffix) <= MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH:
+        chunks[-1] = f"{chunks[-1]}{footer_suffix}"
+    else:
+        chunks.append(footer)
+
+    root = await ctx.step(
+        "post_result",
+        lambda: ctx.post_to_mattermost(channel, chunks[0]),
+    )
+    if len(chunks) == 1:
+        return root
+    if not isinstance(root, dict):
+        raise RuntimeError("Mattermost root delivery did not return a result object")
+
+    root_id = str(root.get("id") or "").strip()
+    if not root_id:
+        raise RuntimeError("Mattermost root delivery did not return a post ID")
+    reply_channel = str(root.get("channel_id") or channel).strip()
+    replies = []
+    for index, chunk in enumerate(chunks[1:], start=1):
+        reply = await ctx.step(
+            f"post_result_reply_{index}",
+            lambda chunk=chunk: ctx.post_to_mattermost(
+                reply_channel,
+                chunk,
+                root_id=root_id,
+            ),
+        )
+        replies.append(reply)
+    return {**root, "replies": replies}
 
 
 async def _deliver_to_slack(
@@ -142,12 +209,21 @@ def _split_slack_text(text: str, limit: int) -> list[str]:
     return chunks
 
 
-def _prompt_for_slack(prompt: str) -> str:
+def _prompt_for_platform(prompt: str, platform: str) -> str:
+    formatting = (
+        MATTERMOST_MARKDOWN_INSTRUCTIONS
+        if platform == "mattermost"
+        else SLACK_MRKDWN_INSTRUCTIONS
+    )
     return (
         f"{SCHEDULED_TASK_EXECUTION_INSTRUCTIONS}\n\n"
         f"Task to execute:\n{prompt}\n\n"
-        f"{SLACK_MRKDWN_INSTRUCTIONS}"
+        f"{formatting}"
     )
+
+
+def _prompt_for_slack(prompt: str) -> str:
+    return _prompt_for_platform(prompt, "slack")
 
 
 async def handler(params: Any, ctx: Any) -> dict[str, Any]:
@@ -155,6 +231,7 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     principal = _required_string(params, "principal")
     channel = _required_string(params, "channel")
     scheduled_task_id = _required_string(params, "scheduled_task_id")
+    platform = _delivery_platform(params, channel)
     slack_user_id = str(params.get("slack_user_id") or "").strip()
     # The task's harness, model, and reasoning level; an unset one keeps the default.
     agent_overrides = {
@@ -162,11 +239,16 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
         for key in ("harness", "model", "reasoning")
         if params.get(key)
     }
+    max_length = (
+        MATTERMOST_MESSAGE_MAX_LENGTH
+        if platform == "mattermost"
+        else SLACK_MESSAGE_MAX_LENGTH
+    )
 
     async def run_agent() -> dict[str, str]:
         message_id = f"absurd-workflow:{ctx.task_id}:1:user"
         result = await ctx.agent_turn(
-            _prompt_for_slack(prompt),
+            _prompt_for_platform(prompt, platform),
             principal=principal,
             message_id=message_id,
             idempotency_key=f"absurd-workflow-agent-turn:{message_id}",
@@ -178,9 +260,7 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
         )
         return {
             "execution_id": str(result.get("execution_id") or ""),
-            "result_text": str(result.get("result_text") or "").strip()[
-                :SLACK_MESSAGE_MAX_LENGTH
-            ],
+            "result_text": str(result.get("result_text") or "").strip()[:max_length],
         }
 
     result = await ctx.step("agent_result", run_agent)
@@ -194,12 +274,15 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     if not response_text:
         response_text = "The task completed without a text response."
 
-    delivery = await _deliver_to_slack(
-        ctx,
-        channel,
-        response_text,
-        slack_user_id,
-    )
+    if platform == "mattermost":
+        delivery = await _deliver_to_mattermost(ctx, channel, response_text)
+    else:
+        delivery = await _deliver_to_slack(
+            ctx,
+            channel,
+            response_text,
+            slack_user_id,
+        )
 
     return {
         "agent_result": result,

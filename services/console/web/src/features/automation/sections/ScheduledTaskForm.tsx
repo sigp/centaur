@@ -68,7 +68,9 @@ export const CUSTOM_DAYS: [string, string][] = [
 ];
 
 // A delivery destination typed by hand must be a channel (the DM is its own mode).
-const CHANNEL_ID_PATTERN = /^[CDG][A-Z0-9]{8,}$/;
+const SLACK_CHANNEL_ID_PATTERN = /^[CDG][A-Z0-9]{8,}$/;
+const MATTERMOST_CHANNEL_ID_PATTERN = /^[a-z0-9]{26}$/;
+const ANY_CHANNEL_ID_PATTERN = /^(?:[CDG][A-Z0-9]{8,}|[a-z0-9]{26})$/;
 const FIELDS = ["name", "prompt", "delivery_channel", "harness", "model", "reasoning"] as const;
 // Mirrors the server, which accepts the model ID shape Slack's --model flag does.
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
@@ -96,7 +98,7 @@ const schema = z
   // Rules the API would otherwise only report as a generic cron/channel error.
   .superRefine((values, ctx) => {
     if (values.delivery_mode === "channel" && values.delivery_channel.trim() === "") {
-      ctx.addIssue({ code: "custom", path: ["delivery_channel"], message: "Choose a Slack channel." });
+      ctx.addIssue({ code: "custom", path: ["delivery_channel"], message: "Choose a channel." });
     }
     if (values.schedule_preset === "custom") {
       if (values.custom_days.length === 0) {
@@ -118,6 +120,23 @@ interface ScheduledTaskFormProps {
 
 export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTaskFormProps) {
   const dmUserId = task.direct_message_user_id;
+  const providers = task.delivery_providers ?? [];
+  const hasSlack = providers.includes("slack");
+  const hasMattermost = providers.includes("mattermost");
+  const mattermostOnly = hasMattermost && !hasSlack;
+  const slackOnly = hasSlack && !hasMattermost;
+  const channelPattern = mattermostOnly
+    ? MATTERMOST_CHANNEL_ID_PATTERN
+    : slackOnly
+      ? SLACK_CHANNEL_ID_PATTERN
+      : ANY_CHANNEL_ID_PATTERN;
+  const preserveChannelCase = !slackOnly;
+  const channelProviderName = mattermostOnly ? "Mattermost" : slackOnly ? "Slack" : "chat";
+  const dmUnavailableMessage = mattermostOnly
+    ? "Send a direct message to Centaur in Mattermost to deliver to your DM."
+    : slackOnly
+      ? "Connect your Slack account to deliver to your DM."
+      : "Connect your Slack account or send a direct message to Centaur in Mattermost to deliver to your DM.";
   const form = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -229,7 +248,9 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
                     }
                     onChange={field.onChange}
                     onValidityChange={setChannelValid}
-                    pattern={CHANNEL_ID_PATTERN}
+                    pattern={channelPattern}
+                    preserveCase={preserveChannelCase}
+                    providerName={channelProviderName}
                   />
                   {fieldState.error && (
                     <p className="mt-1.5 text-xs text-destructive">{fieldState.error.message}</p>
@@ -244,7 +265,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
         )}
         {!dmUserId && (
           <p className="mt-2 text-xs text-muted-foreground">
-            Connect your Slack account to deliver to your DM.
+            {dmUnavailableMessage}
           </p>
         )}
       </fieldset>

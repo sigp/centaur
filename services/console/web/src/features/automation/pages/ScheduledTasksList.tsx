@@ -126,7 +126,7 @@ function ScheduledTasksList() {
       <PageHeader
         title="Scheduled Tasks"
         documentTitle="Scheduled"
-        subtitle="Schedule single-turn prompts and deliver their results to Slack."
+        subtitle="Schedule single-turn prompts and deliver their results."
         icon={Clock}
         actions={
           <Button asChild>

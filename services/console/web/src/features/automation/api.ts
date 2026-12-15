@@ -8,6 +8,7 @@ export const scheduledTaskKeys = createQueryKeys("scheduled_tasks");
 export const workflowKeys = createQueryKeys("workflows");
 
 export type DeliveryMode = "dm" | "channel";
+export type DeliveryProvider = "slack" | "mattermost";
 export type SchedulePreset = "manual" | "daily" | "weekdays" | "mondays" | "fridays" | "custom";
 export type HarnessType = "codex" | "amp" | "claudecode" | "nanocode" | "hermes" | "pi" | "omp";
 export type ReasoningLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
@@ -21,6 +22,7 @@ export interface ScheduledTask {
   delivery_mode: DeliveryMode;
   delivery_name: string | null;
   direct_message_user_id: string | null;
+  delivery_providers?: DeliveryProvider[];
   cron_expression: string | null;
   timezone: string;
   schedule_preset: SchedulePreset;
@@ -114,13 +116,14 @@ interface ChannelOptionsResponse {
 }
 
 /**
- * Delivery channel search under the task author's SlackDeliveryPolicy (public
- * channels plus private channels shared by the author and the bot).
+ * Delivery channel search under the task author's Slack and Mattermost
+ * policies (public channels plus private channels shared by the author and the
+ * bot).
  */
 export function deliveryChannelLoader(taskId?: string | null): SlackChannelLoader {
   return async (query, signal) => {
     const body = await api.get<ChannelOptionsResponse>(
-      `${tasksBase}/slack_channel_options`,
+      `${tasksBase}/channel_options`,
       { q: query, task_id: taskId ?? undefined },
       signal,
     );

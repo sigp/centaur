@@ -26,6 +26,7 @@ class FakeContext:
         self.step_calls = []
         self.step_results = {}
         self.slack_calls = []
+        self.mattermost_calls = []
 
     async def agent_turn(self, prompt, **kwargs):
         self.agent_calls.append((prompt, kwargs))
@@ -46,6 +47,13 @@ class FakeContext:
         return {
             "channel": self.slack_response_channel or channel,
             "ts": f"123.{len(self.slack_calls)}",
+        }
+
+    async def post_to_mattermost(self, channel, text, **kwargs):
+        self.mattermost_calls.append((channel, text, kwargs))
+        return {
+            "id": f"postid0000000000000000000{len(self.mattermost_calls)}",
+            "channel_id": channel,
         }
 
 
@@ -435,3 +443,152 @@ def test_handler_rejects_missing_required_input_before_starting_an_agent():
     assert context.agent_calls == []
     assert context.step_calls == []
     assert context.slack_calls == []
+
+
+def test_handler_delivers_to_mattermost_using_standard_markdown():
+    context = FakeContext(result_text="## Daily Summary\n\nAll clear.")
+    channel = "abcdefghij0123456789abcdef"
+
+    result = asyncio.run(
+        console_workflow.handler(
+            {
+                "prompt": "Summarize open incidents",
+                "principal": "console-user-author",
+                "channel": channel,
+                "delivery_platform": "mattermost",
+                "scheduled_task_id": "tsk_123",
+                "scheduled_task_name": "Incident summary",
+            },
+            context,
+        )
+    )
+
+    assert len(context.agent_calls) == 1
+    prompt, kwargs = context.agent_calls[0]
+    assert prompt == (
+        f"{console_workflow.SCHEDULED_TASK_EXECUTION_INSTRUCTIONS}\n\n"
+        "Task to execute:\nSummarize open incidents\n\n"
+        f"{console_workflow.MATTERMOST_MARKDOWN_INSTRUCTIONS}"
+    )
+    assert kwargs["principal"] == "console-user-author"
+    assert context.step_calls == ACTION_STEPS
+    assert context.slack_calls == []
+    assert context.mattermost_calls == [
+        (
+            channel,
+            "## Daily Summary\n\nAll clear.\n\n_Sent by a scheduled task_",
+            {},
+        )
+    ]
+    assert result["delivery"]["id"] == "postid00000000000000000001"
+
+
+def test_handler_infers_mattermost_platform_from_channel_id():
+    context = FakeContext(result_text="Ready.")
+    channel = "zyxwvutsrq9876543210zyxwvu"
+
+    asyncio.run(
+        console_workflow.handler(
+            {
+                "prompt": "Check queue",
+                "principal": "console-user-author",
+                "channel": channel,
+                "scheduled_task_id": "tsk_123",
+            },
+            context,
+        )
+    )
+
+    assert context.slack_calls == []
+    assert context.mattermost_calls == [
+        (channel, "Ready.\n\n_Sent by a scheduled task_", {})
+    ]
+
+
+def test_handler_chunks_and_threads_long_mattermost_results():
+    response_text = "m" * (console_workflow.MATTERMOST_MESSAGE_MAX_LENGTH + 50)
+    context = FakeContext(result_text=response_text)
+    channel = "abcdefghij0123456789abcdef"
+    params = {
+        "prompt": "Summarize open incidents",
+        "principal": "console-user-author",
+        "channel": channel,
+        "delivery_platform": "mattermost",
+        "scheduled_task_id": "tsk_123",
+    }
+
+    result = asyncio.run(console_workflow.handler(params, context))
+
+    footer = "_Sent by a scheduled task_"
+    footer_suffix = f"\n\n{footer}"
+    body_limit = console_workflow.MATTERMOST_MESSAGE_MAX_LENGTH - len(footer_suffix)
+    expected_chunks = (
+        console_workflow.MATTERMOST_MESSAGE_MAX_LENGTH
+        + console_workflow.MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH
+        - 1
+    ) // console_workflow.MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH
+    assert len(context.mattermost_calls) == expected_chunks
+    assert context.step_calls == ACTION_STEPS + [
+        f"post_result_reply_{index}" for index in range(1, expected_chunks)
+    ]
+    assert "".join(call[1] for call in context.mattermost_calls) == (
+        f"{response_text[:body_limit]}{footer_suffix}"
+    )
+    assert all(
+        len(call[1]) <= console_workflow.MATTERMOST_MESSAGE_CHUNK_MAX_LENGTH
+        for call in context.mattermost_calls
+    )
+    assert context.mattermost_calls[0][2] == {}
+    assert all(
+        call[0] == channel
+        and call[2] == {"root_id": "postid00000000000000000001"}
+        for call in context.mattermost_calls[1:]
+    )
+    assert len(result["delivery"]["replies"]) == expected_chunks - 1
+
+    # Re-running with checkpointed steps does not re-post.
+    asyncio.run(console_workflow.handler(params, context))
+    assert len(context.mattermost_calls) == expected_chunks
+
+
+def test_handler_skips_mattermost_delivery_on_no_update():
+    context = FakeContext(result_text="Nothing new.\n\nNO_UPDATE")
+    channel = "abcdefghij0123456789abcdef"
+
+    result = asyncio.run(
+        console_workflow.handler(
+            {
+                "prompt": "Report new items or say NO_UPDATE",
+                "principal": "console-user-author",
+                "channel": channel,
+                "delivery_platform": "mattermost",
+                "scheduled_task_id": "tsk_123",
+            },
+            context,
+        )
+    )
+
+    assert context.step_calls == ["agent_result"]
+    assert context.mattermost_calls == []
+    assert context.slack_calls == []
+    assert result["delivery"] is None
+
+
+def test_handler_rejects_unknown_delivery_platform():
+    context = FakeContext()
+
+    with pytest.raises(ValueError, match="unsupported delivery_platform"):
+        asyncio.run(
+            console_workflow.handler(
+                {
+                    "prompt": "Run",
+                    "principal": "console-user-author",
+                    "channel": "C0123456789",
+                    "delivery_platform": "irc",
+                    "scheduled_task_id": "tsk_123",
+                },
+                context,
+            )
+        )
+
+    assert context.agent_calls == []

@@ -2361,19 +2361,19 @@ accepts. api-rs stores it, Slackbot reads it, and the console proxies it.
 
 Any active user. The bearer `GET /api/v1/scheduled_tasks/:id` execution-state lookup is separate (see [Scheduled Tasks](#scheduled-tasks)). Each endpoint is scoped to tasks the
 caller authored: another user's task is a `404` for every caller, admins
-included. Tasks owned by a Slack channel are managed from Slack and never
-returned. Responses set `Cache-Control: no-store`.
+included. Tasks owned by a Slack or Mattermost channel are managed from that
+channel and never returned. Responses set `Cache-Control: no-store`.
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/console/scheduled_tasks` | The caller's tasks, ordered by name. |
-| `GET` | `/api/v1/console/scheduled_tasks/new` | Defaults for a new task: daily at 9:00 PT, enabled, delivered to the caller's Slack DM when one is linked. |
+| `GET` | `/api/v1/console/scheduled_tasks/new` | Defaults for a new task: daily at 9:00 PT, enabled, delivered to the caller's Slack or Mattermost DM when one is linked. |
 | `GET` | `/api/v1/console/scheduled_tasks/:id/edit` | One of the caller's tasks in the console shape below. |
 | `POST` | `/api/v1/console/scheduled_tasks` | Create a task authored by the caller. Returns `201`. |
 | `PUT`/`PATCH` | `/api/v1/console/scheduled_tasks/:id` | Update the fields sent; keep the rest. |
 | `DELETE` | `/api/v1/console/scheduled_tasks/:id` | Returns `204`. |
 | `POST` | `/api/v1/console/scheduled_tasks/:id/run` | Start an immediate run. Returns `202` with the task, `queued: true`, and the workflow `run_id`. A disabled task returns `422` with `details.reason=task_disabled` and `Enable the task before running it.`; a destination the author can no longer deliver to returns `422` with the reason, and `503` means the run could not be started. |
-| `GET` | `/api/v1/console/scheduled_tasks/slack_channel_options` | Delivery channel search (`q`, at most 20): public channels plus private channels both the caller and the bot are in. `?task_id=` (when editing) must be one of the caller's tasks, else `404`. Same shape as `GET /api/v1/console/slack_channels`; `meta.catalog_error` can also be `Slack channel memberships are loading.` |
+| `GET` | `/api/v1/console/scheduled_tasks/channel_options` (alias `/slack_channel_options`) | Delivery channel search (`q`, at most 20) across configured Slack and Mattermost catalogs: public channels plus private channels both the caller and the bot are in. `?task_id=` (when editing) must be one of the caller's tasks, else `404`. `meta.catalog_error` reports missing config or loading catalogs/memberships. |
 
 Write bodies take `data` with:
 
@@ -2382,7 +2382,7 @@ Write bodies take `data` with:
 | `name`, `prompt`, `enabled` | Same validation as the sandbox endpoints. |
 | `schedule_preset` | `manual`, `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
 | `custom_days`, `custom_time` | For `custom`: weekday values `"1"`..`"6"` and `"0"` (Sunday), plus `"HH:MM"`. Missing days or time returns `422` on `cron_expression`. |
-| `delivery_mode` | `dm` delivers to the author's linked Slack DM and ignores `delivery_channel`; `channel` uses `delivery_channel`. A destination the author's Slack permissions do not allow returns `422` on `delivery_channel`. |
+| `delivery_mode` | `dm` delivers to the author's linked Slack or Mattermost DM and ignores `delivery_channel`; `channel` uses `delivery_channel`. A destination the author's Slack/Mattermost permissions do not allow returns `422` on `delivery_channel`. |
 | `harness`, `model`, `reasoning` | Same validation as the sandbox endpoints. `null` or an empty string uses the default; omitted keeps the stored value. |
 
 ```json
@@ -2391,7 +2391,7 @@ Write bodies take `data` with:
     "id": "tsk_...", "name": "Daily support summary", "prompt": "...",
     "author_id": "usr_...", "principal_id": null,
     "delivery_channel": "C0123456789", "delivery_mode": "channel", "delivery_name": "#support",
-    "direct_message_user_id": "U0123456789",
+    "direct_message_user_id": "U0123456789", "delivery_providers": ["slack"],
     "cron_expression": "0 9 * * *", "timezone": "America/Los_Angeles",
     "schedule_preset": "daily", "schedule_label": "Daily at 9:00 PT",
     "custom_days": ["0", "1", "2", "3", "4", "5", "6"], "custom_time": "09:00",
@@ -2403,8 +2403,11 @@ Write bodies take `data` with:
 }
 ```
 
-`delivery_name` is the channel's catalog name, or "Direct message to you" for a
-DM. `direct_message_user_id` is the caller's linked Slack user ID, or `null`.
+`delivery_name` is the channel's catalog name (`#name` for Slack, `~name` for
+Mattermost), or "Direct message to you" for a DM. `direct_message_user_id` is
+the caller's linked Slack user ID or verified Mattermost DM channel ID, or
+`null`. `delivery_providers` lists the configured chat providers (`"slack"`,
+`"mattermost"`).
 
 ### Workflows
 
