@@ -13,6 +13,7 @@
 //! Workspace process state (`exec_command` sessions polled by `write_stdin`)
 //! lives in this daemon and persists across calls and turns.
 
+mod jobs;
 mod pty;
 
 use std::{
@@ -154,7 +155,7 @@ pub(crate) struct AppState {
     calls: AtomicU64,
     workspace: PathBuf,
     active_ptys: Arc<AtomicUsize>,
-    job_tail: std::sync::Mutex<String>,
+    job_tail: Arc<Mutex<String>>,
     /// Directory where per-turn credentials/session metadata are materialized
     /// (`$HOME/.centaur`, i.e., `<workspace>/../.centaur`).
     centaur_dir: PathBuf,
@@ -170,6 +171,7 @@ pub struct RunningHand {
     listen: SocketAddr,
     health: SocketAddr,
     tasks: Vec<JoinHandle<()>>,
+    live_jobs: Arc<jobs::LiveJobs>,
     stopped: oneshot::Receiver<String>,
 }
 
@@ -196,6 +198,7 @@ impl RunningHand {
 
 impl Drop for RunningHand {
     fn drop(&mut self) {
+        self.live_jobs.terminate_all();
         for task in &self.tasks {
             task.abort();
         }
@@ -244,9 +247,17 @@ pub async fn start(config: Config) -> Result<RunningHand> {
     // tokens set via hands.extraEnv) so nanocode's sanitizer does not strip
     // them; non-sensitive pod env vars are inherited automatically.
     let env = nanocode::tools::ambient_sensitive_environment();
-    let executor = WorkspaceTools::with_jobs(config.workspace.clone())
-        .into_source()
-        .create(env, None);
+    let job_tail = Arc::new(Mutex::new(String::new()));
+    let process_executors = Arc::new(jobs::HandProcessExecutors::new(
+        Arc::clone(&job_tail),
+        token.clone(),
+        tokio::runtime::Handle::current(),
+    ));
+    let live_jobs = process_executors.live_jobs();
+    let executor =
+        WorkspaceTools::with_process_executors(config.workspace.clone(), process_executors)
+            .into_source()
+            .create(env, None);
 
     let tools = register_tools(executor.tools());
     let centaur_dir = config
@@ -265,7 +276,7 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         calls: AtomicU64::new(0),
         workspace: config.workspace.clone(),
         active_ptys: Arc::new(AtomicUsize::new(0)),
-        job_tail: std::sync::Mutex::new(String::new()),
+        job_tail,
         centaur_dir,
         turn_auth: Mutex::new(TurnAuthState {
             active_calls: 0,
@@ -307,6 +318,7 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         listen: listen_addr,
         health: health_addr,
         tasks: vec![health_task, server_task],
+        live_jobs,
         stopped: stopped_rx,
     })
 }
@@ -469,6 +481,13 @@ async fn call_tool(
         }
     };
 
+    let live_managed = jobs::is_live_managed_job_call(&name, &bytes);
+    let caller = if name == "job_start" {
+        jobs::HAND_JOB_START_CALLER
+    } else {
+        HAND_SESSION_ID
+    };
+
     let _turn_auth_guard = acquire_turn_auth(&state, &headers);
 
     let tool = Arc::clone(&entry.tool);
@@ -479,13 +498,7 @@ async fn call_tool(
     // executor and terminates any foreground process started by this call
     // without touching other sessions.
     let handle = state.nanocode.spawn(async move {
-        let context = ToolContext::new(
-            "",
-            HAND_SESSION_ID,
-            &call_id,
-            &[],
-            DEFAULT_TOOL_OUTPUT_TOKENS,
-        );
+        let context = ToolContext::new("", caller, &call_id, &[], DEFAULT_TOOL_OUTPUT_TOKENS);
         tool.execute(input, context).await
     });
     let response = match AbortOnDrop(handle).await {
@@ -493,9 +506,11 @@ async fn call_tool(
         Ok(Err(error)) => failure(error.to_string()),
         Err(error) => failure(format!("tool task failed: {error}")),
     };
-    // Observe completed polls. Calling job_wait on behalf of a viewer would
-    // consume the agent's output. Never retain tool inputs or shell traffic.
-    if matches!(name.as_str(), "job_start" | "job_wait" | "job_kill") {
+    // Pipe-backed background jobs stream directly into `job_tail` while running
+    // without consuming `job_wait` output. Fall back to observing tool replies
+    // for PTY jobs or `job_wait` on `exec_command` sessions. Never retain tool
+    // inputs or shell traffic.
+    if !live_managed && matches!(name.as_str(), "job_start" | "job_wait" | "job_kill") {
         let mut tail = state
             .job_tail
             .lock()
@@ -506,7 +521,6 @@ async fn call_tool(
 }
 
 fn append_job_tail(tail: &mut String, response: &Value) {
-    const LIMIT: usize = 32768;
     let output = response
         .get("output")
         .and_then(Value::as_str)
@@ -520,10 +534,7 @@ fn append_job_tail(tail: &mut String, response: &Value) {
     if let Some(code) = response.get("exit_code").and_then(Value::as_i64) {
         tail.push_str(&format!("[exit {code}]\n"));
     }
-    if tail.len() > LIMIT {
-        let cut = tail.ceil_char_boundary(tail.len() - LIMIT);
-        tail.drain(..cut);
-    }
+    jobs::trim_job_tail(tail);
 }
 
 async fn job_tail(State(state): State<Arc<AppState>>) -> Json<Value> {

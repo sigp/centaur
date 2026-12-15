@@ -746,6 +746,8 @@ dependencies = [
  "nanocode",
  "nanocode-executor",
  "nanocode-home",
+ "nanocode-process",
+ "nanocode-process-contracts",
  "reqwest",
  "rustix",
  "serde",

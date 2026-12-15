@@ -129,7 +129,7 @@ function Output({ id, hand }: { id: string; hand: string }) {
         <ScrollText className="size-6" />
         <p role="status">
           {output.error?.message ??
-            (output.isPending ? "Loading output…" : "Waiting for the first background job check")}
+            (output.isPending ? "Loading output…" : "Waiting for background job output")}
         </p>
         {output.error && (
           <Button variant="secondary" size="sm" onClick={() => void output.refetch()}>
@@ -187,7 +187,7 @@ function Summary({ run, thread, opener }: { run: Run; thread: string; opener?: L
   const description = run.ended
     ? "Review the final update and results in the original Mattermost thread."
     : shared
-      ? `Open a terminal here${opener ? ` or in ${opener.label}` : ""}. Your shell shares files and processes with the agent. Only the starter can use Job output or Stop.`
+      ? `Open a terminal here${opener ? ` or in ${opener.label}` : " or copy the CLI attach command"}. Your shell shares files and processes with the agent. Only the starter can use Job output or Stop.`
       : !canManage(run)
         ? "Follow progress in the thread. There’s no terminal available to you on this run."
         : "Output and the terminal will be available while the original Hand is leased.";
@@ -370,11 +370,13 @@ export function Workspace({
                 </Button>
               ) : (
                 <>
-                  {opener && (
+                  {opener ? (
                     <Button variant="ghost" size="sm" onClick={() => setAction("local")}>
                       <Laptop />
                       Open in {opener.label}
                     </Button>
+                  ) : (
+                    <CopyButton value={command} label="Copy CLI" className="h-8 px-3" />
                   )}
                   <Button size="sm" onClick={() => setAction("terminal")}>
                     <SquareTerminal />
