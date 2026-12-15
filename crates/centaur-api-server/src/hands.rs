@@ -372,6 +372,7 @@ fn sign_hand_turn_token(
         .as_secs() as i64;
     let grant = TurnGrant {
         principal: principal.to_owned(),
+        principal_foreign_id: None,
         fallback_principal: None,
         requester: requester.map(ToOwned::to_owned),
         thread_key: thread_key.as_str().to_owned(),

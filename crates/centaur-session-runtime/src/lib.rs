@@ -661,6 +661,7 @@ impl ToolHostToolFilter {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolHostCallPolicy {
     principal_id: String,
+    principal_foreign_id: Option<String>,
     tool_filter: ToolHostToolFilter,
     sandbox_capabilities: centaur_session_core::SandboxCapabilities,
 }
@@ -1060,6 +1061,12 @@ impl SessionRuntime {
         tool_filter.restrict_to_roles(&lists)?;
         Ok(ToolHostCallPolicy {
             principal_id: principal_id.to_owned(),
+            principal_foreign_id: primary
+                .foreign_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
             tool_filter,
             sandbox_capabilities: capabilities,
         })
@@ -2611,8 +2618,17 @@ impl SessionRuntime {
         } else {
             self.brain_hands_token(thread_key, session, &request_id)
         };
-        let llm_token =
-            self.brain_llm_token(thread_key, session, &request_id, input.metadata.as_ref());
+        let llm_token = self
+            .brain_llm_token(
+                thread_key,
+                session,
+                &request_id,
+                input.metadata.as_ref(),
+                grant
+                    .as_ref()
+                    .map(|(_, grant)| grant.principal_foreign_id.as_deref()),
+            )
+            .await;
         let upstream_token =
             self.brain_upstream_token(thread_key, session, &request_id, input.metadata.as_ref());
         let hand_upstream_token = self.brain_hand_upstream_token(
@@ -2841,6 +2857,7 @@ impl SessionRuntime {
         let requester = self.resolve_requester_principal(thread_key, metadata).await;
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            principal_foreign_id: policy.principal_foreign_id.clone(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
             requester,
             thread_key: thread_key.as_str().to_owned(),
@@ -2888,6 +2905,7 @@ impl SessionRuntime {
             .filter(|principal| !principal.is_empty())?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            principal_foreign_id: None,
             fallback_principal: None,
             requester: None,
             thread_key: thread_key.as_str().to_owned(),
@@ -2914,13 +2932,16 @@ impl SessionRuntime {
     /// `centaur-brain` as `X-Centaur-Turn-Token` on outbound model requests.
     /// Carries the requesting chat user's name/id (when present in turn
     /// metadata) so the model gateway can attribute spend per user without
-    /// changing `sub` (the session's Console principal).
-    fn brain_llm_token(
+    /// changing `sub` (the session's Console principal), and carries the
+    /// principal's stable `foreign_id` so `X-Centaur-Principal` maps to
+    /// configured channels/workflows rather than opaque DB OIDs.
+    async fn brain_llm_token(
         &self,
         thread_key: &ThreadKey,
         session: &Session,
         execution_id: &str,
         metadata: Option<&Value>,
+        resolved_foreign_id: Option<Option<&str>>,
     ) -> Option<String> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2928,8 +2949,34 @@ impl SessionRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|principal| !principal.is_empty())?;
+        let principal_foreign_id = match resolved_foreign_id {
+            Some(foreign_id) => foreign_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            None => match self.iron_control.get_principal(principal).await {
+                Ok(record) => record
+                    .foreign_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+                Err(error) => {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_brain_llm_principal_lookup_failed",
+                        thread_key = %thread_key,
+                        principal_id = principal,
+                        %error,
+                        "resolving principal foreign_id for LLM attribution failed; falling back to OID"
+                    );
+                    None
+                }
+            },
+        };
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            principal_foreign_id,
             fallback_principal: None,
             requester: llm_requester_from_metadata(metadata),
             thread_key: thread_key.as_str().to_owned(),
@@ -2970,6 +3017,7 @@ impl SessionRuntime {
             .filter(|principal| !principal.is_empty())?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            principal_foreign_id: None,
             fallback_principal: None,
             requester: llm_requester_from_metadata(metadata),
             thread_key: thread_key.as_str().to_owned(),
@@ -3014,6 +3062,7 @@ impl SessionRuntime {
             .filter(|principal| !principal.is_empty())?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            principal_foreign_id: None,
             fallback_principal: None,
             requester: llm_requester_from_metadata(metadata),
             thread_key: thread_key.as_str().to_owned(),
@@ -3052,6 +3101,7 @@ impl SessionRuntime {
         }
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            principal_foreign_id: None,
             fallback_principal: None,
             requester: None,
             thread_key: format!("workflow:{workflow_name}:{task_id}"),
@@ -3234,7 +3284,17 @@ impl SessionRuntime {
             } else {
                 self.brain_hands_token(thread_key, session, &request_id)
             };
-            let llm_token = self.brain_llm_token(thread_key, session, &request_id, steer_metadata);
+            let llm_token = self
+                .brain_llm_token(
+                    thread_key,
+                    session,
+                    &request_id,
+                    steer_metadata,
+                    grant
+                        .as_ref()
+                        .map(|(_, grant)| grant.principal_foreign_id.as_deref()),
+                )
+                .await;
             let upstream_token =
                 self.brain_upstream_token(thread_key, session, &request_id, steer_metadata);
             let hand_upstream_token =
@@ -9052,6 +9112,132 @@ mod tests {
                 .is_none(),
             "a session with no principal gets no hands token"
         );
+    }
+
+    #[tokio::test]
+    async fn nanocode_llm_token_carries_principal_foreign_id_with_fallback() {
+        use centaur_codemode_protocol::token::{LLM_AUDIENCE, TurnTokenVerifier, testing};
+
+        struct ForeignIdRegistrar {
+            fail_tool_lookup: bool,
+            foreign_id: Option<String>,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionPrincipalRegistrar for ForeignIdRegistrar {
+            async fn register_session(
+                &self,
+                _thread_key: &str,
+                _metadata: Option<&Value>,
+                _create_if_missing: bool,
+            ) -> Result<Principal, IronControlError> {
+                unreachable!("not called in submit_brain_turn")
+            }
+
+            async fn register_requester(
+                &self,
+                _thread_key: &str,
+                _metadata: Option<&Value>,
+                _create_if_missing: bool,
+            ) -> Result<Option<Principal>, IronControlError> {
+                Ok(None)
+            }
+
+            async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
+                Ok(Principal {
+                    id: principal.to_owned(),
+                    foreign_id: self.foreign_id.clone(),
+                    name: "Builder".to_owned(),
+                    labels: BTreeMap::new(),
+                    sandbox_observability_enabled: true,
+                })
+            }
+
+            async fn get_tool_principal(
+                &self,
+                principal: &str,
+            ) -> Result<(Principal, Vec<String>), IronControlError> {
+                if self.fail_tool_lookup {
+                    return Err(IronControlError::NotFound {
+                        resource: "principal",
+                        ident: principal.to_owned(),
+                    });
+                }
+                Ok((self.get_principal(principal).await?, Vec::new()))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, public) = testing::pair();
+        let verifier = TurnTokenVerifier::from_pem_for(public.as_bytes(), LLM_AUDIENCE).unwrap();
+
+        let runtime_with = |fail_tool_lookup: bool, foreign_id: Option<&str>| {
+            let pool =
+                sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
+                    .expect("create lazy pool");
+            SessionRuntime::new(
+                PgSessionStore::new(pool),
+                SandboxRuntime::backend(
+                    Arc::new(crate::adoption_tests::MockBackend::new(
+                        SandboxStatus::Running,
+                        Vec::new(),
+                    )),
+                    SandboxSpec::new("test"),
+                ),
+                ForeignIdRegistrar {
+                    fail_tool_lookup,
+                    foreign_id: foreign_id.map(str::to_owned),
+                },
+            )
+            .with_brain(Some(Arc::new(brain.clone())))
+            .with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )))
+        };
+
+        // Normal path: reuses foreign_id resolved by brain_tool_token.
+        runtime_with(false, Some("mattermost-channel-builder"))
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn");
+        // Fallback path: even when tool policy lookup fails, brain_llm_token resolves foreign_id.
+        runtime_with(true, Some("pilot-lynx-benchmark"))
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with fallback lookup");
+        // Principal with no foreign_id leaves claim unset.
+        runtime_with(false, None)
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn without foreign_id");
+
+        let turns = fake_brain.recorded_turns();
+        let c0 = verifier
+            .verify(turns[0].body["llm_token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(c0.sub, "prn_test");
+        assert_eq!(
+            c0.principal_foreign_id.as_deref(),
+            Some("mattermost-channel-builder")
+        );
+
+        let c1 = verifier
+            .verify(turns[1].body["llm_token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(c1.sub, "prn_test");
+        assert_eq!(
+            c1.principal_foreign_id.as_deref(),
+            Some("pilot-lynx-benchmark")
+        );
+
+        let c2 = verifier
+            .verify(turns[2].body["llm_token"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(c2.sub, "prn_test");
+        assert_eq!(c2.principal_foreign_id, None);
     }
 
     #[tokio::test]

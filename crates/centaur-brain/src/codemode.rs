@@ -445,6 +445,12 @@ pub struct LlmToken {
     pub token: String,
     pub expires_at: i64,
     pub principal: String,
+    /// Stable Console `foreign_id` for `principal` (e.g.
+    /// `mattermost-channel-<id>` or workflow slug), forwarded as
+    /// `X-Centaur-Principal` when present so spend dashboards do not depend on
+    /// database row OIDs (`prn_...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_foreign_id: Option<String>,
     /// Requesting human user label (e.g. Mattermost username) when supplied in
     /// the turn token, forwarded as `X-Gateway-Principal` for per-user spend
     /// attribution.
@@ -456,6 +462,16 @@ impl LlmToken {
     /// Whether the token may still be forwarded on outbound LLM requests.
     pub fn live(&self) -> bool {
         self.expires_at > now_secs()
+    }
+
+    /// Value to send in `X-Centaur-Principal`: prefers the stable `foreign_id`
+    /// when known, falling back to the Console OID (`prn_...`).
+    pub fn header_principal(&self) -> &str {
+        self.principal_foreign_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&self.principal)
     }
 }
 

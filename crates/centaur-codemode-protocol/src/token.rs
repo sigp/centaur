@@ -99,6 +99,10 @@ impl ToolPolicy {
 pub struct TurnGrant {
     /// The session's principal (`prn_...`), whose credentials connectors use.
     pub principal: String,
+    /// Optional stable external identifier (`foreign_id`, e.g.
+    /// `mattermost-channel-<id>` or workflow slug) for the session's principal,
+    /// used for downstream spend attribution while keeping `sub` as `prn_...`.
+    pub principal_foreign_id: Option<String>,
     /// Optional fallback principal (`prn_...`) whose credentials, roles, and
     /// capabilities fill in anything the primary principal does not grant
     /// (primary wins on conflict). Used on named Slack bot DMs so the user's
@@ -123,6 +127,8 @@ pub struct TurnClaims {
     pub aud: String,
     /// The principal.
     pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_foreign_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_principal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,10 +237,17 @@ impl TurnTokenSigner {
         audience: &str,
         ttl_secs: i64,
     ) -> Result<(String, TurnClaims), TokenError> {
+        let principal_foreign_id = grant
+            .principal_foreign_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
         let claims = TurnClaims {
             iss: ISSUER.to_owned(),
             aud: audience.to_owned(),
             sub: grant.principal.clone(),
+            principal_foreign_id,
             fallback_principal: grant.fallback_principal.clone(),
             requester: grant.requester.clone(),
             thread_key: grant.thread_key.clone(),
@@ -413,6 +426,7 @@ mod tests {
     fn grant() -> TurnGrant {
         TurnGrant {
             principal: "prn_channel".to_owned(),
+            principal_foreign_id: None,
             fallback_principal: None,
             requester: Some("prn_user".to_owned()),
             thread_key: "slack:T1:C1:1.2".to_owned(),
@@ -607,5 +621,31 @@ mod tests {
         assert!(llm_verifier.verify(&workflow).is_err());
         assert!(codemode_verifier.verify(&upstream).is_err());
         assert!(codemode_verifier.verify(&workflow).is_err());
+    }
+
+    #[test]
+    fn llm_token_preserves_principal_foreign_id() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let llm_verifier =
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), LLM_AUDIENCE).unwrap();
+
+        let mut g = grant();
+        g.principal_foreign_id = Some(" mattermost-channel-abc123 ".to_owned());
+        let (token, signed) = signer.sign_for(&g, now(), LLM_AUDIENCE).expect("sign llm");
+        assert_eq!(signed.sub, "prn_channel");
+        assert_eq!(
+            signed.principal_foreign_id.as_deref(),
+            Some("mattermost-channel-abc123")
+        );
+        let verified = llm_verifier.verify(&token).expect("verify llm");
+        assert_eq!(verified, signed);
+
+        // Blank foreign IDs normalize to None.
+        g.principal_foreign_id = Some("   ".to_owned());
+        let (_, blank) = signer
+            .sign_for(&g, now(), LLM_AUDIENCE)
+            .expect("sign blank");
+        assert_eq!(blank.principal_foreign_id, None);
     }
 }

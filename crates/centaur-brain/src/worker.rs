@@ -7,7 +7,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -290,6 +290,10 @@ struct Thread {
     wake: watch::Sender<u64>,
     driving: AtomicBool,
     capture_transcripts: bool,
+    /// Verified principal header (`foreign_id` when known, else `prn_*`) shared
+    /// with [`TurnHeaderLayer`] so background requests between turns (such as
+    /// prompt-cache keepalive pings) stay attributed to the thread's channel.
+    thread_principal: Arc<RwLock<Option<String>>>,
     /// Kept alive for the inbox's lifetime.
     _runtime: Nanocode,
 }
@@ -572,9 +576,11 @@ impl Brain {
         }
         let tools = tools.build()?;
         let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
+        let thread_principal = Arc::new(RwLock::new(None));
         let turn_headers = TurnHeaderLayer {
             thread_key: thread_key.to_owned(),
             log: Arc::clone(&log),
+            thread_principal: Arc::clone(&thread_principal),
         };
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
@@ -640,6 +646,7 @@ impl Brain {
             wake,
             driving: AtomicBool::new(false),
             capture_transcripts: self.tracer.is_some() && self.capture_transcripts,
+            thread_principal,
             _runtime: runtime,
         }))
     }
@@ -676,6 +683,11 @@ impl Thread {
             metadata["hands_token"] = json!(token);
         }
         if let Some(token) = llm_token {
+            *self
+                .thread_principal
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(token.header_principal().to_owned());
             metadata["llm_token"] = json!(token);
         }
         if let Some(token) = upstream_token {
@@ -1288,12 +1300,16 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
 /// Messages):
 ///
 /// - `x-centaur-thread`: the thread key;
-/// - `x-centaur-turn-token`: the running turn's signed `centaur-llm` JWT;
-/// - `x-centaur-principal`: the verified principal from that token.
+/// - `x-centaur-turn-token`: the running turn's signed `centaur-llm` JWT (when live);
+/// - `x-centaur-principal`: the verified principal's stable `foreign_id` (falling
+///   back to its `prn_*` OID), retained on the thread so idle prompt-cache
+///   keepalive pings between turns stay attributed to the thread's channel/workflow;
+/// - `x-gateway-principal`: the running turn's requester, when present.
 #[derive(Clone)]
 struct TurnHeaderLayer {
     thread_key: String,
     log: Arc<dyn codemode::Turns>,
+    thread_principal: Arc<RwLock<Option<String>>>,
 }
 
 impl Layer for TurnHeaderLayer {
@@ -1308,16 +1324,29 @@ impl Layer for TurnHeaderLayer {
                     .headers
                     .insert(HeaderName::from_static("x-centaur-thread"), value);
             }
-            if let Ok(Some(running)) = self.log.running().await
-                && let Some(llm_token) = running.llm_token.filter(codemode::LlmToken::live)
-            {
-                if let Ok(mut value) = HeaderValue::from_str(&llm_token.token) {
+            let running_token = self
+                .log
+                .running()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|running| running.llm_token);
+            if let Some(llm_token) = running_token {
+                let principal = llm_token.header_principal();
+                *self
+                    .thread_principal
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(principal.to_owned());
+                if llm_token.live()
+                    && let Ok(mut value) = HeaderValue::from_str(&llm_token.token)
+                {
                     value.set_sensitive(true);
                     request
                         .headers
                         .insert(HeaderName::from_static("x-centaur-turn-token"), value);
                 }
-                if let Ok(value) = HeaderValue::from_str(&llm_token.principal) {
+                if let Ok(value) = HeaderValue::from_str(principal) {
                     request
                         .headers
                         .insert(HeaderName::from_static("x-centaur-principal"), value);
@@ -1329,6 +1358,19 @@ impl Layer for TurnHeaderLayer {
                         .headers
                         .insert(HeaderName::from_static("x-gateway-principal"), value);
                 }
+            } else if let Some(principal) = self
+                .thread_principal
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                && let Ok(value) = HeaderValue::from_str(&principal)
+            {
+                // Between turns (e.g. Anthropic prompt-cache keepalive pings),
+                // keep attributing spend to the thread's verified principal
+                // without attaching a turn JWT or charging a specific user.
+                request
+                    .headers
+                    .insert(HeaderName::from_static("x-centaur-principal"), value);
             }
             next.send(request).await
         })
@@ -1815,5 +1857,184 @@ mod tests {
         });
         assert!(!has_model_telemetry(&delta.to_string()));
         assert_eq!(parse_model_telemetry(&delta), None);
+    }
+
+    #[tokio::test]
+    async fn turn_header_layer_keeps_principal_on_keepalives_and_expired_turns() {
+        use nanocode_http::{
+            layer::{RequestBody, Sender},
+            types::{HeaderMap, Method},
+        };
+        use std::pin::Pin;
+        use std::sync::Mutex as StdMutex;
+
+        struct FakeTurns(StdMutex<Option<codemode::Running>>);
+
+        impl codemode::Turns for FakeTurns {
+            fn running(
+                &self,
+            ) -> Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Option<codemode::Running>, String>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                let value = self.0.lock().unwrap().clone();
+                Box::pin(async move { Ok(value) })
+            }
+        }
+
+        struct CaptureSender(StdMutex<Vec<HeaderMap>>);
+
+        impl Sender for CaptureSender {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, HttpLayerError>> {
+                self.0.lock().unwrap().push(request.headers);
+                Box::pin(async { Err(HttpLayerError::new("captured")) })
+            }
+        }
+
+        async fn send_once(layer: &TurnHeaderLayer, sender: &CaptureSender) {
+            let req = Request {
+                method: Method::POST,
+                url: "https://ai-gateway.invalid/v1/anthropic/messages".into(),
+                headers: HeaderMap::new(),
+                body: RequestBody::new(),
+            };
+            let _ = layer.send(req, Next::new(sender)).await;
+        }
+
+        let header = |map: &HeaderMap, name: &str| -> Option<String> {
+            map.get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let turns = Arc::new(FakeTurns(StdMutex::new(Some(codemode::Running {
+            request_id: "exe_1".into(),
+            token: None,
+            hands_token: None,
+            llm_token: Some(codemode::LlmToken {
+                token: "jwt-live".into(),
+                expires_at: now + 3600,
+                principal: "prn_FlHrJ9z3".into(),
+                principal_foreign_id: Some("mattermost-channel-builder".into()),
+                requester: Some("alice".into()),
+            }),
+            upstream_token: None,
+            hand_upstream_token: None,
+        }))));
+        let layer = TurnHeaderLayer {
+            thread_key: "mattermost:chan:root".into(),
+            log: turns.clone(),
+            thread_principal: Arc::new(RwLock::new(None)),
+        };
+        let sender = CaptureSender(StdMutex::new(Vec::new()));
+
+        // 1. Live turn sends foreign_id in x-centaur-principal, requester, and JWT.
+        let _ = send_once(&layer, &sender).await;
+
+        // 2. Idle keepalive ping between turns (no running turn) keeps x-centaur-principal
+        //    without sending a turn JWT or attributing the ping to a specific user.
+        *turns.0.lock().unwrap() = None;
+        let _ = send_once(&layer, &sender).await;
+
+        // 3. Long-running turn whose JWT expired omits x-centaur-turn-token but keeps
+        //    both channel and requester attribution headers.
+        *turns.0.lock().unwrap() = Some(codemode::Running {
+            request_id: "exe_2".into(),
+            token: None,
+            hands_token: None,
+            llm_token: Some(codemode::LlmToken {
+                token: "jwt-expired".into(),
+                expires_at: now - 60,
+                principal: "prn_FlHrJ9z3".into(),
+                principal_foreign_id: Some("mattermost-channel-builder".into()),
+                requester: Some("bob".into()),
+            }),
+            upstream_token: None,
+            hand_upstream_token: None,
+        });
+        let _ = send_once(&layer, &sender).await;
+
+        // 4. Principal with no foreign_id falls back to its Console OID.
+        *turns.0.lock().unwrap() = Some(codemode::Running {
+            request_id: "exe_3".into(),
+            token: None,
+            hands_token: None,
+            llm_token: Some(codemode::LlmToken {
+                token: "jwt-oid".into(),
+                expires_at: now + 3600,
+                principal: "prn_only_oid".into(),
+                principal_foreign_id: None,
+                requester: None,
+            }),
+            upstream_token: None,
+            hand_upstream_token: None,
+        });
+        let _ = send_once(&layer, &sender).await;
+
+        let captured = sender.0.lock().unwrap();
+        assert_eq!(captured.len(), 4);
+
+        assert_eq!(
+            header(&captured[0], "x-centaur-thread").as_deref(),
+            Some("mattermost:chan:root")
+        );
+        assert_eq!(
+            header(&captured[0], "x-centaur-turn-token").as_deref(),
+            Some("jwt-live")
+        );
+        assert_eq!(
+            header(&captured[0], "x-centaur-principal").as_deref(),
+            Some("mattermost-channel-builder")
+        );
+        assert_eq!(
+            header(&captured[0], "x-gateway-principal").as_deref(),
+            Some("alice")
+        );
+
+        assert_eq!(
+            header(&captured[1], "x-centaur-thread").as_deref(),
+            Some("mattermost:chan:root")
+        );
+        assert_eq!(header(&captured[1], "x-centaur-turn-token"), None);
+        assert_eq!(
+            header(&captured[1], "x-centaur-principal").as_deref(),
+            Some("mattermost-channel-builder")
+        );
+        assert_eq!(header(&captured[1], "x-gateway-principal"), None);
+
+        assert_eq!(
+            header(&captured[2], "x-centaur-thread").as_deref(),
+            Some("mattermost:chan:root")
+        );
+        assert_eq!(header(&captured[2], "x-centaur-turn-token"), None);
+        assert_eq!(
+            header(&captured[2], "x-centaur-principal").as_deref(),
+            Some("mattermost-channel-builder")
+        );
+        assert_eq!(
+            header(&captured[2], "x-gateway-principal").as_deref(),
+            Some("bob")
+        );
+
+        assert_eq!(
+            header(&captured[3], "x-centaur-thread").as_deref(),
+            Some("mattermost:chan:root")
+        );
+        assert_eq!(
+            header(&captured[3], "x-centaur-turn-token").as_deref(),
+            Some("jwt-oid")
+        );
+        assert_eq!(
+            header(&captured[3], "x-centaur-principal").as_deref(),
+            Some("prn_only_oid")
+        );
+        assert_eq!(header(&captured[3], "x-gateway-principal"), None);
     }
 }

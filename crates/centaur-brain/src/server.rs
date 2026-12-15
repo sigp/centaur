@@ -291,6 +291,7 @@ fn verified_llm_token(state: &AppState, thread_key: &str, token: Option<&str>) -
         token,
         expires_at: claims.exp,
         principal,
+        principal_foreign_id: claims.principal_foreign_id,
         requester: claims.requester,
     })
 }
@@ -612,6 +613,7 @@ mod tests {
         fn token(&self, thread_key: &str, issued_at: i64) -> (String, i64) {
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
+                principal_foreign_id: None,
                 fallback_principal: None,
                 requester: None,
                 thread_key: thread_key.into(),
@@ -673,6 +675,7 @@ mod tests {
         let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let grant = TurnGrant {
             principal: "prn_channel".into(),
+            principal_foreign_id: None,
             fallback_principal: None,
             requester: Some("prn_user".into()),
             thread_key: "slack:T:C:1".into(),
@@ -748,6 +751,7 @@ mod tests {
             .sign(
                 &TurnGrant {
                     principal: "prn_channel".into(),
+                    principal_foreign_id: None,
                     fallback_principal: None,
                     requester: None,
                     thread_key: "slack:T:C:1".into(),
@@ -1708,19 +1712,46 @@ mod tests {
         let executor = serve(vec![], &executor_seen).await;
         let brain = brain_with(&model_url, &executor, None).await;
 
-        for (thread, model, requester, expected_path, expected_reply) in [
-            ("slipway:task:oai", "luna", None, "/responses", "ok-oai"),
-            ("builder:task:astra", "astra", None, "/responses", "ok-oai"),
+        for (
+            thread,
+            model,
+            foreign_id,
+            requester,
+            expected_path,
+            expected_principal,
+            expected_reply,
+        ) in [
+            (
+                "slipway:task:oai",
+                "luna",
+                None,
+                None,
+                "/responses",
+                "slipway-target-demo",
+                "ok-oai",
+            ),
+            (
+                "builder:task:astra",
+                "astra",
+                Some("pilot-lynx-benchmark"),
+                None,
+                "/responses",
+                "pilot-lynx-benchmark",
+                "ok-oai",
+            ),
             (
                 "slipway:task:claude",
                 "claude-haiku-5-5",
+                Some("mattermost-channel-demo"),
                 Some("max"),
                 "/messages",
+                "mattermost-channel-demo",
                 "ok-claude",
             ),
         ] {
             let grant = TurnGrant {
                 principal: "slipway-target-demo".into(),
+                principal_foreign_id: foreign_id.map(str::to_owned),
                 fallback_principal: None,
                 requester: requester.map(str::to_owned),
                 thread_key: thread.into(),
@@ -1751,7 +1782,7 @@ mod tests {
             assert_eq!(last.0, expected_path);
             assert_eq!(last.1.as_deref(), Some(thread));
             assert_eq!(last.2.as_deref(), Some(llm_token.as_str()));
-            assert_eq!(last.3.as_deref(), Some("slipway-target-demo"));
+            assert_eq!(last.3.as_deref(), Some(expected_principal));
             assert_eq!(last.4.as_deref(), requester);
         }
     }
