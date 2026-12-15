@@ -2,10 +2,12 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useSubmit } from "@/lib/use-submit";
 import {
+  ArrowLeft,
   ArrowUpRight,
   ArrowDownToLine,
   Clock3,
   Cpu,
+  FileText,
   Laptop,
   LockKeyhole,
   Maximize2,
@@ -42,9 +44,12 @@ import {
   stop,
   deleteArtifact,
   useArtifacts,
+  useArtifactPreview,
   useOutput,
   liveHand,
   canManage,
+  ARTIFACT_PREVIEW_BYTES,
+  type Artifact,
   type LocalTerminalOpener,
   type Run,
 } from "./api";
@@ -57,20 +62,148 @@ const warnings: Record<string, string> = {
   cleanup: "The workflow ended but its worker is still registered.",
 };
 
+function formatArtifactText(name: string, text: string, pretty: boolean): { content: string; canPretty: boolean } {
+  if (!name.toLowerCase().endsWith(".json")) {
+    return { content: text, canPretty: false };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    return {
+      content: pretty ? JSON.stringify(parsed, null, 2) : text,
+      canPretty: true,
+    };
+  } catch {
+    return { content: text, canPretty: false };
+  }
+}
+
+function ArtifactViewer({
+  runId,
+  file,
+  onBack,
+}: {
+  runId: string;
+  file: Artifact;
+  onBack: () => void;
+}) {
+  const preview = useArtifactPreview(runId, file.id);
+  const [pretty, setPretty] = useState(true);
+  const downloadHref = "/api/runs/" + runId + "/artifacts/" + encodeURIComponent(file.id);
+  const formatted =
+    preview.data && !preview.data.binary
+      ? formatArtifactText(file.name, preview.data.text, pretty)
+      : null;
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <Button type="button" size="sm" variant="ghost" onClick={onBack}>
+            <ArrowLeft className="size-4" />
+            Files
+          </Button>
+          <span className="truncate text-sm font-medium">{file.name}</span>
+          <span className="text-xs text-muted-foreground">{file.size.toLocaleString()} bytes</span>
+        </div>
+        <div className="flex items-center gap-2">
+          {formatted?.canPretty && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => setPretty((current) => !current)}
+            >
+              {pretty ? "Raw" : "Pretty"}
+            </Button>
+          )}
+          {formatted && <CopyButton value={formatted.content} label="Copy" className="h-8 px-2.5" />}
+          <a
+            className="text-sm font-medium text-primary underline underline-offset-4"
+            download={file.name}
+            href={downloadHref}
+          >
+            Download
+          </a>
+        </div>
+      </div>
+
+      {preview.isPending ? (
+        <p className="p-6 text-sm text-muted-foreground">Loading {file.name}…</p>
+      ) : preview.isError ? (
+        <div className="space-y-3 p-6">
+          <p className="text-sm text-destructive" role="alert">
+            {preview.error instanceof Error ? preview.error.message : "Could not load this file."}
+          </p>
+          <Button type="button" size="sm" variant="secondary" onClick={() => void preview.refetch()}>
+            Try again
+          </Button>
+        </div>
+      ) : preview.data.binary ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+          <FileText className="size-6 text-muted-foreground" />
+          <p className="text-sm text-muted-foreground">
+            Binary file cannot be previewed inline. Use Download to inspect it locally.
+          </p>
+          <Button asChild size="sm" variant="outline">
+            <a download={file.name} href={downloadHref}>
+              Download {file.name}
+            </a>
+          </Button>
+        </div>
+      ) : (
+        <>
+          {preview.data.truncated && (
+            <div className="border-b bg-amber-500/10 px-4 py-2 text-xs text-amber-200" role="status">
+              Showing first {Math.round(ARTIFACT_PREVIEW_BYTES / (1024 * 1024))} MiB of{" "}
+              {file.size.toLocaleString()} bytes. Download for the full file.
+            </div>
+          )}
+          <pre
+            tabIndex={0}
+            aria-label={`Contents of ${file.name}`}
+            className="min-h-0 flex-1 overflow-auto bg-zinc-950 p-4 font-mono text-[13px] leading-6 break-words whitespace-pre-wrap text-zinc-100 selection:bg-primary/30"
+          >
+            {formatted?.content ?? ""}
+          </pre>
+        </>
+      )}
+    </div>
+  );
+}
+
 function Artifacts({ run }: { run: Run }) {
   const files = useArtifacts(run);
   const [confirm, setConfirm] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const remove = useSubmit(deleteArtifact);
+
+  useEffect(() => {
+    setSelectedId(null);
+    setConfirm(null);
+  }, [run.run_id]);
+
   if (files.isError) return <p className="p-6" role="alert">Could not load artifacts. Check your access and try again.</p>;
   if (!files.data) return <p className="p-6">Loading artifacts…</p>;
   if (!files.data.length) return <p className="p-6 text-muted-foreground">No saved files are available for this run.</p>;
+
+  const selected = selectedId ? files.data.find((f) => f.id === selectedId) ?? null : null;
+  if (selected) {
+    return <ArtifactViewer runId={run.run_id} file={selected} onBack={() => setSelectedId(null)} />;
+  }
+
   return (
     <ul className="flex-1 divide-y overflow-auto">
       {Boolean(remove.error) && <li className="p-4 text-sm text-destructive" role="alert">Could not remove the file. Try again.</li>}
       {files.data.map((file) => (
         <li key={file.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
           <div className="min-w-0 space-y-1">
-            <p className="break-all text-sm font-medium">{file.name}</p>
+            <button
+              type="button"
+              className="break-all text-left text-sm font-medium text-primary hover:underline underline-offset-4"
+              onClick={() => setSelectedId(file.id)}
+            >
+              {file.name}
+            </button>
             <p className="text-xs text-muted-foreground">
               {file.size.toLocaleString()} bytes
               {file.expires && " · Expires " + new Date(file.expires * 1000).toLocaleString()}
@@ -97,6 +230,7 @@ function Artifacts({ run }: { run: Run }) {
                   onClick={() => {
                     void remove.run(run.run_id, file.id).then(() => {
                       setConfirm(null);
+                      if (selectedId === file.id) setSelectedId(null);
                       void files.refetch();
                     }).catch(() => {});
                   }}
