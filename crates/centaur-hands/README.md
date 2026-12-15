@@ -20,6 +20,13 @@ hands:
       maxSeconds: 43200
 ```
 
+An optional `docker` block (`image` and `resources`) attaches an unprivileged
+Docker-in-Docker sidecar to that profile's pod with `hostUsers: false` (requires
+Kubernetes user namespaces on the target node pool), mounts an ephemeral volume
+at `/var/lib/docker`, and sets `DOCKER_HOST=tcp://127.0.0.1:2375` on the Hand
+container while keeping the Hand container itself non-root with all capabilities
+dropped.
+
 Call `centaur_hand_checkout` with `{"profile":"performance"}` on a fresh
 thread. The API checks the signed principal's current role by foreign ID.
 Repeat checkout on the same thread while provisioning. An unclaimed
