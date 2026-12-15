@@ -159,6 +159,23 @@ jobs:
             --tag "$image:$GITHUB_SHA" \
             --push
 
+      # The fork adds OAuth presets (e.g. xero) in centaur-token-broker/providers.json,
+      # so it builds token-broker instead of mirroring upstream's image.
+      - name: Build and push centaur-token-broker
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$NAMESPACE/centaur-token-broker"
+          cache="$REGISTRY/$NAMESPACE/centaur-rust-workspace:buildcache"
+          docker buildx build . \
+            --file Dockerfile.rust \
+            --target token-broker \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --build-arg "RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" \
+            --cache-from "type=registry,ref=$cache" \
+            --tag "$image:$GITHUB_SHA" \
+            --push
+
       - name: Build and push centaur-hand
         run: |
           set -euo pipefail
@@ -403,7 +420,7 @@ jobs:
 
           while read -r image; do
             case "$image" in
-              centaur-api-rs|centaur-brain|centaur-codemode|centaur-proxy-sync|centaur-company-context|centaur-hand|centaur-mattermostbot|centaur-agent|centaur-iron-proxy)
+              centaur-api-rs|centaur-brain|centaur-codemode|centaur-proxy-sync|centaur-company-context|centaur-token-broker|centaur-hand|centaur-mattermostbot|centaur-agent|centaur-iron-proxy)
                 continue
                 ;;
             esac
