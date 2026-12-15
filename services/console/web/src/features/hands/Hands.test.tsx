@@ -105,10 +105,17 @@ it("shows shared output, both terminals and Stop while crediting the actual star
   expect(screen.queryByRole("button", { name: "Artifacts" })).toBeNull();
 });
 
-it("hides the local opener button when no opener is configured", async () => {
+it("shows a Copy CLI button instead of a local opener when no opener is configured", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText },
+    configurable: true,
+  });
   page([{ ...run, owner: false, can_manage: true }], id + "#output");
   expect(await screen.findByRole("button", { name: "Terminal" })).toBeVisible();
   expect(screen.queryByRole("button", { name: /^Open in / })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Copy CLI" }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith(`centaur attach ${run.run_id} --hand ${run.hand}`));
 });
 
 it("keeps owner downloads available after the Hand is gone", async () => {

@@ -8,7 +8,7 @@ Run `centaur` or `centaur-session-cli hands --tui`. Use the arrow keys or **j** 
 
 - `centaur hands` lists your active workflows and channel runs you can connect to.
 - `centaur attach` opens the picker. `centaur attach <run-uuid> --hand <hand-id>` pins the original worker.
-- `centaur logs <run-uuid> --follow` follows the latest 32 KiB of background job output observed by the agent. A job can be running between output checks.
+- `centaur logs <run-uuid> --follow` streams the latest 32 KiB of live background job output from the Hand.
 
 ### Saved files
 

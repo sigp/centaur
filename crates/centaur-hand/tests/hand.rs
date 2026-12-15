@@ -60,6 +60,19 @@ impl Fixture {
         let json: Value = resp.json().await.unwrap();
         (status, json)
     }
+
+    async fn job_tail(&self) -> String {
+        let resp = self
+            .client
+            .get(format!("{}/job-tail", self.base_url()))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        body["output"].as_str().unwrap().to_owned()
+    }
 }
 
 #[test]
@@ -638,4 +651,110 @@ async fn files_endpoint_streams_and_enforces_workspace_containment() {
         .unwrap();
     assert_eq!(oversized_resp.status(), 413);
     assert!(!fixture.workspace.join("never-created").exists());
+}
+
+#[tokio::test]
+async fn job_tail_streams_live_before_job_wait_without_consuming_agent_output() {
+    let fixture = Fixture::start().await;
+
+    let (status, started) = fixture
+        .call_tool(
+            "job_start",
+            json!({
+                "cmd": "echo tick_1; sleep 0.6; echo tick_2 >&2; sleep 0.4; echo tick_3"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(started["success"], true, "{started}");
+    let session_id = started["session_id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("expected running job session_id: {started}"));
+
+    // Without calling job_wait, GET /job-tail must observe stdout, stderr, and
+    // completion live while the job runs.
+    let mut saw_mid_stream = false;
+    let mut saw_finished = false;
+    for _ in 0..40 {
+        let tail = fixture.job_tail().await;
+        if tail.contains("tick_1") && !tail.contains("[exit 0]") {
+            saw_mid_stream = true;
+        }
+        if tail.contains("tick_1")
+            && tail.contains("tick_2")
+            && tail.contains("tick_3")
+            && tail.contains("[exit 0]")
+        {
+            saw_finished = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        saw_mid_stream,
+        "expected /job-tail to stream output while job was still running"
+    );
+    assert!(
+        saw_finished,
+        "expected /job-tail to receive full stdout, stderr, and [exit 0] before job_wait"
+    );
+
+    // Now the agent wakes up and calls job_wait: it must still receive the
+    // complete output and exit_code (viewing /job-tail must not consume it).
+    let (status, waited) = fixture
+        .call_tool("job_wait", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(waited["success"], true, "{waited}");
+    assert_eq!(waited["exit_code"], 0, "{waited}");
+    let agent_output = waited["output"].as_str().unwrap();
+    assert!(agent_output.contains("tick_1"), "{agent_output}");
+    assert!(agent_output.contains("tick_2"), "{agent_output}");
+    assert!(agent_output.contains("tick_3"), "{agent_output}");
+
+    // And /job-tail must not duplicate the output or exit marker after job_wait.
+    let final_tail = fixture.job_tail().await;
+    assert_eq!(final_tail.matches("tick_1").count(), 1, "{final_tail}");
+    assert_eq!(final_tail.matches("tick_2").count(), 1, "{final_tail}");
+    assert_eq!(final_tail.matches("tick_3").count(), 1, "{final_tail}");
+    assert_eq!(final_tail.matches("[exit 0]").count(), 1, "{final_tail}");
+}
+
+#[tokio::test]
+async fn job_tail_redacts_secrets_and_job_kill_stops_running_job() {
+    let fixture = Fixture::start().await;
+    let cmd = format!("echo leaked={}; sleep 30", fixture.token);
+
+    let (status, started) = fixture.call_tool("job_start", json!({"cmd": cmd})).await;
+    assert_eq!(status, 200);
+    let session_id = started["session_id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("expected running job session_id: {started}"));
+
+    let mut redacted = false;
+    for _ in 0..30 {
+        let tail = fixture.job_tail().await;
+        if tail.contains("leaked=[REDACTED]") {
+            assert!(
+                !tail.contains(&fixture.token),
+                "token leaked into job-tail: {tail}"
+            );
+            redacted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(redacted, "expected redacted line in /job-tail");
+
+    let (status, killed) = fixture
+        .call_tool("job_kill", json!({"session_id": session_id}))
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        killed["exit_code"].as_i64().is_some(),
+        "expected job_kill to terminate the background job: {killed}"
+    );
+    let tail = fixture.job_tail().await;
+    assert!(tail.contains("[exit "), "{tail}");
+    assert!(!tail.contains(&fixture.token), "{tail}");
 }
