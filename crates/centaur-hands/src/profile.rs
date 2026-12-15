@@ -5,6 +5,13 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DockerSidecarProfile {
+    pub image: String,
+    pub resources: ResourceRequirements,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HandProfile {
     pub role: String,
     pub workload_type: String,
@@ -13,9 +20,17 @@ pub struct HandProfile {
     pub max_concurrent: i32,
     pub max_starts_per_day: i32,
     pub max_seconds: i32,
+    #[serde(default)]
+    pub docker: Option<DockerSidecarProfile>,
 }
 
 pub type Profiles = BTreeMap<String, HandProfile>;
+
+fn has_cpu_and_memory(resources: &ResourceRequirements) -> bool {
+    ["cpu", "memory"]
+        .iter()
+        .all(|k| resources.requests.contains_key(*k) && resources.limits.contains_key(*k))
+}
 
 pub fn parse_profiles(raw: &str) -> Result<Profiles, String> {
     let profiles: Profiles = serde_json::from_str(raw).map_err(|e| e.to_string())?;
@@ -37,12 +52,17 @@ pub fn parse_profiles(raw: &str) -> Result<Profiles, String> {
             || p.max_concurrent < 1
             || p.max_starts_per_day < 1
             || !(60..=604800).contains(&p.max_seconds)
-            || ["cpu", "memory"].iter().any(|k| {
-                !p.resources.requests.contains_key(*k) || !p.resources.limits.contains_key(*k)
-            })
+            || !has_cpu_and_memory(&p.resources)
         {
             return Err(format!(
                 "invalid role, image, resources or budget for hand profile {name}"
+            ));
+        }
+        if let Some(docker) = &p.docker
+            && (docker.image.trim().is_empty() || !has_cpu_and_memory(&docker.resources))
+        {
+            return Err(format!(
+                "invalid docker sidecar image or resources for hand profile {name}"
             ));
         }
     }
@@ -54,4 +74,38 @@ pub(crate) fn example() -> HandProfile {
     parse_profiles(r#"{"perf":{"role":"builder","image":"registry.k8s.io/pause:3.10","workloadType":"hand-performance",
     "resources":{"requests":{"cpu":"50m","memory":"32Mi"},"limits":{"cpu":"50m","memory":"32Mi"}},
     "maxConcurrent":1,"maxStartsPerDay":1,"maxSeconds":600}}"#).unwrap().remove("perf").unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_optional_docker_sidecar_and_rejects_incomplete_config() {
+        let ok = parse_profiles(
+            r#"{"dind":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"hand-performance",
+            "resources":{"requests":{"cpu":"2","memory":"4Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "docker":{"image":"docker:28-dind","resources":{"requests":{"cpu":"2","memory":"4Gi"},"limits":{"cpu":"4","memory":"8Gi"}}},
+            "maxConcurrent":1,"maxStartsPerDay":2,"maxSeconds":3600}}"#,
+        )
+        .unwrap();
+        let docker = ok["dind"].docker.as_ref().unwrap();
+        assert_eq!(docker.image, "docker:28-dind");
+
+        let bad_image = parse_profiles(
+            r#"{"dind":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"hand-performance",
+            "resources":{"requests":{"cpu":"2","memory":"4Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "docker":{"image":" ","resources":{"requests":{"cpu":"2","memory":"4Gi"},"limits":{"cpu":"4","memory":"8Gi"}}},
+            "maxConcurrent":1,"maxStartsPerDay":2,"maxSeconds":3600}}"#,
+        );
+        assert!(bad_image.is_err());
+
+        let bad_resources = parse_profiles(
+            r#"{"dind":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"hand-performance",
+            "resources":{"requests":{"cpu":"2","memory":"4Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "docker":{"image":"docker:28-dind","resources":{"requests":{"cpu":"2"},"limits":{"cpu":"4","memory":"8Gi"}}},
+            "maxConcurrent":1,"maxStartsPerDay":2,"maxSeconds":3600}}"#,
+        );
+        assert!(bad_resources.is_err());
+    }
 }

@@ -9,11 +9,11 @@ use centaur_sandbox_core::ResourceRequirements;
 use k8s_openapi::{
     ByteString,
     api::core::v1::{
-        Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource, EnvVar,
-        EnvVarSource, HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext,
-        PodSpec, Probe, ProjectedVolumeSource, SeccompProfile, Secret, SecretEnvSource,
-        SecretKeySelector, SecretProjection, SecurityContext, Toleration, Volume, VolumeMount,
-        VolumeProjection,
+        AppArmorProfile, Capabilities, Container, ContainerPort, EmptyDirVolumeSource,
+        EnvFromSource, EnvVar, EnvVarSource, ExecAction, HTTPGetAction, KeyToPath,
+        LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe, ProjectedVolumeSource,
+        SeccompProfile, Secret, SecretEnvSource, SecretKeySelector, SecretProjection,
+        SecurityContext, Toleration, Volume, VolumeMount, VolumeProjection,
     },
     apimachinery::pkg::{
         api::resource::Quantity, apis::meta::v1::ObjectMeta, util::intstr::IntOrString,
@@ -851,6 +851,9 @@ fn proxy_health_probe(period_seconds: Option<i32>, failure_threshold: Option<i32
     }
 }
 
+const DOCKER_HOST_LOOPBACK: &str = "tcp://127.0.0.1:2375";
+const DOCKER_NO_PROXY: &str = "localhost,127.0.0.1,172.16.0.0/12";
+
 fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()> {
     let spec = pod
         .spec
@@ -863,6 +866,12 @@ fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()>
         .ok_or_else(|| HandsError::Backend("missing Hand container".into()))?;
     agent.image = Some(profile.image.clone());
     agent.resources = container_resources(&profile.resources);
+    if profile.docker.is_some() {
+        let env_list = agent.env.get_or_insert_with(Vec::new);
+        upsert_env(env_list, "DOCKER_HOST", DOCKER_HOST_LOOPBACK);
+        upsert_env(env_list, "NO_PROXY", DOCKER_NO_PROXY);
+        upsert_env(env_list, "no_proxy", DOCKER_NO_PROXY);
+    }
     spec.node_selector = Some(BTreeMap::from([(
         "workload-type".into(),
         profile.workload_type.clone(),
@@ -874,6 +883,15 @@ fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()>
         effect: Some("NoSchedule".into()),
         ..Default::default()
     }]);
+    if let Some(docker) = &profile.docker {
+        // Isolate the nested container runtime inside a Kubernetes user namespace so
+        // container UID 0 maps to an unprivileged host UID without `privileged: true`.
+        spec.host_users = Some(false);
+        spec.volumes
+            .get_or_insert_with(Vec::new)
+            .push(empty_dir_volume("docker-graph"));
+        spec.containers.push(dind_container(docker));
+    }
     // Kubelet backstop if the control plane goes away.
     spec.active_deadline_seconds = Some(i64::from(profile.max_seconds));
     pod.metadata
@@ -881,6 +899,59 @@ fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()>
         .get_or_insert_default()
         .insert(SAFE_TO_EVICT_ANNOTATION.into(), "false".into());
     Ok(())
+}
+
+fn upsert_env(env_list: &mut Vec<EnvVar>, name: &str, value: &str) {
+    if let Some(existing) = env_list.iter_mut().find(|entry| entry.name == name) {
+        existing.value = Some(value.to_owned());
+        existing.value_from = None;
+    } else {
+        env_list.push(env(name, value));
+    }
+}
+
+fn dind_container(docker: &crate::DockerSidecarProfile) -> Container {
+    Container {
+        name: "dind".to_owned(),
+        image: Some(docker.image.clone()),
+        image_pull_policy: Some("IfNotPresent".to_owned()),
+        resources: container_resources(&docker.resources),
+        readiness_probe: Some(Probe {
+            exec: Some(ExecAction {
+                command: Some(vec![
+                    "docker".to_owned(),
+                    "-H".to_owned(),
+                    "unix:///var/run/docker.sock".to_owned(),
+                    "version".to_owned(),
+                    "--format".to_owned(),
+                    "{{.Server.Version}}".to_owned(),
+                ]),
+            }),
+            period_seconds: Some(2),
+            timeout_seconds: Some(5),
+            failure_threshold: Some(30),
+            ..Default::default()
+        }),
+        security_context: Some(SecurityContext {
+            privileged: Some(false),
+            proc_mount: Some("Unmasked".to_owned()),
+            app_armor_profile: Some(AppArmorProfile {
+                type_: "Unconfined".to_owned(),
+                ..Default::default()
+            }),
+            seccomp_profile: Some(SeccompProfile {
+                type_: "Unconfined".to_owned(),
+                ..Default::default()
+            }),
+            capabilities: Some(Capabilities {
+                add: Some(vec!["ALL".to_owned()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![volume_mount("docker-graph", "/var/lib/docker", false)]),
+        ..Default::default()
+    }
 }
 
 fn container_resources(
@@ -1024,12 +1095,75 @@ mod tests {
         );
         assert_eq!(spec.active_deadline_seconds, Some(600));
         assert_eq!(spec.automount_service_account_token, Some(false));
+        assert_eq!(spec.host_users, None);
+        assert_eq!(spec.containers.len(), 2);
         assert_eq!(spec.containers[0].image.as_ref(), Some(&profile.image));
         assert!(spec.containers[0].resources.is_some());
         assert!(spec.containers[1].resources.is_none());
         assert_eq!(
             pod.metadata.annotations.unwrap()[SAFE_TO_EVICT_ANNOTATION],
             "false"
+        );
+    }
+
+    #[test]
+    fn docker_profile_enables_user_namespace_and_unprivileged_dind_sidecar() {
+        let mut pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"profile-dind"},
+            "spec":{"restartPolicy":"Never","automountServiceAccountToken":false,
+            "containers":[
+                {"name":"hand","image":"base","env":[{"name":"NO_PROXY","value":"localhost,127.0.0.1"}]},
+                {"name":"iron-proxy","image":"registry.k8s.io/pause:3.10"}
+            ]}
+        })).unwrap();
+        let mut profile = crate::profile::example();
+        profile.docker = Some(crate::DockerSidecarProfile {
+            image: "ghcr.io/example/centaur-hand:dind-test".into(),
+            resources: profile.resources.clone(),
+        });
+        apply_profile(&mut pod, &profile).unwrap();
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.host_users, Some(false));
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        assert_eq!(spec.containers.len(), 3);
+
+        let hand = &spec.containers[0];
+        let hand_env = hand.env.as_ref().unwrap();
+        assert_eq!(
+            hand_env
+                .iter()
+                .find(|e| e.name == "DOCKER_HOST")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("tcp://127.0.0.1:2375")
+        );
+        assert_eq!(
+            hand_env
+                .iter()
+                .find(|e| e.name == "NO_PROXY")
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("localhost,127.0.0.1,172.16.0.0/12")
+        );
+
+        let dind = spec.containers.iter().find(|c| c.name == "dind").unwrap();
+        assert_eq!(
+            dind.image.as_deref(),
+            Some("ghcr.io/example/centaur-hand:dind-test")
+        );
+        let sc = dind.security_context.as_ref().unwrap();
+        assert_eq!(sc.privileged, Some(false));
+        assert_eq!(sc.proc_mount.as_deref(), Some("Unmasked"));
+        assert_eq!(sc.app_armor_profile.as_ref().unwrap().type_, "Unconfined");
+        assert_eq!(sc.seccomp_profile.as_ref().unwrap().type_, "Unconfined");
+        assert!(
+            spec.volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|v| v.name == "docker-graph")
         );
     }
 

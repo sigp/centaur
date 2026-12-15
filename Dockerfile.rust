@@ -296,3 +296,20 @@ RUN printf '%s\n' 'syntax = "proto3";' 'import "google/protobuf/timestamp.proto"
         'message Check { google.protobuf.Timestamp instant = 1; }' > /tmp/check.proto \
     && protoc -I/tmp --descriptor_set_out=/dev/null /tmp/check.proto \
     && rm /tmp/check.proto
+
+# Unprivileged Docker-in-Docker sidecar for user-namespaced (hostUsers: false) Hand profiles.
+# Uses crun with cgroups disabled so nested containers run cleanly when /sys/fs/cgroup is read-only.
+FROM docker:28-dind AS hand-dind
+RUN apk add --no-cache crun \
+    && printf '%s\n' '#!/bin/sh' 'exec /usr/bin/crun --cgroup-manager=disabled "$@"' > /usr/local/bin/crun-nocg \
+    && chmod 0755 /usr/local/bin/crun-nocg
+ENTRYPOINT ["dockerd"]
+CMD [ \
+    "--host=unix:///var/run/docker.sock", \
+    "--host=tcp://127.0.0.1:2375", \
+    "--tls=false", \
+    "--storage-driver=overlay2", \
+    "--data-root=/var/lib/docker", \
+    "--add-runtime=crun-nocg=/usr/local/bin/crun-nocg", \
+    "--default-runtime=crun-nocg" \
+]

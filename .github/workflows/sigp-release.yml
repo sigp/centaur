@@ -192,6 +192,18 @@ jobs:
             --tag "$image:rust-$GITHUB_SHA" \
             --push
 
+      - name: Build and push unprivileged DinD sidecar
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$NAMESPACE/centaur-hand"
+          docker buildx build . \
+            --file Dockerfile.rust \
+            --target hand-dind \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "$image:dind-$GITHUB_SHA" \
+            --push
+
   mattermostbot:
     if: github.repository == 'sigp/centaur'
     runs-on: ubuntu-24.04

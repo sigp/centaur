@@ -18,4 +18,4 @@ pub use pool::{HandPool, HandPoolConfig};
 pub use store::{HandsError, PgHandStore};
 
 mod profile;
-pub use profile::{HandProfile, Profiles, parse_profiles};
+pub use profile::{DockerSidecarProfile, HandProfile, Profiles, parse_profiles};
