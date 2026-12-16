@@ -55,7 +55,7 @@ pub fn parse_profiles(raw: &str) -> Result<Profiles, String> {
         if p.role.trim().is_empty()
             || p.image.trim().is_empty()
             || p.max_concurrent < 1
-            || p.max_starts_per_day < 1
+            || p.max_starts_per_day < 0
             || !(60..=604800).contains(&p.max_seconds)
             || !has_cpu_and_memory(&p.resources)
         {
@@ -127,5 +127,23 @@ mod tests {
         .unwrap();
         assert_eq!(parsed["offline"].allow_public_egress, Some(false));
         assert_eq!(parsed["default"].allow_public_egress, None);
+    }
+
+    #[test]
+    fn allows_zero_max_starts_per_day_for_unlimited_and_rejects_negative() {
+        let unlimited = parse_profiles(
+            r#"{"perf":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"hand-performance",
+            "resources":{"requests":{"cpu":"1","memory":"2Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "maxConcurrent":1,"maxStartsPerDay":0,"maxSeconds":3600}}"#,
+        )
+        .unwrap();
+        assert_eq!(unlimited["perf"].max_starts_per_day, 0);
+
+        let negative = parse_profiles(
+            r#"{"perf":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"hand-performance",
+            "resources":{"requests":{"cpu":"1","memory":"2Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "maxConcurrent":1,"maxStartsPerDay":-1,"maxSeconds":3600}}"#,
+        );
+        assert!(negative.is_err());
     }
 }
