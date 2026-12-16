@@ -1996,4 +1996,111 @@ mod tests {
             "forwarded traceparent should parent executor spans to the turn span"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn per_turn_reasoning_updates_existing_thread_normalizes_and_reverts() {
+        let (brain, _seen, bodies) = brain_with_cells(None).await;
+        let thread = "mattermost:C1:effort-per-turn";
+        let (token, _) = brain.token(thread, now());
+
+        let submit_turn = |request_id: &'static str,
+                           model: Option<&'static str>,
+                           reasoning: Option<&'static str>| {
+            let mut input_line = json!({
+                "type": "user",
+                "message": {"content": [{"type": "text", "text": request_id}]},
+            });
+            if let Some(model) = model {
+                input_line["model"] = json!(model);
+            }
+            if let Some(reasoning) = reasoning {
+                input_line["reasoning"] = json!(reasoning);
+            }
+            json!({
+                "request_id": request_id,
+                "input_line": input_line,
+                "tool_token": token,
+            })
+        };
+
+        // Turn 1: custom AI Gateway model with explicit low effort (establishes thread baseline).
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                submit_turn("exe_t1", Some("deepseek-v4p1-flash-1017"), Some("low")),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["model"], "deepseek-v4p1-flash-1017");
+        assert_eq!(body["reasoning"], "low");
+        let stream = events(&brain, thread, "exe_t1").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        let t1_count = bodies.lock().unwrap().len();
+        assert!(t1_count > 0);
+        for req in &bodies.lock().unwrap()[..t1_count] {
+            assert_eq!(req["reasoning"]["effort"], "low", "turn 1 request: {req}");
+        }
+
+        // Turn 2: raise effort to high on the existing thread.
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                submit_turn("exe_t2", Some("deepseek-v4p1-flash-1017"), Some("high")),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["reasoning"], "high");
+        let stream = events(&brain, thread, "exe_t2").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        let t2_count = bodies.lock().unwrap().len();
+        assert!(t2_count > t1_count);
+        for req in &bodies.lock().unwrap()[t1_count..t2_count] {
+            assert_eq!(req["reasoning"]["effort"], "high", "turn 2 request: {req}");
+        }
+
+        // Idempotent replay of Turn 2 returns Turn 2's stored reasoning ("high").
+        let (status, replay) = brain
+            .submit_body(
+                thread,
+                submit_turn("exe_t2", Some("deepseek-v4p1-flash-1017"), Some("high")),
+            )
+            .await;
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(replay["created"], false);
+        assert_eq!(replay["reasoning"], "high");
+
+        // Turn 3: request "ultra" on custom model -> normalized/clamped to "max".
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                submit_turn("exe_t3", Some("deepseek-v4p1-flash-1017"), Some("ultra")),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["reasoning"], "max");
+        let stream = events(&brain, thread, "exe_t3").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        let t3_count = bodies.lock().unwrap().len();
+        assert!(t3_count > t2_count);
+        for req in &bodies.lock().unwrap()[t2_count..t3_count] {
+            assert_eq!(req["reasoning"]["effort"], "max", "turn 3 request: {req}");
+        }
+
+        // Turn 4: omit reasoning -> reverts to thread baseline ("low").
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                submit_turn("exe_t4", Some("deepseek-v4p1-flash-1017"), None),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["reasoning"], "low");
+        let stream = events(&brain, thread, "exe_t4").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        let t4_count = bodies.lock().unwrap().len();
+        assert!(t4_count > t3_count);
+        for req in &bodies.lock().unwrap()[t3_count..t4_count] {
+            assert_eq!(req["reasoning"]["effort"], "low", "turn 4 request: {req}");
+        }
+    }
 }

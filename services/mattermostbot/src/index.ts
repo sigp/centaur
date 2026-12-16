@@ -1685,10 +1685,22 @@ async function syncThreadMessageToSession(
       options.harnessDefaultReasoning,
     );
     const responseMetadataMode = options.responseMetadataMode ?? "first";
+    const modelSelectionChanged =
+      stickyOverridesUpdate &&
+      (["model", "provider", "harnessType"] as const).some(
+        (key) =>
+          stickyOverridesUpdate?.[key] !== undefined &&
+          stickyOverridesUpdate?.[key] !== state[key],
+      );
     const includeResponseMetadata =
       responseMetadataMode === "always" ||
-      (responseMetadataMode === "first" && isFirstAssistantMessage);
-    let responseFooter = buildMattermostResponseFooter({
+      (responseMetadataMode === "first" &&
+        (isFirstAssistantMessage ||
+          Boolean(modelSelectionChanged) ||
+          Boolean(overrides.reasoning)));
+    let responseFooterParams: Parameters<
+      typeof buildMattermostResponseFooter
+    >[0] = {
       harnessType: effectiveHarnessType,
       metadataEnabled: includeResponseMetadata,
       model: effectiveModel,
@@ -1697,7 +1709,8 @@ async function syncThreadMessageToSession(
         options.responseServiceTierEnabled === true && !resolvedProvider
           ? defaultServiceTierForHarness(effectiveHarnessType)
           : undefined,
-    });
+    };
+    let responseFooter = buildMattermostResponseFooter(responseFooterParams);
 
     if (
       forwardedIds.has(message.id) &&
@@ -1815,7 +1828,7 @@ async function syncThreadMessageToSession(
       personaId: shouldStartExecution ? resolvedPersonaId : undefined,
       proactiveContext,
       provider: shouldStartExecution ? resolvedProvider : undefined,
-      reasoning: effectiveReasoning,
+      reasoning: shouldStartExecution ? resolvedReasoning : undefined,
       responseFooter: shouldStartExecution ? responseFooter : undefined,
       messages: messagesToAppend,
       onEventId: (eventId) => {
@@ -1845,6 +1858,19 @@ async function syncThreadMessageToSession(
     const commitExecutionStarted = async (
       execution: MattermostbotExecuteSessionResponse,
     ): Promise<void> => {
+      // Prefer the effective model/reasoning reported by the API/brain over
+      // pre-execution estimates (e.g. brain defaults or normalized thinking).
+      if (execution.model || execution.reasoning) {
+        const execModel = execution.model?.trim() || undefined;
+        const execReasoning = execution.reasoning?.trim() || undefined;
+        responseFooterParams = {
+          ...responseFooterParams,
+          model: execModel ?? responseFooterParams.model,
+          reasoning: execReasoning ?? responseFooterParams.reasoning,
+        };
+        responseFooter = buildMattermostResponseFooter(responseFooterParams);
+        forwardInput.responseFooter = responseFooter;
+      }
       const latest = (await thread.state) ?? {};
       const latestExecutedIds = new Set(latest.executedMessageIds ?? []);
       latestExecutedIds.add(serialized.id);
@@ -2002,7 +2028,7 @@ async function syncThreadMessageToSession(
                 }
               }
               forwardInput.metadataHarnessType = harnessType;
-              responseFooter = buildMattermostResponseFooter({
+              responseFooterParams = {
                 harnessType,
                 metadataEnabled: includeResponseMetadata,
                 model,
@@ -2016,7 +2042,10 @@ async function syncThreadMessageToSession(
                   (Boolean(personaModel) || !resolvedProvider)
                     ? defaultServiceTierForHarness(harnessType)
                     : undefined,
-              });
+              };
+              responseFooter = buildMattermostResponseFooter(
+                responseFooterParams,
+              );
               forwardInput.responseFooter = responseFooter;
             },
             shouldExecute: async () => {
@@ -2558,12 +2587,18 @@ async function renderExecutionAttempt(
   let rendered = false;
   let retry = false;
   try {
-    const footerState = input.responseFooter
-      ? { value: input.responseFooter }
+    const footerState: { value?: string } = { value: input.responseFooter };
+    const handleExecutionStarted = onExecutionStarted
+      ? async (
+          execution: MattermostbotExecuteSessionResponse,
+        ): Promise<void> => {
+          await onExecutionStarted(execution);
+          footerState.value = input.responseFooter;
+        }
       : undefined;
     await renderExecutionStream(
       thread,
-      streamSessionAfterHandoff(options, input, onExecutionStarted),
+      streamSessionAfterHandoff(options, input, handleExecutionStarted),
       message,
       options,
       isInitialExecution,

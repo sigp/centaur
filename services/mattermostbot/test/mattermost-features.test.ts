@@ -3,7 +3,12 @@ import { createFlagMessageOverridesStrategy, createOpenAiMessageOverridesStrateg
 import {
   extractMessageOverrides,
   extractPersonaOverride,
+  validateStrategyOverrides,
 } from "../src/overrides";
+import {
+  modelDisplayName,
+  reasoningForModel,
+} from "../src/response-context";
 import { isMattermostStopCommand } from "../src/stop-command";
 import { parseChannelDefaults, resolveChannelDefault } from "../src/channel-defaults";
 import {
@@ -167,5 +172,52 @@ describe("Mattermost chat controls", () => {
     expect(await request?.json()).toEqual({
       reason: "Interrupted from Mattermost by user-1",
     });
+  });
+
+  it("forwards reasoning effort for all nanocode and custom gateway models", () => {
+    for (const model of [
+      "claude-opus-5-5",
+      "claude-haiku-5-5",
+      "gpt-6.2-sol",
+      "gpt-6.2-astra",
+      "gpt-6.3-astra",
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "neon",
+      "kimi-k3",
+      "glm-5p3",
+      "deepseek-v4p1-flash-1017",
+      "nemotron-lightning-3p5-30b",
+      undefined,
+    ]) {
+      expect(reasoningForModel("nanocode", model, "high")).toBe("high");
+      expect(reasoningForModel("nanocode", model, "xhigh")).toBe("xhigh");
+      expect(reasoningForModel("nanocode", model, "none")).toBe("none");
+    }
+    expect(reasoningForModel("nanocode", "gpt-6.3-astra", "bogus")).toBeUndefined();
+    expect(reasoningForModel("codex", "deepseek-v4p1-flash-1017", "high")).toBe("high");
+    expect(reasoningForModel("codex", "gpt-6.2-sol", "ultra")).toBe("ultra");
+    expect(reasoningForModel("codex", "gpt-5.4-pro", "low")).toBeUndefined();
+    expect(reasoningForModel("hermes", "custom-model", "high")).toBe("high");
+
+    expect(
+      validateStrategyOverrides({ harness: "claudecode", reasoning: "high" }),
+    ).toEqual({
+      harnessType: "claudecode",
+      model: undefined,
+      provider: undefined,
+      reasoning: "high",
+    });
+    expect(
+      validateStrategyOverrides({ harness: "hermes", reasoning: "high" }),
+    ).toEqual({
+      harnessType: "hermes",
+      model: undefined,
+      provider: undefined,
+      reasoning: "high",
+    });
+
+    expect(modelDisplayName("neon")).toBe("Gemini 4 Neon");
+    expect(modelDisplayName("gemini-4-carbon")).toBe("Gemini 4 Carbon");
   });
 });

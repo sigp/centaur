@@ -100,6 +100,9 @@ type Harness = {
   edits: Record<string, unknown>[];
   eventRequests: Array<{ executionId: string | null; threadKey: string }>;
   executes: Record<string, unknown>[];
+  executeResponse?:
+    | Record<string, unknown>
+    | ((execute: Record<string, unknown>) => Record<string, unknown>);
   decisionRequests: Record<string, unknown>[];
   decisionResponses: Record<string, unknown>[];
   decisionFail: number;
@@ -252,11 +255,16 @@ function startHarness(): Harness {
           const execute = (await request.json()) as Record<string, unknown>;
           harness.executes.push(execute);
           if (harness.executeHold) await harness.executeHold.promise;
+          const extra =
+            typeof harness.executeResponse === "function"
+              ? harness.executeResponse(execute)
+              : (harness.executeResponse ?? {});
           return Response.json({
-            execution_id: "exec-1",
+            execution_id: `exec-${harness.executes.length}`,
             ok: true,
             status: "running",
             thread_key: threadKey,
+            ...extra,
           });
         }
         if (request.method === "POST" && suffix === "interrupt") {
@@ -1308,6 +1316,68 @@ describe("Mattermost reliability", () => {
     expect(texts).toContain("ok");
     expect(texts.some((text) => text.includes("Codex"))).toBe(true);
     expect(texts.every((text) => text.length <= 28)).toBe(true);
+  });
+
+  it("forwards per-turn --effort on nanocode, omits unrequested reasoning, and renders execute response metadata", async () => {
+    harness = startHarness();
+    const h = harness;
+    h.createResponse = { harness_type: "nanocode" };
+    h.executeResponse = (execute) => {
+      const inputLines = (execute.input_lines as string[]) ?? [];
+      const parsed = JSON.parse(inputLines[0] ?? "{}") as {
+        model?: string;
+        reasoning?: string;
+      };
+      return {
+        model: parsed.model ?? "deepseek-v4p1-flash-1017",
+        reasoning: parsed.reasoning === "ultra" ? "max" : (parsed.reasoning ?? "low"),
+      };
+    };
+    const state = createMemoryState();
+    await startBotAndConnect({
+      defaultHarnessType: "nanocode",
+      responseMetadataMode: "first",
+      state,
+    });
+
+    // Turn 1: explicit --model (custom AI Gateway model) and --effort high.
+    h.sendPosted(
+      makePost(ROOT_ID, "@centaur --model deepseek-v4p1-flash-1017 --effort high turn one"),
+    );
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+    await waitFor(() => h.botPostTexts().length >= 1);
+
+    // Turn 2: per-turn --effort ultra on same thread (normalized by execute response to max).
+    h.sendPosted(makePost("turn-2", "@centaur --effort ultra turn two", ROOT_ID));
+    await waitFor(() => h.executes.length === 2);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+    await waitFor(() => h.botPostTexts().length >= 2);
+
+    // Turn 3: no --effort flag — must not inject default "medium".
+    h.sendPosted(makePost("turn-3", "@centaur turn three", ROOT_ID));
+    await waitFor(() => h.executes.length === 3);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+    await waitFor(() => h.botPostTexts().length >= 3);
+
+    const turnLine = (index: number) =>
+      JSON.parse(((h.executes[index]?.input_lines as string[]) ?? [])[0] ?? "{}") as {
+        model?: string;
+        reasoning?: string;
+      };
+    expect(turnLine(0)).toMatchObject({
+      model: "deepseek-v4p1-flash-1017",
+      reasoning: "high",
+    });
+    expect(turnLine(1)).toMatchObject({
+      model: "deepseek-v4p1-flash-1017",
+      reasoning: "ultra",
+    });
+    expect(turnLine(2).reasoning).toBeUndefined();
+
+    const texts = h.botPostTexts();
+    expect(texts[0]).toContain("DEEPSEEK-V4P1-FLASH-1017 · Nanocode · High");
+    expect(texts[1]).toContain("DEEPSEEK-V4P1-FLASH-1017 · Nanocode · Max");
+    expect(texts[2]).not.toContain("Nanocode");
   });
 
   it("serves key metric series after a completed turn", async () => {

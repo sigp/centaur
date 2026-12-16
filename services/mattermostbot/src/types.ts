@@ -102,7 +102,9 @@ export type MessageOverridesStrategy = (
 ) => Promise<MessageOverridesStrategyResult>;
 export type MattermostbotExecuteSessionResponse = {
   execution_id: string;
+  model?: string;
   ok: boolean;
+  reasoning?: string;
   status: string;
   thread_key: string;
 };

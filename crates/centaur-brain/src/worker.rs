@@ -15,7 +15,8 @@ use std::{
 
 use nanocode::{
     Agent, BackendId, ClaudeClient, CodexHarness, DurableAgentExt as _, HarnessFamily, HostFuture,
-    ModelSelection, Nanocode, NanocodeError, OpenAi, RuntimeBackend, ServiceTier, Thinking, Tools,
+    ModelSelection, ModelTransport, Nanocode, NanocodeError, OpenAi, RuntimeBackend, ServiceTier,
+    Thinking, Tools,
     antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::{BackendFuture, Prompt},
     claude::{Claude, ClaudeEnvironment, ClaudeTools, durability::ClaudeCheckpointFormat},
@@ -29,7 +30,7 @@ use nanocode::{
     },
     session_host::{
         Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox,
-        TurnState,
+        TurnRecord, TurnState,
     },
     tools::ToolExposure,
     turnlog::{
@@ -285,7 +286,11 @@ enum Open {
 struct Thread {
     session_id: String,
     model: ModelSelection,
+    /// Thread baseline thinking level, used when a turn does not specify one.
     thinking: Thinking,
+    /// Thinking level last applied to `inbox.agent()`. `None` on reopen so the
+    /// next driven turn always synchronizes via `set_thinking`.
+    active_thinking: Mutex<Option<Thinking>>,
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
@@ -419,12 +424,7 @@ impl Brain {
             .model
             .as_deref()
             .and_then(|model| parse_model(model).ok());
-        let thinking = turn
-            .reasoning
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<Thinking>().ok());
+        let thinking = parse_thinking(turn.reasoning.as_deref());
         let thread = self
             .thread(thread_ref, Open::Create { model, thinking })
             .await
@@ -432,6 +432,8 @@ impl Brain {
             .ok_or_else(|| {
                 SubmitError::Internal("the thread's system prompt is not pinned".into())
             })?;
+        let turn_thinking =
+            normalize_thinking_for_model(&thread.model, thinking.unwrap_or(thread.thinking));
         let outcome = thread
             .submit(
                 request_id,
@@ -445,6 +447,7 @@ impl Brain {
                 hand_upstream_token,
                 caller_metadata,
                 turn.model.as_deref(),
+                turn_thinking,
                 traceparent,
                 &turn.goal_text,
             )
@@ -525,7 +528,8 @@ impl Brain {
         };
         let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
         let existing = parts.store.summary(session_id).await?;
-        let (session_model, session_thinking) = match (open, existing) {
+        let reopened = existing.is_some();
+        let (session_model, raw_thinking) = match (open, existing) {
             (_, Some(summary)) => {
                 let thinking = summary
                     .record
@@ -539,6 +543,7 @@ impl Brain {
             ),
             (Open::Existing, None) => return Ok(None),
         };
+        let session_thinking = normalize_thinking_for_model(&session_model, raw_thinking);
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
         // calls; with direct tools, the subagent tools are direct functions
@@ -642,6 +647,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             model: session_model,
             thinking: session_thinking,
+            active_thinking: Mutex::new((!reopened).then_some(session_thinking)),
             inbox,
             wake,
             driving: AtomicBool::new(false),
@@ -667,6 +673,7 @@ impl Thread {
         hand_upstream_token: Option<codemode::TurnToken>,
         caller_metadata: Option<&Value>,
         requested_model: Option<&str>,
+        turn_thinking: Thinking,
         traceparent: Option<&str>,
         goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
@@ -702,6 +709,7 @@ impl Thread {
         if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
             metadata["model"] = json!(model);
         }
+        metadata["reasoning"] = json!(turn_thinking.as_str());
         if let Some(tp) =
             traceparent.filter(|tp| centaur_telemetry::parse_traceparent(tp).is_some())
         {
@@ -728,12 +736,13 @@ impl Thread {
                 record
             }
             Submitted::Existing(record) => {
+                let reasoning = self.turn_thinking(&record);
                 return Ok(SubmitOutcome {
                     status: record.state.as_str(),
                     created: false,
                     steered: false,
                     model: self.model.as_str().to_owned(),
-                    reasoning: self.thinking.as_str().to_owned(),
+                    reasoning: reasoning.as_str().to_owned(),
                 });
             }
             Submitted::Conflict(_) => {
@@ -762,8 +771,59 @@ impl Thread {
             created: true,
             steered,
             model: self.model.as_str().to_owned(),
-            reasoning: self.thinking.as_str().to_owned(),
+            reasoning: turn_thinking.as_str().to_owned(),
         })
+    }
+
+    fn turn_thinking(&self, record: &TurnRecord) -> Thinking {
+        let requested = serde_json::from_str::<Value>(record.metadata.get())
+            .ok()
+            .and_then(|meta| parse_thinking(meta["reasoning"].as_str()))
+            .unwrap_or(self.thinking);
+        normalize_thinking_for_model(&self.model, requested)
+    }
+
+    async fn prepare_next_turn_thinking(&self) {
+        let Ok(pending) = self.inbox.log().pending().await else {
+            return;
+        };
+        let Some(next) = pending
+            .iter()
+            .find(|record| record.state == TurnState::Running)
+            .or_else(|| {
+                pending
+                    .iter()
+                    .find(|record| record.state == TurnState::Queued)
+            })
+        else {
+            return;
+        };
+        let target = self.turn_thinking(next);
+        let current = *self
+            .active_thinking
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current == Some(target) {
+            return;
+        }
+        match self.inbox.agent().set_thinking(target).await {
+            Ok(()) => {
+                *self
+                    .active_thinking
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+            }
+            Err(error) => {
+                warn!(
+                    session_id = %self.session_id,
+                    request_id = %next.request_id,
+                    model = %self.model,
+                    thinking = %target,
+                    %error,
+                    "failed to update per-turn thinking"
+                );
+            }
+        }
     }
 
     async fn running(&self) -> Result<Option<String>, String> {
@@ -890,6 +950,7 @@ impl Thread {
         let thread = Arc::clone(self);
         nanocode_executor::spawn(async move {
             loop {
+                thread.prepare_next_turn_thinking().await;
                 match thread.inbox.drive(None).await {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
@@ -1011,6 +1072,7 @@ impl InboxHost for Host {
                             trace_meta.traceparent.as_deref(),
                             trace_meta.input.as_deref(),
                             trace_meta.model.as_deref(),
+                            trace_meta.thinking.as_deref(),
                             trace_meta.turn_metadata.as_ref(),
                         );
                     } else {
@@ -1044,6 +1106,7 @@ struct TurnTraceMetadata {
     traceparent: Option<String>,
     input: Option<String>,
     model: Option<String>,
+    thinking: Option<String>,
     turn_metadata: Option<serde_json::Map<String, Value>>,
 }
 
@@ -1064,6 +1127,7 @@ async fn turn_trace_metadata(
             .then(|| metadata["trace_input"].as_str().map(str::to_owned))
             .flatten(),
         model: metadata["model"].as_str().map(str::to_owned),
+        thinking: metadata["reasoning"].as_str().map(str::to_owned),
         turn_metadata: metadata["turn_metadata"].as_object().cloned(),
     }
 }
@@ -1529,6 +1593,50 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
     harness
 }
 
+/// Parse a caller-provided reasoning effort string into a nanocode [`Thinking`].
+///
+/// Handles case-insensitivity and common aliases (`minimal`/`min` -> `low`,
+/// `med` -> `medium`, `hi` -> `high`, `xhi`/`x-high` -> `xhigh`).
+pub(crate) fn parse_thinking(raw: Option<&str>) -> Option<Thinking> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "minimal" | "min" => Some(Thinking::Low),
+        "med" => Some(Thinking::Medium),
+        "hi" => Some(Thinking::High),
+        "xhi" | "x-high" => Some(Thinking::Xhigh),
+        other => other.parse::<Thinking>().ok(),
+    }
+}
+
+/// Clamp `requested` to the nearest thinking level supported by `model` on the
+/// native transport, preferring the model's default on equidistant ties.
+pub(crate) fn normalize_thinking_for_model(
+    model: &ModelSelection,
+    requested: Thinking,
+) -> Thinking {
+    let caps = model.capabilities(ModelTransport::Native);
+    if caps.supports_thinking(requested) {
+        return requested;
+    }
+    let Some(req_idx) = Thinking::ALL.iter().position(|&level| level == requested) else {
+        return caps.default_thinking();
+    };
+    let default = caps.default_thinking();
+    Thinking::ALL
+        .iter()
+        .enumerate()
+        .filter(|(_, level)| caps.supports_thinking(**level))
+        .min_by_key(|(idx, level)| {
+            let distance = idx.abs_diff(req_idx);
+            let prefer_default = usize::from(**level != default);
+            (distance, prefer_default, *idx)
+        })
+        .map_or(default, |(_, level)| *level)
+}
+
 /// Parse a model name into a nanocode [`ModelSelection`].
 ///
 /// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
@@ -1742,6 +1850,108 @@ mod tests {
 
         assert!(parse_model("").is_err());
         assert!(parse_model("antigravity/").is_err());
+    }
+
+    #[test]
+    fn parse_thinking_handles_case_and_aliases() {
+        assert_eq!(parse_thinking(None), None);
+        assert_eq!(parse_thinking(Some("  ")), None);
+        assert_eq!(parse_thinking(Some("bogus")), None);
+        assert_eq!(parse_thinking(Some("minimal")), Some(Thinking::Low));
+        assert_eq!(parse_thinking(Some("MIN")), Some(Thinking::Low));
+        assert_eq!(parse_thinking(Some("med")), Some(Thinking::Medium));
+        assert_eq!(parse_thinking(Some("HI")), Some(Thinking::High));
+        assert_eq!(parse_thinking(Some("x-high")), Some(Thinking::Xhigh));
+        assert_eq!(parse_thinking(Some("  Ultra ")), Some(Thinking::Ultra));
+    }
+
+    #[test]
+    fn normalize_thinking_clamps_to_nearest_supported_level() {
+        let kimi = parse_model("kimi-k3").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&kimi, Thinking::None),
+            Thinking::Low
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&kimi, Thinking::Low),
+            Thinking::Low
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&kimi, Thinking::High),
+            Thinking::High
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&kimi, Thinking::Ultra),
+            Thinking::High
+        );
+
+        let carbon = parse_model("gemini-4-carbon").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&carbon, Thinking::None),
+            Thinking::Low
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&carbon, Thinking::High),
+            Thinking::High
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&carbon, Thinking::Max),
+            Thinking::High
+        );
+
+        let neon = parse_model("neon").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&neon, Thinking::Xhigh),
+            Thinking::Xhigh
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&neon, Thinking::Max),
+            Thinking::Xhigh
+        );
+
+        let haiku45 = parse_model("claude-haiku-4-5").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&haiku45, Thinking::High),
+            Thinking::None
+        );
+
+        let opus55 = parse_model("claude-opus-5-5").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&opus55, Thinking::None),
+            Thinking::Low
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&opus55, Thinking::Max),
+            Thinking::Max
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&opus55, Thinking::Ultra),
+            Thinking::Max
+        );
+
+        let astra62 = parse_model("gpt-6.2-astra").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&astra62, Thinking::None),
+            Thinking::Low
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&astra62, Thinking::Ultra),
+            Thinking::Ultra
+        );
+
+        let custom = parse_model("deepseek-v4p1-flash-1017").unwrap();
+        assert_eq!(
+            normalize_thinking_for_model(&custom, Thinking::None),
+            Thinking::None
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&custom, Thinking::Max),
+            Thinking::Max
+        );
+        assert_eq!(
+            normalize_thinking_for_model(&custom, Thinking::Ultra),
+            Thinking::Max
+        );
     }
 
     #[test]
