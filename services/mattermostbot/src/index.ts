@@ -676,19 +676,20 @@ export function createMattermostbot(
       const origin = options.runControl.origin;
       const answer = (text: string) =>
         finish("help", context.json({ response_type: "ephemeral", text }), "help");
-      const rule = options.workflowCommands?.find((r) => r.channel === channelId);
+      const rule = options.workflowCommands?.find((r) => r.channel === channelId && Boolean(r.command));
       if (commandWord === "runs" || !commandWord || commandWord === "help") {
-        const usage = rule
+        const usage = rule?.command
           ? " Start with `/centaur " +
             rule.command +
             " <goal>` and check `/centaur status` in that thread."
           : "";
         return answer("[View your workflow runs](" + origin + ")" + usage);
       }
-      if (rule && rootId && (commandWord === "status" || commandWord === "stop")) {
+      const channelRule = rule ?? options.workflowCommands?.find((r) => r.channel === channelId);
+      if (channelRule && rootId && (commandWord === "status" || commandWord === "stop")) {
         const response = await apiRequest(options, "/api/workflows/mattermost/command", {
           action: "status",
-          workflow_name: rule.workflow,
+          workflow_name: channelRule.workflow,
           channel_id: channelId,
           root_id: rootId,
           user_id: userId,
@@ -697,10 +698,11 @@ export function createMattermostbot(
           const view: unknown = await response.json();
           if (isJsonObject(view) && typeof view.run_id === "string") {
             const link = origin + "/runs/" + view.run_id;
+            const prefix = channelRule.command ? "@" + options.userName + " !" + channelRule.command : "";
             return answer(
               commandWord === "stop"
                 ? "[Confirm cancellation](" + link + "#stop)"
-                : (workflowStatusText(view, "@" + options.userName + " !" + rule.command, false) ??
+                : (workflowStatusText(view, prefix, false) ??
                     "") +
                     "\n[Open run](" +
                     link +
@@ -711,7 +713,7 @@ export function createMattermostbot(
       }
       if (commandWord === "status")
         return answer("Use this command in the original workflow thread.");
-      if (options.workflowCommands?.some((r) => r.command === commandWord)) {
+      if (options.workflowCommands?.some((r) => r.command && r.command === commandWord)) {
         if (
           !rule ||
           rule.command !== commandWord ||
@@ -1378,8 +1380,12 @@ export async function checkWorkflowAlerts(options: MattermostbotOptions, state: 
         const key = `workflow-alert:${run}:${alert.reason}`;
         if (!await state.setIfNotExists(key, true, 24 * 60 * 60 * 1000)) continue;
         try {
-          const prefix = `@${options.userName ?? "centaur"} !${rule.command}`;
-          await postMattermostMessage(options, rule.channel, `${warning} Reply \`${prefix} status\` for details.`, root);
+          const detail = rule.command
+            ? `Reply \`@${options.userName ?? "centaur"} !${rule.command} status\` for details.`
+            : options.runControl
+              ? `[Open run](${options.runControl.origin}/runs/${run}) for details.`
+              : "Check the run in Hands for details.";
+          await postMattermostMessage(options, rule.channel, `${warning} ${detail}`, root);
         } catch (error) {
           await state.delete(key);
           throw error;
@@ -1404,7 +1410,7 @@ export async function handleWorkflowCommand(
   if (!mention) return false;
   const { channelId, rootPostId } = parseMattermostThreadKey(thread.id);
   const rule = options.workflowCommands?.find(
-    ({ channel, command }) => channel === channelId && command === mention.command,
+    ({ channel, command }) => channel === channelId && Boolean(command) && command === mention.command,
   );
   if (!rule) return false;
   const userId = message.author.userId;

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { card, configFromEnv, identity, runAction, type Run } from "../src/run-control";
+import { createMemoryState } from "@chat-adapter/state-memory";
+import { card, configFromEnv, identity, runAction, updateCards, type Run } from "../src/run-control";
 import { startRunServer, webAsset } from "../src/run-server";
 import type { MattermostbotOptions } from "../src/types";
 
@@ -354,6 +355,72 @@ test("commands for empty channels are visible only to members", async () => {
     expect(data.commands).toEqual([
       { command: "optimize", channel: "dev", team: "work", mention: "@helper !optimize" },
     ]);
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("commandless workflow rules expose sandbox runs to private channel members without bang commands", async () => {
+  const { options } = fixture(true, true);
+  const state = createMemoryState();
+  await state.connect();
+  const sandboxRule = {
+    channel: rule.channel,
+    workflow: "lighthouse_poc",
+    title: "Lighthouse PoC",
+    channel_terminal: true,
+    channel_controls: true,
+  };
+  options.workflowCommands = [sandboxRule];
+  const posted: Array<{ url: string; body: unknown }> = [];
+  const sandboxRun = {
+    author: "",
+    root_id: root,
+    sandbox: true,
+    started: Math.floor(Date.now() / 1000) - 10,
+    attachable: true,
+    channel_terminal: true,
+    channel_controls: true,
+    status: { run_id: id, state: "running", hand: "hnd_0123456789ab" },
+  };
+  const baseFetch = options.fetch!;
+  options.fetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/workflows/mattermost/command")) {
+      return Response.json({ runs: [sandboxRun] });
+    }
+    if (url.endsWith("/api/v4/posts") && init?.method === "POST") {
+      posted.push({ url, body: JSON.parse(String(init.body)) });
+      return Response.json({ id: "p".repeat(26) });
+    }
+    if (url.endsWith("/api/v4/posts/" + "p".repeat(26) + "/patch")) {
+      return Response.json({ id: "p".repeat(26) });
+    }
+    if (url.includes("/api/workflows/mattermost/artifacts")) {
+      return Response.json({ artifacts: [{ id: "11111111-1111-1111-1111-111111111111", name: "poc.patch" }] });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  await updateCards(options, state);
+  expect(posted.length).toBe(1);
+
+  const server = startRunServer(options, async (email) => ({ email, expires: Date.now() / 1000 + 120 }));
+  try {
+    const listRes = await fetch(new URL("/api/runs", server.url), {
+      headers: { "cf-access-jwt-assertion": "owner@example.org" },
+    });
+    const listData = (await listRes.json()) as { runs: Array<Record<string, unknown>>; commands: unknown[] };
+    expect(listData.commands).toEqual([]);
+    expect(listData.runs.length).toBe(1);
+    expect(listData.runs[0]?.command).toBe("lighthouse_poc");
+    expect(listData.runs[0]?.owner).toBe(true);
+    expect(listData.runs[0]?.can_manage).toBe(true);
+
+    const artRes = await fetch(new URL("/api/runs/" + id + "/artifacts", server.url), {
+      headers: { "cf-access-jwt-assertion": "owner@example.org" },
+    });
+    expect(artRes.status).toBe(200);
   } finally {
     server.stop(true);
   }

@@ -228,7 +228,7 @@ export type MattermostbotOptions = {
   workflowCommands?: readonly {
     channel: string;
     channel_name?: string;
-    command: string;
+    command?: string;
     workflow: string;
     title?: string;
     channel_terminal?: boolean;

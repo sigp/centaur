@@ -47,12 +47,16 @@ fn platform_id(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+fn root_or_run_id(value: &str) -> bool {
+    platform_id(value) || uuid::Uuid::parse_str(value).is_ok()
+}
+
 impl Command {
     fn validate(&self) -> Result<(), ApiError> {
         let scope = match self.action {
             Action::Attention | Action::Runs => self.root_id.is_none() && self.user_id.is_none(),
             Action::Status | Action::Stop => {
-                self.root_id.as_deref().is_some_and(platform_id)
+                self.root_id.as_deref().is_some_and(root_or_run_id)
                     && self.user_id.as_deref().is_some_and(platform_id)
             }
         };
@@ -68,6 +72,7 @@ struct Observation {
     task_id: String,
     root_id: String,
     author: String,
+    sandbox: bool,
     channel_terminal: bool,
     channel_controls: bool,
     run_id: String,
@@ -97,10 +102,13 @@ struct Observation {
 async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiError> {
     sqlx::query_as::<_, Observation>(concat!(
         r#"
-        SELECT t.params #>> '{input,mattermost,root_id}' AS root_id,
-               t.params #>> '{input,mattermost,user_id}' AS author,
-               coalesce(t.params #>> '{input,mattermost,terminal_access}' = 'channel', false) AS channel_terminal,
-               coalesce(t.params #>> '{input,mattermost,control_access}' = 'channel', false) AS channel_controls,
+        SELECT coalesce(t.params #>> '{input,mattermost,root_id}', nullif(t.params #>> '{input,root_id}', ''), r.run_id::text) AS root_id,
+               coalesce(t.params #>> '{input,mattermost,user_id}', '') AS author,
+               (t.params #>> '{input,_caller,channel_id}'=$2 AND t.params #>> '{input,_caller,principal_id}' IS NOT NULL) AS sandbox,
+               (coalesce(t.params #>> '{input,mattermost,terminal_access}' = 'channel', false)
+                 OR (t.params #>> '{input,_caller,channel_id}'=$2 AND t.params #>> '{input,_caller,principal_id}' IS NOT NULL)) AS channel_terminal,
+               (coalesce(t.params #>> '{input,mattermost,control_access}' = 'channel', false)
+                 OR (t.params #>> '{input,_caller,channel_id}'=$2 AND t.params #>> '{input,_caller,principal_id}' IS NOT NULL)) AS channel_controls,
                t.task_id::text AS task_id, r.run_id::text AS run_id, t.state,
                t.completed_payload #>> '{output,status}' AS outcome,
                extract(epoch FROM now())::bigint AS now,
@@ -132,10 +140,18 @@ async fn lookup(pool: &PgPool, cmd: &Command) -> Result<Vec<Observation>, ApiErr
         LEFT JOIN hand_profile_usage u ON u.profile=coalesce(h.profile,c.state->>'profile')
              AND u.day=(now() AT TIME ZONE 'UTC')::date
         WHERE t.task_name='centaur.workflow' AND t.params->>'workflow_name'=$1
-          AND t.params #>> '{input,mattermost,channel_id}'=$2
-          AND t.idempotency_key='mattermost.workflow:' || (t.params #>> '{input,mattermost,root_id}')
-          AND t.params #>> '{input,mattermost,user_id}' IS NOT NULL
-          AND (($3::text IS NOT NULL AND t.idempotency_key='mattermost.workflow:' || $3)
+          AND (
+            (t.params #>> '{input,mattermost,channel_id}'=$2
+             AND t.idempotency_key='mattermost.workflow:' || (t.params #>> '{input,mattermost,root_id}')
+             AND t.params #>> '{input,mattermost,user_id}' IS NOT NULL)
+            OR
+            (t.params #>> '{input,_caller,channel_id}'=$2
+             AND t.params #>> '{input,_caller,principal_id}' IS NOT NULL)
+          )
+          AND (($3::text IS NOT NULL AND (
+                 t.idempotency_key='mattermost.workflow:' || $3
+                 OR (t.params #>> '{input,_caller,channel_id}'=$2 AND (t.params #>> '{input,root_id}'=$3 OR r.run_id::text=$3))
+               ))
                OR ($3 IS NULL AND (t.state IN ('pending','running','sleeping') OR h.id IS NOT NULL
                  OR ($4 AND (t.enqueue_at > now() - interval '7 days'
                    OR EXISTS (SELECT FROM visible_run_artifacts a WHERE a.scope = 'workflow:' || t.task_id::text))))))
@@ -243,17 +259,17 @@ impl Observation {
 }
 
 async fn one(pool: &PgPool, cmd: &Command) -> Result<Observation, ApiError> {
-    let row = lookup(pool, cmd)
-        .await?
-        .pop()
-        .ok_or_else(|| ApiError::NotFound("No matching workflow in this thread".into()))?;
-    if cmd
-        .expected_run
-        .as_ref()
-        .is_some_and(|id| id != &row.run_id)
-    {
-        return Err(ApiError::NotFound("This workflow attempt has ended".into()));
-    }
+    let rows = lookup(pool, cmd).await?;
+    let row = match cmd.expected_run.as_deref() {
+        Some(expected) => rows
+            .into_iter()
+            .find(|row| row.run_id == expected)
+            .ok_or_else(|| ApiError::NotFound("This workflow attempt has ended".into()))?,
+        None => rows
+            .into_iter()
+            .next()
+            .ok_or_else(|| ApiError::NotFound("No matching workflow in this thread".into()))?,
+    };
     // Only the gateway's confirmed, attempt-bound stop can use shared rights.
     if cmd.action == Action::Stop
         && Some(&row.author) != cmd.user_id.as_ref()
@@ -278,13 +294,16 @@ pub(crate) async fn command(
         let runs: Vec<_> = lookup(&pool, &cmd)
             .await?
             .into_iter()
-            .filter(|r| platform_id(&r.root_id) && platform_id(&r.author))
+            .filter(|r| {
+                (platform_id(&r.root_id) && platform_id(&r.author))
+                    || (r.sandbox && root_or_run_id(&r.root_id))
+            })
             .map(|r| {
                 let limit = r
                     .profile
                     .as_deref()
                     .and_then(|p| state.hands()?.profile_daily_limit(p));
-                json!({"root_id":r.root_id,"author":r.author,"started":r.started,
+                json!({"root_id":r.root_id,"author":r.author,"sandbox":r.sandbox,"started":r.started,
                     "attachable":r.attachable(),"channel_terminal":r.channel_terminal,
                     "channel_controls":r.channel_controls,"status":r.status(limit)})
             })
@@ -370,7 +389,9 @@ pub(crate) async fn artifacts(
     cmd.validate()?;
     let pool = state.pool()?;
     let row = one(&pool, &cmd).await?;
-    if Some(&row.author) != cmd.user_id.as_ref() {
+    if Some(&row.author) != cmd.user_id.as_ref()
+        && !(row.sandbox && row.channel_controls && cmd.expected_run.is_some())
+    {
         return Err(ApiError::Forbidden("Workflow owner required".into()));
     }
     state
@@ -702,5 +723,77 @@ mod tests {
             .await
             .unwrap();
         assert!(one(&pool, &cmd).await.unwrap().hand.is_none());
+    }
+
+    #[tokio::test]
+    async fn observes_sandbox_started_channel_workflows_and_isolates_by_attested_caller() {
+        let Ok(url) = std::env::var("SESSION_RUNTIME_TEST_DATABASE_URL") else {
+            eprintln!("skipping: SESSION_RUNTIME_TEST_DATABASE_URL not set");
+            return;
+        };
+        let pool = PgPool::connect(&url).await.unwrap();
+        crate::tests::ensure_test_migrations(&pool).await;
+        let root = uuid::Uuid::new_v4().simple().to_string()[..26].to_string();
+        let channel = format!("s{}", &uuid::Uuid::new_v4().simple().to_string()[..25]);
+        let other_channel = format!("o{}", &uuid::Uuid::new_v4().simple().to_string()[..25]);
+        let member = "m".repeat(26);
+        let (_task, run): (String, String) = sqlx::query_as(
+            "SELECT task_id::text, run_id::text FROM absurd.spawn_task('centaur_workflows', 'centaur.workflow', $1, $2)",
+        )
+        .bind(json!({
+            "workflow_name": "test_sandbox_wf",
+            "input": {
+                "goal": "repro",
+                "root_id": root,
+                "_caller": {
+                    "principal_id": "prn_sandbox1",
+                    "channel_id": channel,
+                }
+            }
+        }))
+        .bind(json!({}))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let runs_cmd = Command {
+            action: Action::Runs,
+            workflow_name: "test_sandbox_wf".into(),
+            channel_id: channel.clone(),
+            root_id: None,
+            user_id: None,
+            expected_run: None,
+        };
+        runs_cmd.validate().unwrap();
+        let rows = lookup(&pool, &runs_cmd).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].run_id, run);
+        assert!(rows[0].sandbox);
+        assert!(rows[0].channel_controls);
+        assert!(rows[0].channel_terminal);
+        assert_eq!(rows[0].root_id, root);
+
+        // Wrong channel must not see the sandbox run.
+        let wrong_cmd = Command {
+            action: Action::Runs,
+            workflow_name: "test_sandbox_wf".into(),
+            channel_id: other_channel,
+            root_id: None,
+            user_id: None,
+            expected_run: None,
+        };
+        assert!(lookup(&pool, &wrong_cmd).await.unwrap().is_empty());
+
+        // Attempt-bound stop by a channel member is permitted for channel-controlled sandbox runs.
+        let stop_cmd = Command {
+            action: Action::Stop,
+            workflow_name: "test_sandbox_wf".into(),
+            channel_id: channel,
+            root_id: Some(root),
+            user_id: Some(member),
+            expected_run: Some(run.clone()),
+        };
+        stop_cmd.validate().unwrap();
+        assert_eq!(one(&pool, &stop_cmd).await.unwrap().run_id, run);
     }
 }
