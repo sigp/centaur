@@ -1515,6 +1515,7 @@ impl PgSessionStore {
     pub async fn list_workflow_owned_sandboxes(
         &self,
         workflow_run_id: &str,
+        workflow_task_id: Option<&str>,
     ) -> Result<Vec<WorkflowOwnedSandbox>, SessionStoreError> {
         let rows = sqlx::query_as::<_, WorkflowOwnedSandboxRow>(
             r#"
@@ -1522,34 +1523,44 @@ impl PgSessionStore {
             from sessions
             where sandbox_id is not null
               and metadata->>'workflow_owned_thread' = 'true'
-              and metadata->>'workflow_run_id' = $1
+              and (
+                metadata->>'workflow_run_id' = $1
+                or ($2::text is not null and metadata->>'workflow_task_id' = $2)
+              )
             order by thread_key
             "#,
         )
         .bind(workflow_run_id)
+        .bind(workflow_task_id)
         .fetch_all(&self.pool)
         .await?;
 
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// Every thread owned by `workflow_run_id`, regardless of whether it has a
-    /// legacy sandbox pod (`nanocode` Brain threads keep `sandbox_id IS NULL`
-    /// and may hold a leased hand instead).
+    /// Every thread owned by `workflow_run_id` (or `workflow_task_id` across
+    /// retry attempts), regardless of whether it has a legacy sandbox pod
+    /// (`nanocode` Brain threads keep `sandbox_id IS NULL` and may hold a
+    /// leased hand instead).
     pub async fn list_workflow_owned_threads(
         &self,
         workflow_run_id: &str,
+        workflow_task_id: Option<&str>,
     ) -> Result<Vec<ThreadKey>, SessionStoreError> {
         let rows: Vec<String> = sqlx::query_scalar(
             r#"
             select thread_key
             from sessions
             where metadata->>'workflow_owned_thread' = 'true'
-              and metadata->>'workflow_run_id' = $1
+              and (
+                metadata->>'workflow_run_id' = $1
+                or ($2::text is not null and metadata->>'workflow_task_id' = $2)
+              )
             order by thread_key
             "#,
         )
         .bind(workflow_run_id)
+        .bind(workflow_task_id)
         .fetch_all(&self.pool)
         .await?;
 

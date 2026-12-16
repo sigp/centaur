@@ -1296,7 +1296,7 @@ impl WorkflowRuntime {
         if let Err(error) = self
             .inner
             .session_runtime
-            .stop_workflow_owned_sandboxes(run_id, "workflow_cancelled")
+            .stop_workflow_owned_sandboxes(run_id, Some(&run.task_id), "workflow_cancelled")
             .await
         {
             warn!(
@@ -2923,8 +2923,11 @@ async fn run_centaur_workflow(
     workflow_client: Client,
     slack_bot_token_resolver: Option<Arc<dyn SlackBotTokenResolver>>,
 ) -> absurd::Result<WorkflowResult> {
-    let mut cleanup_guard =
-        WorkflowSandboxCleanupGuard::new(session_runtime.clone(), ctx.run_id().to_owned());
+    let mut cleanup_guard = WorkflowSandboxCleanupGuard::new(
+        session_runtime.clone(),
+        ctx.run_id().to_owned(),
+        ctx.task_id().to_owned(),
+    );
     let feedback = input.slack_button_feedback.take();
     let feedback_bot_id = feedback
         .as_ref()
@@ -2959,20 +2962,22 @@ async fn run_centaur_workflow(
         },
     )
     .await;
-    if let Some(reason) = workflow_cleanup_reason(&result) {
-        cleanup_guard.cleanup(reason).await;
+    if let Some((reason, cleanup_task)) = workflow_cleanup_decision(&result) {
+        cleanup_guard.cleanup(reason, cleanup_task).await;
     } else {
         cleanup_guard.disarm();
     }
     result
 }
 
-fn workflow_cleanup_reason(result: &absurd::Result<WorkflowResult>) -> Option<&'static str> {
+fn workflow_cleanup_decision(
+    result: &absurd::Result<WorkflowResult>,
+) -> Option<(&'static str, bool)> {
     match result {
-        Ok(_) => Some("workflow_completed"),
+        Ok(_) => Some(("workflow_completed", true)),
         Err(absurd::Error::Suspend) => None,
-        Err(absurd::Error::Cancelled) => Some("workflow_cancelled"),
-        Err(_) => Some("workflow_failed"),
+        Err(absurd::Error::Cancelled) => Some(("workflow_cancelled", true)),
+        Err(_) => Some(("workflow_failed", false)),
     }
 }
 
@@ -3094,13 +3099,19 @@ async fn run_centaur_workflow_inner(
 struct WorkflowSandboxCleanupGuard {
     session_runtime: Option<SessionRuntime>,
     workflow_run_id: String,
+    workflow_task_id: String,
 }
 
 impl WorkflowSandboxCleanupGuard {
-    fn new(session_runtime: SessionRuntime, workflow_run_id: String) -> Self {
+    fn new(
+        session_runtime: SessionRuntime,
+        workflow_run_id: String,
+        workflow_task_id: String,
+    ) -> Self {
         Self {
             session_runtime: Some(session_runtime),
             workflow_run_id,
+            workflow_task_id,
         }
     }
 
@@ -3108,16 +3119,18 @@ impl WorkflowSandboxCleanupGuard {
         self.session_runtime = None;
     }
 
-    async fn cleanup(&mut self, reason: &'static str) {
+    async fn cleanup(&mut self, reason: &'static str, cleanup_task: bool) {
         let Some(session_runtime) = self.session_runtime.as_ref().cloned() else {
             return;
         };
+        let task_id = cleanup_task.then_some(self.workflow_task_id.as_str());
         if let Err(error) = session_runtime
-            .stop_workflow_owned_sandboxes(&self.workflow_run_id, reason)
+            .stop_workflow_owned_sandboxes(&self.workflow_run_id, task_id, reason)
             .await
         {
             warn!(
                 workflow_run_id = %self.workflow_run_id,
+                workflow_task_id = %self.workflow_task_id,
                 reason,
                 %error,
                 "failed to clean up workflow-owned sandboxes"
@@ -3136,7 +3149,11 @@ impl Drop for WorkflowSandboxCleanupGuard {
         let workflow_run_id = self.workflow_run_id.clone();
         tokio::spawn(async move {
             if let Err(error) = session_runtime
-                .stop_workflow_owned_sandboxes(&workflow_run_id, "workflow_cancelled_or_dropped")
+                .stop_workflow_owned_sandboxes(
+                    &workflow_run_id,
+                    None,
+                    "workflow_cancelled_or_dropped",
+                )
                 .await
             {
                 warn!(
@@ -6531,21 +6548,24 @@ mod tests {
             output: json!({}),
         });
         assert_eq!(
-            workflow_cleanup_reason(&completed),
-            Some("workflow_completed")
+            workflow_cleanup_decision(&completed),
+            Some(("workflow_completed", true))
         );
 
         let suspended: absurd::Result<WorkflowResult> = Err(absurd::Error::Suspend);
-        assert_eq!(workflow_cleanup_reason(&suspended), None);
+        assert_eq!(workflow_cleanup_decision(&suspended), None);
 
         let cancelled: absurd::Result<WorkflowResult> = Err(absurd::Error::Cancelled);
         assert_eq!(
-            workflow_cleanup_reason(&cancelled),
-            Some("workflow_cancelled")
+            workflow_cleanup_decision(&cancelled),
+            Some(("workflow_cancelled", true))
         );
 
         let failed: absurd::Result<WorkflowResult> = Err(absurd::Error::Timeout("boom".to_owned()));
-        assert_eq!(workflow_cleanup_reason(&failed), Some("workflow_failed"));
+        assert_eq!(
+            workflow_cleanup_decision(&failed),
+            Some(("workflow_failed", false))
+        );
     }
 
     #[test]
