@@ -42,7 +42,7 @@ pub trait HandStore: Send + Sync {
     /// The thread's `binding` or `leased` row; at most one by construction.
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     /// Insert the authoritative row before any proxy, Secret, or pod exists.
-    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox>;
+    async fn insert_creating(&self, id: &str, allow_public_egress: bool) -> HandsResult<HandBox>;
     /// Reserve capacity, daily budget and the thread in a single transaction.
     async fn reserve(
         &self,
@@ -154,11 +154,12 @@ impl HandStore for PgHandStore {
             return Err(HandsError::Capacity);
         }
         let row = sqlx::query_as::<_, HandBox>(
-            "INSERT INTO hand_boxes(id,state,profile,thread_key,principal,deadline)
-             VALUES ($1,'creating',$2,$3,$4,now()+make_interval(secs => $5)) RETURNING *",
+            "INSERT INTO hand_boxes(id,state,profile,allow_public_egress,thread_key,principal,deadline)
+             VALUES ($1,'creating',$2,$3,$4,$5,now()+make_interval(secs => $6)) RETURNING *",
         )
         .bind(id)
         .bind(name)
+        .bind(claim.allow_public_egress)
         .bind(&claim.thread_key)
         .bind(&claim.principal)
         .bind(f64::from(profile.max_seconds))
@@ -183,11 +184,12 @@ impl HandStore for PgHandStore {
         Ok(row)
     }
 
-    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
+    async fn insert_creating(&self, id: &str, allow_public_egress: bool) -> HandsResult<HandBox> {
         Ok(sqlx::query_as::<_, HandBox>(
-            "insert into hand_boxes (id, state) values ($1, 'creating') returning *",
+            "insert into hand_boxes (id, state, allow_public_egress) values ($1, 'creating', $2) returning *",
         )
         .bind(id)
+        .bind(allow_public_egress)
         .fetch_one(&self.pool)
         .await?)
     }
@@ -233,7 +235,9 @@ impl HandStore for PgHandStore {
                 updated_at = now()
             where id = (
                 select id from hand_boxes
-                where state = 'ready' and profile is not distinct from $4::text
+                where state = 'ready'
+                  and profile is not distinct from $4::text
+                  and allow_public_egress = $5
                   and (profile is null or (thread_key = $2 and principal = $3 and deadline > now()))
                 order by created_at
                 for update skip locked
@@ -246,6 +250,7 @@ impl HandStore for PgHandStore {
         .bind(&claim.thread_key)
         .bind(&claim.principal)
         .bind(&claim.profile)
+        .bind(claim.allow_public_egress)
         .fetch_optional(&self.pool)
         .await
         .map_err(|error| {
@@ -402,6 +407,7 @@ mod tests {
     fn claim(thread: &str) -> LeaseClaim {
         LeaseClaim {
             profile: None,
+            allow_public_egress: true,
             lease_id: new_lease_id(),
             thread_key: thread.to_owned(),
             principal: "prn_hand_test".to_owned(),
@@ -409,7 +415,10 @@ mod tests {
     }
 
     async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
-        store.insert_creating(id).await.expect("insert creating");
+        store
+            .insert_creating(id, true)
+            .await
+            .expect("insert creating");
         store
             .mark_warming(id, &format!("prx_{id}"))
             .await
@@ -501,7 +510,10 @@ mod tests {
             return;
         };
         let claim = claim("test:hands:lifecycle");
-        store.insert_creating("hnd_life").await.expect("insert");
+        store
+            .insert_creating("hnd_life", true)
+            .await
+            .expect("insert");
         assert!(
             store
                 .mark_ready("hnd_life", "10.0.0.1")

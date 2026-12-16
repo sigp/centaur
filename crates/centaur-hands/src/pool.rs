@@ -123,8 +123,21 @@ impl HandPool {
         name: &str,
         profile: &crate::HandProfile,
     ) -> HandsResult<HandLease> {
+        self.lease_profile_with_egress(request, name, profile, true)
+            .await
+    }
+
+    pub async fn lease_profile_with_egress(
+        &self,
+        request: LeaseRequest<'_>,
+        name: &str,
+        profile: &crate::HandProfile,
+        allow_public_egress: bool,
+    ) -> HandsResult<HandLease> {
+        let effective_egress = allow_public_egress && profile.allow_public_egress != Some(false);
         let claim = LeaseClaim {
             profile: Some(name.to_owned()),
+            allow_public_egress: effective_egress,
             lease_id: new_lease_id(),
             thread_key: request.thread_key.to_owned(),
             principal: request.principal.to_owned(),
@@ -135,30 +148,36 @@ impl HandPool {
             {
                 return Err(HandsError::ProfileMismatch);
             }
-            match hand.state.as_str() {
-                "leased" => {
-                    if let ThreadHand::Lease(lease) =
-                        self.reconcile_thread_hand(hand, &request).await?
-                    {
-                        return Ok(*lease);
+            if hand.allow_public_egress != effective_egress {
+                self.retire(&hand, &hand.state).await?;
+            } else {
+                match hand.state.as_str() {
+                    "leased" => {
+                        if let ThreadHand::Lease(lease) = self
+                            .reconcile_thread_hand(hand, &request, effective_egress)
+                            .await?
+                        {
+                            return Ok(*lease);
+                        }
+                        return Err(HandsError::NotFound);
                     }
-                    return Err(HandsError::NotFound);
-                }
-                "ready" => {
-                    if let Some(row) = self.store.claim_ready(&claim).await? {
-                        return self.bind_claimed(row, &claim).await;
+                    "ready" => {
+                        if let Some(row) = self.store.claim_ready(&claim).await? {
+                            return self.bind_claimed(row, &claim).await;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                return Err(HandsError::Provisioning);
             }
-        } else {
-            let id = new_hand_id();
-            let creating = self
-                .store
-                .reserve(&id, &claim, profile, self.config.max_hands)
-                .await?;
-            self.start_hand(creating, Some(profile)).await?;
         }
+        let id = new_hand_id();
+        let creating = self
+            .store
+            .reserve(&id, &claim, profile, self.config.max_hands)
+            .await?;
+        self.start_hand(creating, Some(profile), effective_egress)
+            .await?;
         Err(HandsError::Provisioning)
     }
 
@@ -176,12 +195,25 @@ impl HandPool {
     /// a hand bound to another principal is retired and replaced. A hand is
     /// never rebound.
     pub async fn lease(&self, request: LeaseRequest<'_>) -> HandsResult<HandLease> {
+        self.lease_with_egress(request, true).await
+    }
+
+    /// Lease a standard hand whose public egress posture matches
+    /// `allow_public_egress`. Offline requests (`false`) never claim online
+    /// warm-pool pods and instead provision an isolated pod labeled offline
+    /// from creation; an existing online hand on the thread is retired first.
+    pub async fn lease_with_egress(
+        &self,
+        request: LeaseRequest<'_>,
+        allow_public_egress: bool,
+    ) -> HandsResult<HandLease> {
         for _ in 0..MAX_ACQUIRE_ATTEMPTS {
-            if let Some(lease) = self.wait_for_thread(&request).await? {
+            if let Some(lease) = self.wait_for_thread(&request, allow_public_egress).await? {
                 return Ok(lease);
             }
             let claim = LeaseClaim {
                 profile: None,
+                allow_public_egress,
                 lease_id: new_lease_id(),
                 thread_key: request.thread_key.to_owned(),
                 principal: request.principal.to_owned(),
@@ -193,12 +225,12 @@ impl HandPool {
                 Err(HandsError::ThreadBusy) => continue,
                 Err(error) => return Err(error),
             }
-            // The pool is empty: create a hand, and claim from the pool again
-            // once it is ready (it, or another that became ready first).
+            // No matching ready hand: create one with the requested egress
+            // posture and claim once it is ready.
             if !self.has_capacity().await? {
                 return Err(HandsError::Capacity);
             }
-            let warming = self.create_warming().await?;
+            let warming = self.create_warming(allow_public_egress).await?;
             self.wait_until_ready(&warming).await?;
         }
         Err(HandsError::NotReady(
@@ -239,11 +271,12 @@ impl HandPool {
             .iter()
             .filter(|hand| {
                 hand.profile.is_none()
+                    && hand.allow_public_egress
                     && matches!(hand.state.as_str(), "creating" | "warming" | "ready")
             })
             .count();
         for _ in 0..self.config.pool_size.saturating_sub(pooled).min(room) {
-            if let Err(error) = self.create_warming().await {
+            if let Err(error) = self.create_warming(true).await {
                 warn!(%error, "failed to add a warming hand");
                 break;
             }
@@ -276,7 +309,13 @@ impl HandPool {
                     self.retire(hand, "creating").await?;
                 }
                 "ready" => {
-                    if self.infra.observe_hand(&hand.id).await == HandObservation::Gone {
+                    if !hand.allow_public_egress
+                        && hand.profile.is_none()
+                        && hand.updated_at < now - self.config.warming_timeout
+                    {
+                        warn!(hand_id = %hand.id, "deleting unclaimed offline ready hand");
+                        self.retire(hand, "ready").await?;
+                    } else if self.infra.observe_hand(&hand.id).await == HandObservation::Gone {
                         warn!(hand_id = %hand.id, "ready hand pod disappeared");
                         self.retire(hand, "ready").await?;
                     }
@@ -357,6 +396,7 @@ impl HandPool {
         &self,
         hand: HandBox,
         request: &LeaseRequest<'_>,
+        allow_public_egress: bool,
     ) -> HandsResult<ThreadHand> {
         if hand.state == "binding" {
             let stale = hand.updated_at < OffsetDateTime::now_utc() - self.config.bind_timeout;
@@ -367,9 +407,11 @@ impl HandPool {
             }
             return Ok(ThreadHand::Wait);
         }
-        // A hand bound to another principal (the thread's principal changed)
-        // is never rebound: retire it and acquire a fresh one.
-        if !hand.belongs_to(request.thread_key, request.principal) {
+        // A hand bound to another principal (or whose egress posture no longer
+        // matches) is never reused: retire it and acquire a fresh one.
+        if !hand.belongs_to(request.thread_key, request.principal)
+            || hand.allow_public_egress != allow_public_egress
+        {
             self.retire(&hand, "leased").await?;
             return Ok(ThreadHand::Free);
         }
@@ -419,7 +461,11 @@ impl HandPool {
     /// The thread's live hand, waiting (bounded) while another checkout binds
     /// it. `None` means the thread has no usable hand and the caller should
     /// acquire one.
-    async fn wait_for_thread(&self, request: &LeaseRequest<'_>) -> HandsResult<Option<HandLease>> {
+    async fn wait_for_thread(
+        &self,
+        request: &LeaseRequest<'_>,
+        allow_public_egress: bool,
+    ) -> HandsResult<Option<HandLease>> {
         let deadline = Instant::now() + self.config.cold_create_timeout;
         loop {
             let Some(hand) = self.store.find_thread_live(request.thread_key).await? else {
@@ -428,7 +474,10 @@ impl HandPool {
             if hand.profile.is_some() {
                 return Err(HandsError::ProfileMismatch);
             }
-            match self.reconcile_thread_hand(hand, request).await? {
+            match self
+                .reconcile_thread_hand(hand, request, allow_public_egress)
+                .await?
+            {
                 ThreadHand::Lease(lease) => return Ok(Some(*lease)),
                 ThreadHand::Free => return Ok(None),
                 ThreadHand::Wait => {}
@@ -442,22 +491,27 @@ impl HandPool {
         }
     }
 
-    async fn create_warming(&self) -> HandsResult<HandBox> {
+    async fn create_warming(&self, allow_public_egress: bool) -> HandsResult<HandBox> {
         let id = new_hand_id();
         // The row exists before the proxy, Secret, or pod. Everything without a
         // row is therefore an orphan, and a row that never learned its proxy
         // id finds the proxy by the hand's label when it is deleted.
-        let creating = self.store.insert_creating(&id).await?;
-        self.start_hand(creating, None).await
+        let creating = self.store.insert_creating(&id, allow_public_egress).await?;
+        self.start_hand(creating, None, allow_public_egress).await
     }
 
     async fn start_hand(
         &self,
         creating: HandBox,
         profile: Option<&crate::HandProfile>,
+        allow_public_egress: bool,
     ) -> HandsResult<HandBox> {
         let id = creating.id.clone();
-        let proxy_id = match self.infra.create_hand(&id, profile).await {
+        let proxy_id = match self
+            .infra
+            .create_hand(&id, profile, allow_public_egress)
+            .await
+        {
             Ok(proxy_id) => proxy_id,
             Err(error) => {
                 self.retire(&creating, "creating").await?;
@@ -716,6 +770,7 @@ mod tests {
             id: id.to_owned(),
             state: state.to_owned(),
             profile: None,
+            allow_public_egress: true,
             deadline: None,
             pod_ip: pod_ip.map(ToOwned::to_owned),
             iron_proxy_id: Some(format!("prx_{id}")),
@@ -753,6 +808,7 @@ mod tests {
         ) -> HandsResult<HandBox> {
             let mut row = hand(id, "creating", None);
             row.profile = claim.profile.clone();
+            row.allow_public_egress = claim.allow_public_egress;
             row.thread_key = Some(claim.thread_key.clone());
             row.principal = Some(claim.principal.clone());
             row.deadline = Some(
@@ -761,8 +817,9 @@ mod tests {
             self.hands().push(row.clone());
             Ok(row)
         }
-        async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
+        async fn insert_creating(&self, id: &str, allow_public_egress: bool) -> HandsResult<HandBox> {
             let mut hand = hand(id, "creating", None);
+            hand.allow_public_egress = allow_public_egress;
             hand.iron_proxy_id = None;
             self.hands().push(hand.clone());
             Ok(hand)
@@ -800,6 +857,7 @@ mod tests {
             let Some(hand) = hands.iter_mut().find(|hand| {
                 hand.state == "ready"
                     && hand.profile == claim.profile
+                    && hand.allow_public_egress == claim.allow_public_egress
                     && (hand.profile.is_none()
                         || hand.belongs_to(&claim.thread_key, &claim.principal))
             }) else {
@@ -892,6 +950,7 @@ mod tests {
     #[derive(Default)]
     struct FakeInfraState {
         proxies: Vec<String>,
+        created_egress: BTreeMap<String, bool>,
         delete_attempts: Vec<String>,
         deleted: Vec<String>,
         delete_failures: BTreeMap<String, usize>,
@@ -929,8 +988,11 @@ mod tests {
             &self,
             id: &str,
             _: Option<&crate::HandProfile>,
+            allow_public_egress: bool,
         ) -> HandsResult<String> {
-            self.state().proxies.push(id.to_owned());
+            let mut state = self.state();
+            state.proxies.push(id.to_owned());
+            state.created_egress.insert(id.to_owned(), allow_public_egress);
             Ok(format!("prx_{id}"))
         }
 
@@ -1409,7 +1471,7 @@ mod tests {
             pool.lease(request("thread:a", "prn_channel")).await,
             Err(HandsError::NotReady(_))
         ));
-        let warming = pool.pool.create_warming().await.expect("create warming");
+        let warming = pool.pool.create_warming(true).await.expect("create warming");
         pool.infra.observe(&warming.id, unknown());
         assert!(matches!(
             pool.pool.wait_until_ready(&warming).await,
@@ -1456,5 +1518,77 @@ mod tests {
             .await
             .expect("second release");
         assert!(second.is_none());
+    }
+
+    #[tokio::test]
+    async fn offline_request_never_claims_warm_online_hand_and_retires_online_on_switch() {
+        let pool = pool(FakeStore::with_ready(2), FakeInfra::default(), 10);
+        // 1. Offline checkout skips the 2 ready online warm-pool hands and provisions a cold offline hand.
+        let offline = pool
+            .pool
+            .lease_with_egress(request("thread:offline", "prn_offline"), false)
+            .await
+            .expect("offline lease");
+        assert!(
+            !offline.hand_id.starts_with("hnd_ready"),
+            "offline checkout must not claim online warm-pool hands"
+        );
+        assert_eq!(
+            pool.infra.state().created_egress.get(&offline.hand_id),
+            Some(&false)
+        );
+        // Subsequent checkout on the same offline thread reuses its offline hand.
+        let reused = pool
+            .pool
+            .lease_with_egress(request("thread:offline", "prn_offline"), false)
+            .await
+            .expect("reused offline lease");
+        assert_eq!(reused.hand_id, offline.hand_id);
+
+        // 2. Thread starts online, then switches to offline: old online hand is retired immediately.
+        let online = pool
+            .pool
+            .lease_with_egress(request("thread:flip", "prn_flip"), true)
+            .await
+            .expect("online lease");
+        assert!(online.hand_id.starts_with("hnd_ready"));
+        let switched = pool
+            .pool
+            .lease_with_egress(request("thread:flip", "prn_flip"), false)
+            .await
+            .expect("switched offline lease");
+        assert_ne!(switched.hand_id, online.hand_id);
+        assert_eq!(
+            pool.infra.state().created_egress.get(&switched.hand_id),
+            Some(&false)
+        );
+        assert!(
+            pool.infra_deleted().iter().any(|id| id == &online.hand_id),
+            "previous online hand must be retired when switching offline"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_principal_forces_profile_hand_offline() {
+        let pool = pool(FakeStore::default(), FakeInfra::default(), 10);
+        let profile = crate::profile::example();
+        assert_eq!(profile.allow_public_egress, None);
+        let err = pool
+            .pool
+            .lease_profile_with_egress(
+                request("thread:build", "prn_offline_build"),
+                "build",
+                &profile,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HandsError::Provisioning));
+        let created = pool.infra_created();
+        assert_eq!(created.len(), 1);
+        assert_eq!(
+            pool.infra.state().created_egress.get(&created[0]),
+            Some(&false)
+        );
     }
 }
