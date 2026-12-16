@@ -962,6 +962,27 @@ spec:
 {{- end }}
 {{- end }}
 {{- if ne .Values.hands.allowDirectPublicEgress false }}
+---
+# Direct public internet egress for hands that do not opt into offline isolation
+# via a profile with `allowPublicEgress: false` (`centaur.ai/hand-egress=offline`).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "centaur.fullname" . }}-hand-public-egress
+  labels:
+{{ include "centaur.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      centaur.ai/workload: hand
+    matchExpressions:
+      - key: centaur.ai/hand-egress
+        operator: NotIn
+        values:
+          - offline
+  policyTypes:
+    - Egress
+  egress:
     # Everything else is direct public egress without credentials.
     - to:
         - ipBlock:

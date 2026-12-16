@@ -22,6 +22,11 @@ pub struct HandProfile {
     pub max_seconds: i32,
     #[serde(default)]
     pub docker: Option<DockerSidecarProfile>,
+    /// Optional per-profile egress restriction: when `Some(false)`, the Hand
+    /// pod is labeled `centaur.ai/hand-egress=offline` so chart NetworkPolicies
+    /// deny direct public internet egress even when deployment hands allow it.
+    #[serde(default)]
+    pub allow_public_egress: Option<bool>,
 }
 
 pub type Profiles = BTreeMap<String, HandProfile>;
@@ -107,5 +112,20 @@ mod tests {
             "maxConcurrent":1,"maxStartsPerDay":2,"maxSeconds":3600}}"#,
         );
         assert!(bad_resources.is_err());
+    }
+
+    #[test]
+    fn parses_optional_allow_public_egress() {
+        let parsed = parse_profiles(
+            r#"{"offline":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"agents",
+            "resources":{"requests":{"cpu":"1","memory":"2Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "allowPublicEgress":false,"maxConcurrent":4,"maxStartsPerDay":20,"maxSeconds":3600},
+            "default":{"role":"runner","image":"registry.k8s.io/pause:3.10","workloadType":"agents",
+            "resources":{"requests":{"cpu":"1","memory":"2Gi"},"limits":{"cpu":"4","memory":"8Gi"}},
+            "maxConcurrent":4,"maxStartsPerDay":20,"maxSeconds":3600}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed["offline"].allow_public_egress, Some(false));
+        assert_eq!(parsed["default"].allow_public_egress, None);
     }
 }
