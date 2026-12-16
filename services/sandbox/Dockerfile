@@ -90,8 +90,8 @@ RUN useradd -m -s /bin/bash -u 1001 agent \
 ARG CLAUDE_CODE_VERSION=2.1.334
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
-ARG CODEX_VERSION=0.173.0
-ARG PI_CODING_AGENT_VERSION=1.7.0
+ARG CODEX_VERSION=0.177.4
+ARG PI_CODING_AGENT_VERSION=1.10.0
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
 ARG NUSHELL_VERSION=0.117.0
@@ -206,7 +206,8 @@ ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin
 ARG FOUNDRY_VERSION=v1.10.1
 ARG AMP_CLI_VERSION=0.0.1796227245-g2b8106
 ARG BUN_VERSION=bun-v1.4.5
-ARG OMP_VERSION=19.4.1
+ARG UV_VERSION=0.13.12
+ARG OMP_VERSION=19.6.1
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -224,7 +225,8 @@ RUN --mount=type=cache,target=/home/agent/.cargo/registry,uid=1001,gid=1001,shar
     CARGO_TARGET_DIR=/home/agent/.cache/kache-install-target \
     cargo install --git https://github.com/kunobi-ninja/kache --tag "${KACHE_VERSION}" --locked kache \
     && kache --version
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh \
+    && uv --version | grep -F "uv ${UV_VERSION} "
 RUN curl -fsSL https://bun.sh/install | bash -s "${BUN_VERSION}"
 # Optional and peer dependencies are OMP's local-model features (onnxruntime,
 # transformers, speech), off by default and about 600 MB. Omitting them also
@@ -265,11 +267,11 @@ RUN set -eux; \
     amp --version >/dev/null
 
 # ── agent-browser: download Chrome binary (runs as agent, deps already installed) ─
-# Pinned to Chrome for Testing Stable 159.0.8154.59, which includes the fix for CVE-2026-147913
-# (earlier pins covered CVE-2026-134401, CVE-2026-130963, CVE-2026-126846, CVE-2026-125350, and
-# CVE-2026-121030, -121035, -121071, -121189).
+# Pinned to Chrome for Testing Stable 159.0.8154.107, which includes the fix for CVE-2026-153100
+# (earlier pins covered CVE-2026-147913, CVE-2026-134401, CVE-2026-130963, CVE-2026-126846,
+# CVE-2026-125350, and CVE-2026-121030, -121035, -121071, -121189).
 # agent-browser discovers the browser at ~/.agent-browser/browsers/chrome-<version>.
-ARG CHROME_FOR_TESTING_VERSION=159.0.8154.59
+ARG CHROME_FOR_TESTING_VERSION=159.0.8154.107
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
       set -eux; \
       dest="$HOME/.agent-browser/browsers/chrome-${CHROME_FOR_TESTING_VERSION}"; \

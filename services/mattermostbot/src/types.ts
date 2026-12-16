@@ -145,10 +145,14 @@ export type ProactiveClassifier = (
   signal: AbortSignal,
 ) => Promise<ProactiveDecision>;
 
+export type ProactivityPolicy = "when_mentioned" | "always" | "single_player";
+
 export type MattermostbotProactivityOptions = {
   classifier: ProactiveClassifier;
   /** Quiet period an idle thread waits before classifying. */
   debounceMs?: number;
+  /** Controls which threads are eligible for proactive replies. Defaults to "always". */
+  policy?: ProactivityPolicy;
   /** Rules that remove the need for a mention. */
   rules?: ProactivityRules;
   /** Deadline for one classifier decision; defaults to 2 seconds. */

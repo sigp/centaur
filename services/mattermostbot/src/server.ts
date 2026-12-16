@@ -213,11 +213,35 @@ function proactivityClassifierBackend(): string {
   return stringEnv("MATTERMOSTBOT_PROACTIVITY_CLASSIFIER", "openai").toLowerCase();
 }
 
+function parseProactivityPolicy():
+  | "when_mentioned"
+  | "always"
+  | "single_player" {
+  const raw = optionalEnv("MATTERMOSTBOT_PROACTIVITY_POLICY")?.toLowerCase();
+  if (raw) {
+    if (
+      raw === "when_mentioned" ||
+      raw === "always" ||
+      raw === "single_player"
+    ) {
+      return raw;
+    }
+    throw new Error(
+      `MATTERMOSTBOT_PROACTIVITY_POLICY must be "when_mentioned", "always", or "single_player" (got "${raw}")`,
+    );
+  }
+  return booleanEnv("MATTERMOSTBOT_PROACTIVITY_ENABLED", false)
+    ? "always"
+    : "when_mentioned";
+}
+
 function createProactivityOptions(): MattermostbotOptions["proactivity"] {
-  if (!booleanEnv("MATTERMOSTBOT_PROACTIVITY_ENABLED", false)) return undefined;
+  const policy = parseProactivityPolicy();
+  if (policy === "when_mentioned") return undefined;
   return {
     classifier: createProactiveClassifier(proactivityClassifierBackend()),
     debounceMs: optionalNumberEnv("MATTERMOSTBOT_PROACTIVITY_DEBOUNCE_MS"),
+    policy,
     rules: proactivityRules(),
     timeoutMs: optionalNumberEnv("MATTERMOSTBOT_PROACTIVITY_TIMEOUT_MS"),
   };

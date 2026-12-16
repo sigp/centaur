@@ -218,6 +218,8 @@ describe("Mattermost chat controls", () => {
     });
 
     expect(modelDisplayName("neon")).toBe("Gemini 4 Neon");
+    expect(modelDisplayName("hydrogen")).toBe("Gemini 4 Hydrogen");
+    expect(modelDisplayName("gemini-4-hydrogen")).toBe("Gemini 4 Hydrogen");
     expect(modelDisplayName("gemini-4-carbon")).toBe("Gemini 4 Carbon");
   });
 });

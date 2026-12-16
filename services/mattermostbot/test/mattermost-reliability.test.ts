@@ -332,6 +332,9 @@ function startHarness(): Harness {
       if (url.pathname === "/api/v4/users/user-1") {
         return Response.json({ id: "user-1", username: "alice", is_bot: false });
       }
+      if (url.pathname === "/api/v4/users/user-2") {
+        return Response.json({ id: "user-2", username: "bob", is_bot: false });
+      }
       if (url.pathname === `/api/v4/channels/${CHANNEL_ID}`) {
         return Response.json({
           id: CHANNEL_ID,
@@ -518,6 +521,7 @@ function fakeProactivity(
   h: Harness,
   options: {
     debounceMs?: number;
+    policy?: "when_mentioned" | "always" | "single_player";
     rules?: {
       default?: Array<{ name: string; when: string; context?: string }>;
       channels?: Record<
@@ -534,6 +538,7 @@ function fakeProactivity(
       model: "test-proactivity-model",
     }),
     debounceMs: options.debounceMs,
+    policy: options.policy,
     rules: options.rules,
     timeoutMs: 100,
   };
@@ -1696,6 +1701,106 @@ describe("Mattermost proactive replies", () => {
     h.decisionResponses.push(respondDecision());
     h.sendPosted(makePost("after-resume", "continue now", ROOT_ID));
     await waitFor(() => h.executes.length === 3);
+  });
+
+  it("single_player replies proactively in single-user threads and skips once a second human joins", async () => {
+    harness = startHarness();
+    const h = harness;
+    const state = createMemoryState();
+    await startBotAndConnect({
+      proactivity: fakeProactivity(h, { policy: "single_player" }),
+      state,
+    });
+
+    h.sendPosted(makePost(ROOT_ID, "@centaur start a single-player thread"));
+    await waitFor(() => h.executes.length === 1);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+
+    // Same human follows up without mentioning -> proactive reply succeeds.
+    h.decisionResponses.push(respondDecision());
+    h.sendPosted(makePost("sp-followup", "can you also check logs?", ROOT_ID));
+    await waitFor(() => h.executes.length === 2);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+    expect(h.decisionRequests).toHaveLength(1);
+
+    // Second human joins the thread without mentioning -> skipped as multiplayer.
+    h.sendPosted({
+      ...makePost("sp-second-human", "hey jumping in here too", ROOT_ID),
+      user_id: "user-2",
+    });
+    await sleep(60);
+    expect(h.decisionRequests).toHaveLength(1);
+    expect(h.executes).toHaveLength(2);
+
+    // First human follows up unmentioned -> still skipped because thread is now multiplayer.
+    h.sendPosted(makePost("sp-after-second", "what do you think?", ROOT_ID));
+    await sleep(60);
+    expect(h.decisionRequests).toHaveLength(1);
+    expect(h.executes).toHaveLength(2);
+
+    // Explicit @centaur mention still works in a multiplayer thread.
+    h.sendPosted({
+      ...makePost("sp-explicit-mention", "@centaur please summarize", ROOT_ID),
+      user_id: "user-2",
+    });
+    await waitFor(() => h.executes.length === 3);
+  });
+
+  it("single_player skips proactive replies when another human authored an earlier post in the thread", async () => {
+    harness = startHarness();
+    const h = harness;
+    const state = createMemoryState();
+    await startBotAndConnect({
+      proactivity: fakeProactivity(h, { policy: "single_player" }),
+      state,
+    });
+
+    // Another human starts the thread before Centaur is ever mentioned.
+    h.sendPosted({
+      ...makePost(ROOT_ID, "anyone seen this latency spike?"),
+      user_id: "user-2",
+    });
+    await sleep(30);
+
+    // user-1 mentions Centaur in the thread.
+    h.sendPosted(makePost("sp-hist-mention", "@centaur take a look", ROOT_ID));
+    await waitFor(() => h.executes.length === 1);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+
+    // user-1 follows up unmentioned -> skipped because thread history has user-2.
+    h.sendPosted(makePost("sp-hist-followup", "any findings yet?", ROOT_ID));
+    await sleep(60);
+    expect(h.decisionRequests).toHaveLength(0);
+    expect(h.executes).toHaveLength(1);
+  });
+
+  it("single_player drops an accepted proactive reply if a second human posts mid-classification", async () => {
+    harness = startHarness();
+    const h = harness;
+    const state = createMemoryState();
+    await startBotAndConnect({
+      proactivity: fakeProactivity(h, { policy: "single_player" }),
+      state,
+    });
+
+    h.sendPosted(makePost(ROOT_ID, "@centaur start"));
+    await waitFor(() => h.executes.length === 1);
+    await waitFor(async () => (await threadState(state))?.activeExecution === false);
+
+    h.decisionHold = newGate();
+    h.decisionResponses.push(respondDecision());
+    h.sendPosted(makePost("sp-inflight", "keep going", ROOT_ID));
+    await waitFor(() => h.decisionRequests.length === 1);
+
+    // Second human joins while classifier is still running.
+    h.sendPosted({
+      ...makePost("sp-join-mid", "wait let me check first", ROOT_ID),
+      user_id: "user-2",
+    });
+    await sleep(30);
+    h.decisionHold.release();
+    await sleep(60);
+    expect(h.executes).toHaveLength(1);
   });
 
   it("ignores @all/@channel/@here broadcast mentions without replying or calling api-rs", async () => {

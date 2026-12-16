@@ -9,7 +9,8 @@ use centaur_api_server::{
     spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{
-    BotBrainConfig, HandReleaser, PromptSkill, SessionRuntime, SystemPromptSource,
+    BotBrainConfig, HandReleaser, ModelRoute, ModelRoutingConfig, PromptSkill, SessionRuntime,
+    SystemPromptSource,
 };
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
@@ -288,6 +289,31 @@ impl SystemPromptSource for BrainSystemPromptSource {
             })
             .map_err(|error| error.to_string())
     }
+
+    async fn model_routing(&self) -> Result<Option<ModelRoutingConfig>, String> {
+        let Some(pool) = &self.console_db else {
+            return Ok(None);
+        };
+        centaur_console_db::areas::admin::model_routing(pool)
+            .await
+            .map(|routing| {
+                routing.map(|config| ModelRoutingConfig {
+                    enabled: config.enabled,
+                    classifier_model: config.classifier_model,
+                    routes: config
+                        .routes
+                        .into_iter()
+                        .map(|route| ModelRoute {
+                            name: route.name,
+                            description: route.description,
+                            model: route.model,
+                            thinking_level: route.thinking_level,
+                        })
+                        .collect(),
+                })
+            })
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Resolves named Console Slack bots (`bot_...` OID or slug) to decrypted
@@ -371,7 +397,8 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
                 .into_source(),
             )
             .with_session_principal_admission(args.session_principal_admission())
-            .with_openai_session_title_generator_from_env();
+            .with_openai_session_title_generator_from_env()
+            .with_openai_model_router_from_env();
     runtime = runtime.with_personas(args.persona_registry()?);
     if centaur_api_server::mcp_enabled() {
         let image = args.codemode_image();

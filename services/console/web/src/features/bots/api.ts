@@ -27,6 +27,7 @@ export const BOT_MODELS = [
   { value: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
   { value: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
   { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+  { value: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
 ] as const;
 
 export interface BotRoleRef {
