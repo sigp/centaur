@@ -64,6 +64,17 @@ pub const TOOL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Time after a long request for the connector to finish its call.
 const REQUEST_GRACE: Duration = Duration::from_secs(10);
+/// Per-attempt TCP connect timeout when calling a Hand pod directly.
+const HAND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Backoffs between retries when a freshly provisioned Hand fails to accept a
+/// TCP connection (e.g. while cross-node CNI routes converge after kubelet
+/// marks the pod ready). Safe for every HTTP method because the failure happens
+/// before any request bytes reach the Hand.
+const HAND_CONNECT_BACKOFFS: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
 /// Heap per realm: the cell, and each connector call while it runs.
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 pub const STACK_LIMIT: usize = 1024 * 1024;
@@ -248,6 +259,7 @@ pub struct Engine {
     /// Direct in-cluster client for hand tool calls; never routed through the
     /// egress iron-proxy because each hand pod has its own sidecar.
     hand_http: reqwest::Client,
+    hand_connect_backoffs: &'static [Duration],
     context_file: Option<PathBuf>,
     /// Console permissions, used only when the context file is absent (`serve`
     /// in a Code Mode sandbox).
@@ -292,7 +304,7 @@ impl Engine {
         let hand_http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(HAND_CONNECT_TIMEOUT)
             .build()?;
         Ok(Self {
             roots,
@@ -300,6 +312,7 @@ impl Engine {
             http: builder.build()?,
             ws_http: ws_builder.build()?,
             hand_http,
+            hand_connect_backoffs: HAND_CONNECT_BACKOFFS,
             context_file,
             console: None,
             files: files_dir.map(Files::new).transpose()?,
@@ -375,6 +388,12 @@ impl Engine {
         self
     }
 
+    #[cfg(test)]
+    fn with_hand_connect_backoffs(mut self, backoffs: &'static [Duration]) -> Self {
+        self.hand_connect_backoffs = backoffs;
+        self
+    }
+
     /// The active catalog. A cell takes one snapshot when it starts.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.catalog.read().expect("catalog lock").clone()
@@ -409,6 +428,7 @@ impl Engine {
             http: egress.http,
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
+            hand_connect_backoffs: self.hand_connect_backoffs,
             hand: request.hand.clone(),
             files: request.files.clone().or_else(|| self.files.clone()),
             upstream_token: request.upstream_token.clone(),
@@ -807,6 +827,7 @@ struct Cell {
     http: reqwest::Client,
     ws_http: reqwest::Client,
     hand_http: reqwest::Client,
+    hand_connect_backoffs: &'static [Duration],
     hand: Option<HandTarget>,
     files: Option<Files>,
     upstream_token: Option<String>,
@@ -1254,21 +1275,29 @@ impl Cell {
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
         let url = format!("{}/tools/{function}", hand.url.trim_end_matches('/'));
         let call = async {
-            let mut req = self
-                .hand_http
-                .post(&url)
-                .bearer_auth(&hand.token)
-                .header("content-type", "application/json");
-            if let Some(token) = self.hand_upstream_token.as_deref() {
-                req = req.header("x-centaur-turn-token", token);
-            }
-            if let Some(thread_key) = self.thread_key.as_deref() {
-                req = req.header("x-centaur-thread", thread_key);
-            }
-            let mut response = req.body(args).send().await.map_err(|error| {
-                let message = transport(error);
-                self.record_request(id, "POST", &url, started, Err(&message));
-                ExecError::new(format!("{label}: {message}"))
+            let mut response = send_hand_request(self.hand_connect_backoffs, deadline, || {
+                let mut req = self
+                    .hand_http
+                    .post(&url)
+                    .bearer_auth(&hand.token)
+                    .header("content-type", "application/json");
+                if let Some(token) = self.hand_upstream_token.as_deref() {
+                    req = req.header("x-centaur-turn-token", token);
+                }
+                if let Some(thread_key) = self.thread_key.as_deref() {
+                    req = req.header("x-centaur-thread", thread_key);
+                }
+                let body = args.clone();
+                async move { Ok(req.body(body).send().await) }
+            })
+            .await
+            .map_err(|error| match error {
+                HandSendError::Prep(error) => error,
+                HandSendError::Transport(error) => {
+                    let message = transport(error);
+                    self.record_request(id, "POST", &url, started, Err(&message));
+                    ExecError::new(format!("{label}: {message}"))
+                }
             })?;
             let status = response.status();
             self.record_request(id, "POST", &url, started, Ok(status.as_u16()));
@@ -1333,17 +1362,22 @@ impl Cell {
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
         let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
         let call = async {
-            let response = self
-                .hand_http
-                .get(request_url)
-                .bearer_auth(&hand.token)
-                .send()
-                .await
-                .map_err(|error| {
+            let response = send_hand_request(self.hand_connect_backoffs, deadline, || {
+                let req = self
+                    .hand_http
+                    .get(request_url.clone())
+                    .bearer_auth(&hand.token);
+                async move { Ok(req.send().await) }
+            })
+            .await
+            .map_err(|error| match error {
+                HandSendError::Prep(error) => error,
+                HandSendError::Transport(error) => {
                     let message = transport(error);
                     self.record_request(id, "GET", &url, started, Err(&message));
                     ExecError::new(format!("{LABEL}: {message}"))
-                })?;
+                }
+            })?;
             let status = response.status();
             self.record_request(id, "GET", &url, started, Ok(status.as_u16()));
             let out = match download(&files, &args.path, response).await {
@@ -1406,25 +1440,35 @@ impl Cell {
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
         let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
         let call = async {
-            let (len, body) = self
-                .request_body(id, Some(vec![BodyPart::File(args.path)]))
-                .await
-                .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
-                .expect("file body part produces a body");
-            let mut response = self
-                .hand_http
-                .put(request_url)
-                .bearer_auth(&hand.token)
-                .header("content-type", "application/octet-stream")
-                .header("content-length", len)
-                .body(body)
-                .send()
-                .await
-                .map_err(|error| {
+            let mut response = send_hand_request(self.hand_connect_backoffs, deadline, || {
+                let path = args.path.clone();
+                let request_url = request_url.clone();
+                async move {
+                    let (len, body) = self
+                        .request_body(id, Some(vec![BodyPart::File(path)]))
+                        .await
+                        .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
+                        .expect("file body part produces a body");
+                    Ok(self
+                        .hand_http
+                        .put(request_url)
+                        .bearer_auth(&hand.token)
+                        .header("content-type", "application/octet-stream")
+                        .header("content-length", len)
+                        .body(body)
+                        .send()
+                        .await)
+                }
+            })
+            .await
+            .map_err(|error| match error {
+                HandSendError::Prep(error) => error,
+                HandSendError::Transport(error) => {
                     let message = transport(error);
                     self.record_request(id, "PUT", &url, started, Err(&message));
                     ExecError::new(format!("{LABEL}: {message}"))
-                })?;
+                }
+            })?;
             let status = response.status();
             self.record_request(id, "PUT", &url, started, Ok(status.as_u16()));
             let body = body_within(&mut response, MAX_RESULT_BYTES)
@@ -1478,6 +1522,54 @@ impl Cell {
 struct HandFileArgs {
     hand_path: String,
     path: String,
+}
+
+/// Returns true when a Hand request failed during TCP connect before any
+/// request bytes reached the Hand. `hand_http` sets `connect_timeout` with no
+/// whole-request timeout, so `is_timeout()` on it only fires during connect.
+fn is_retryable_hand_connect_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_timeout()
+}
+
+/// Retry transient TCP connect failures against a Hand up to `backoffs.len()`
+/// times while time remains before `deadline`.
+async fn send_hand_request<F, Fut>(
+    backoffs: &[Duration],
+    deadline: Instant,
+    mut make_request: F,
+) -> std::result::Result<reqwest::Response, HandSendError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<
+        Output = std::result::Result<
+            std::result::Result<reqwest::Response, reqwest::Error>,
+            ExecError,
+        >,
+    >,
+{
+    let mut retry = 0;
+    loop {
+        match make_request().await.map_err(HandSendError::Prep)? {
+            Ok(response) => return Ok(response),
+            Err(error)
+                if retry < backoffs.len()
+                    && is_retryable_hand_connect_error(&error)
+                    && Instant::now() < deadline =>
+            {
+                let delay = backoffs[retry].min(deadline.saturating_duration_since(Instant::now()));
+                retry += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(error) => return Err(HandSendError::Transport(error)),
+        }
+    }
+}
+
+enum HandSendError {
+    Prep(ExecError),
+    Transport(reqwest::Error),
 }
 
 fn hand_file_url(
@@ -3380,6 +3472,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
+            hand_connect_backoffs: HAND_CONNECT_BACKOFFS,
             hand: None,
             files: None,
             upstream_token: None,
@@ -3528,6 +3621,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
+            hand_connect_backoffs: HAND_CONNECT_BACKOFFS,
             hand: None,
             files: None,
             upstream_token: None,
@@ -3936,6 +4030,122 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             .await
             .expect("hand server handler dropped on cell cancellation");
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hand_call_retries_transient_connect_failure_and_does_not_retry_http_500() {
+        use axum::{Json as AxumJson, Router, http::StatusCode, routing::post};
+        use std::sync::atomic::AtomicUsize;
+
+        static FAST_BACKOFFS: &[Duration] = &[
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            Duration::from_millis(150),
+        ];
+
+        // Reserve an ephemeral port, then drop it so the first connect fails
+        // with ECONNREFUSED until the delayed server binds it.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            let app = Router::new().route(
+                "/tools/{name}",
+                post(move || {
+                    let hits = Arc::clone(&hits_srv);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            (
+                                StatusCode::OK,
+                                AxumJson(serde_json::json!({"success": true, "output": "ok"})),
+                            )
+                        } else {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                AxumJson(serde_json::json!({"error": "boom"})),
+                            )
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, engine) = engine();
+        let engine = engine.with_hand_connect_backoffs(FAST_BACKOFFS);
+        let hand = HandTarget {
+            artifacts: None,
+            url: format!("http://{addr}"),
+            token: "tok".to_owned(),
+        };
+
+        // First call succeeds after retrying the initial connect refusal.
+        let ok = engine
+            .exec(ExecRequest {
+                code: "return await tools.hand.exec_command({ cmd: 'echo ok' });".to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: Some(hand.clone()),
+                files: None,
+                upstream_token: None,
+                hand_upstream_token: None,
+                thread_key: None,
+                as_of: None,
+            })
+            .await;
+        assert!(ok.ok, "{ok:?}");
+        assert_eq!(ok.result.unwrap()["output"], "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second call returns HTTP 500 and must NOT be retried (only 1 hit).
+        let err = engine
+            .exec(ExecRequest {
+                code: "return await tools.hand.exec_command({ cmd: 'echo fail' });".to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: Some(hand),
+                files: None,
+                upstream_token: None,
+                hand_upstream_token: None,
+                thread_key: None,
+                as_of: None,
+            })
+            .await;
+        assert!(!err.ok);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hand_connect_timeout_error_is_retryable() {
+        // 192.0.2.1 (TEST-NET-1) drops SYN or fails connect quickly; a short
+        // connect_timeout exercises reqwest's connect-timeout error path.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let err = client
+            .post("http://192.0.2.1:7070/tools/exec_command")
+            .send()
+            .await
+            .expect_err("connecting to TEST-NET-1 should fail");
+        assert!(
+            is_retryable_hand_connect_error(&err),
+            "expected connect error to be retryable: {err:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
