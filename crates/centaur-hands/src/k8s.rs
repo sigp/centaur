@@ -34,6 +34,8 @@ use crate::{
 const HAND_LABEL: &str = "centaur.ai/workload";
 const HAND_LABEL_VALUE: &str = "hand";
 const HAND_ID_LABEL: &str = "centaur.ai/hand-id";
+const HAND_EGRESS_LABEL: &str = "centaur.ai/hand-egress";
+const HAND_EGRESS_OFFLINE: &str = "offline";
 const MANAGED_BY_LABEL: &str = "centaur.ai/managed-by";
 const MANAGED_BY_VALUE: &str = "api-rs";
 
@@ -892,6 +894,12 @@ fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()>
             .push(empty_dir_volume("docker-graph"));
         spec.containers.push(dind_container(docker));
     }
+    if profile.allow_public_egress == Some(false) {
+        pod.metadata
+            .labels
+            .get_or_insert_default()
+            .insert(HAND_EGRESS_LABEL.into(), HAND_EGRESS_OFFLINE.into());
+    }
     // Kubelet backstop if the control plane goes away.
     spec.active_deadline_seconds = Some(i64::from(profile.max_seconds));
     pod.metadata
@@ -1099,6 +1107,13 @@ mod tests {
         assert_eq!(spec.containers.len(), 2);
         assert_eq!(spec.containers[0].image.as_ref(), Some(&profile.image));
         assert!(spec.containers[0].resources.is_some());
+        assert_eq!(
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(HAND_EGRESS_LABEL)),
+            None
+        );
         assert!(spec.containers[1].resources.is_none());
         assert_eq!(
             pod.metadata.annotations.unwrap()[SAFE_TO_EVICT_ANNOTATION],
@@ -1164,6 +1179,26 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|v| v.name == "docker-graph")
+        );
+    }
+
+    #[test]
+    fn offline_profile_labels_pod_for_egress_isolation() {
+        let mut pod: Pod = serde_json::from_value(serde_json::json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"profile-offline"},
+            "spec":{"restartPolicy":"Never","automountServiceAccountToken":false,
+            "containers":[{"name":"hand","image":"base"},{"name":"iron-proxy","image":"registry.k8s.io/pause:3.10"}]}
+        })).unwrap();
+        let mut profile = crate::profile::example();
+        profile.allow_public_egress = Some(false);
+        apply_profile(&mut pod, &profile).unwrap();
+        assert_eq!(
+            pod.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(HAND_EGRESS_LABEL))
+                .map(String::as_str),
+            Some(HAND_EGRESS_OFFLINE)
         );
     }
 
