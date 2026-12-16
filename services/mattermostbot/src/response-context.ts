@@ -5,6 +5,7 @@ const HARNESS_DISPLAY_NAMES: Record<string, string> = {
   amp: "Amp",
   claudecode: "Claude Code",
   codex: "Codex",
+  hermes: "Hermes",
   nanocode: "Nanocode",
   pi: "Pi",
   omp: "OMP",
@@ -58,6 +59,18 @@ const PI_REASONING_EFFORTS = new Set([
   "xhigh",
   "max",
 ]);
+const ALL_REASONING_EFFORTS = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+const LOW_MED_HIGH_REASONING_EFFORTS = new Set(["low", "medium", "high"]);
+const KIMI_REASONING_EFFORTS = new Set(["low", "high"]);
 const NO_REASONING_EFFORTS: ReadonlySet<string> = new Set();
 const CLAUDE_NO_XHIGH_REASONING_EFFORTS = new Set([
   "low",
@@ -90,11 +103,24 @@ const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
   "gpt-5.6-sol": GPT_5_6_REASONING_EFFORTS,
   "gpt-5.6-terra": GPT_5_6_REASONING_EFFORTS,
   "gpt-6-astra": GPT_6_ULTRA_REASONING_EFFORTS,
+  "gpt-6.2-astra": GPT_6_ULTRA_REASONING_EFFORTS,
   "gpt-6.3-astra": GPT_6_ULTRA_REASONING_EFFORTS,
   "gpt-6-sol": GPT_5_6_REASONING_EFFORTS,
   "gpt-6.1-sol": GPT_6_ULTRA_REASONING_EFFORTS,
+  "gpt-6.2-sol": GPT_6_ULTRA_REASONING_EFFORTS,
   "gpt-6.1-terra": GPT_6_ULTRA_REASONING_EFFORTS,
   "gpt-6-luna": GPT_5_6_REASONING_EFFORTS,
+  astra: GPT_6_ULTRA_REASONING_EFFORTS,
+  sol: GPT_6_ULTRA_REASONING_EFFORTS,
+  terra: ALL_REASONING_EFFORTS,
+  luna: GPT_5_6_REASONING_EFFORTS,
+  "kimi-k3": KIMI_REASONING_EFFORTS,
+  "glm-5.3": LOW_MED_HIGH_REASONING_EFFORTS,
+  "@cf/zai-org/glm-5.3": LOW_MED_HIGH_REASONING_EFFORTS,
+  "glm-5p3": LOW_MED_HIGH_REASONING_EFFORTS,
+  "glm-5p3-flash": LOW_MED_HIGH_REASONING_EFFORTS,
+  "mimo-v2.6-pro": LOW_MED_HIGH_REASONING_EFFORTS,
+  "gpt-daybreak-blue-latest": GPT_6_ULTRA_REASONING_EFFORTS,
 };
 
 const CODEX_CONFIG = codexConfig as {
@@ -166,7 +192,7 @@ export function effectiveReasoningForHarness(
   configured?: Record<string, string>,
 ): string | undefined {
   const key = harnessType?.trim().toLowerCase();
-  if (key === "claudecode" || key === "pi" || key === "omp") {
+  if (key === "claudecode" || key === "pi" || key === "omp" || key === "hermes") {
     return requested?.trim().toLowerCase() || undefined;
   }
   if (key !== "codex" && key !== "nanocode") return undefined;
@@ -183,19 +209,27 @@ export function reasoningForModel(
   const harness = harnessType?.trim().toLowerCase();
   const selectedModel = model?.trim().toLowerCase();
   const effort = reasoning?.trim().toLowerCase();
-  if (harness === "claudecode" || (harness === "nanocode" && selectedModel?.startsWith("claude-"))) {
+  if (!effort) return undefined;
+  // Nanocode (centaur-brain) supports OpenAI, Claude, Gemini, and custom AI
+  // Gateway models and normalizes requested efforts against each model's
+  // authoritative capabilities, returning the effective level in the execute
+  // response. Pass through any valid effort rather than filtering against a
+  // static client list.
+  if (harness === "nanocode" || harness === "hermes") {
+    return ALL_REASONING_EFFORTS.has(effort) ? effort : undefined;
+  }
+  if (harness === "claudecode") {
     const supported =
       Object.entries(CLAUDE_REASONING_EFFORTS_BY_MODEL).find(
         ([modelId]) =>
           selectedModel === modelId || selectedModel?.startsWith(`${modelId}-20`),
       )?.[1] ?? CLAUDE_CODE_REASONING_EFFORTS;
-    return effort && supported.has(effort) ? effort : undefined;
+    return supported.has(effort) ? effort : undefined;
   }
   if (harness === "pi" || harness === "omp") {
-    return effort && PI_REASONING_EFFORTS.has(effort) ? effort : undefined;
+    return PI_REASONING_EFFORTS.has(effort) ? effort : undefined;
   }
-  if (!selectedModel || !effort) return undefined;
-  if (harness !== "codex" && harness !== "nanocode") return undefined;
+  if (!selectedModel || harness !== "codex") return undefined;
   if (selectedModel === "gpt-5.6") {
     return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined;
   }
@@ -203,7 +237,7 @@ export function reasoningForModel(
     ([modelId]) =>
       selectedModel === modelId || selectedModel.startsWith(`${modelId}-20`),
   )?.[1];
-  return supported?.has(effort) ? effort : undefined;
+  return (supported ?? ALL_REASONING_EFFORTS).has(effort) ? effort : undefined;
 }
 
 const CLAUDE_MODEL_ID =
@@ -211,9 +245,16 @@ const CLAUDE_MODEL_ID =
 const GPT_MODEL_ID =
   /^gpt-(\d+(?:\.\d+)?)((?:-[a-z]+)*)(?:-\d{4}-\d{2}-\d{2})?$/;
 const GPT_CODENAMES = new Set(["sol", "luna", "terra", "astra"]);
+const GEMINI_MODEL_ID = /^gemini-(\d+(?:\.\d+)?)((?:-[a-z]+)*)$/;
 
 export function modelDisplayName(model: string): string {
   const id = model.toLowerCase();
+  if (id === "neon") return "Gemini 4 Neon";
+  const gemini = GEMINI_MODEL_ID.exec(id);
+  if (gemini) {
+    const [, version = "", variant = ""] = gemini;
+    return ["Gemini", version, titleCase(variant)].filter(Boolean).join(" ");
+  }
   const gpt = GPT_MODEL_ID.exec(id);
   if (gpt) {
     const [, version = "", variant = ""] = gpt;

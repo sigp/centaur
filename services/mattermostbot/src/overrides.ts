@@ -310,7 +310,9 @@ export function validateStrategyOverrides(
     if (!STRATEGY_REASONING_EFFORTS.has(normalized)) return {};
     reasoning =
       harnessType === undefined ||
+      harnessType === "claudecode" ||
       harnessType === "codex" ||
+      harnessType === "hermes" ||
       harnessType === "nanocode" ||
       harnessType === "pi" ||
       harnessType === "omp"

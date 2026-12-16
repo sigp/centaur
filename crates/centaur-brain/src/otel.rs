@@ -193,6 +193,7 @@ impl ThreadTracer {
 
     /// Starts the turn span on `running` (no-op if the same turn is already
     /// active, e.g. on resume; replaces any stale prior turn).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_turn(
         &self,
         request_id: &str,
@@ -200,6 +201,7 @@ impl ThreadTracer {
         traceparent: Option<&str>,
         input: Option<&str>,
         model: Option<&str>,
+        thinking: Option<&str>,
         turn_metadata: Option<&serde_json::Map<String, Value>>,
     ) {
         let at = wall_time(created_at_ms);
@@ -222,13 +224,17 @@ impl ThreadTracer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.default_model);
+        let resolved_thinking = thinking
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.thinking);
         let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "DEFAULT"),
             KeyValue::new("centaur.harness", "nanocode"),
             KeyValue::new("centaur.turn_id", request_id.to_owned()),
             KeyValue::new("centaur.model", resolved_model.to_owned()),
-            KeyValue::new("centaur.thinking", self.thinking.clone()),
+            KeyValue::new("centaur.thinking", resolved_thinking.to_owned()),
         ]);
         if let Some(meta) = turn_metadata {
             for (key, value) in meta {
@@ -706,6 +712,7 @@ mod tests {
             Some("check status"),
             None,
             None,
+            None,
         );
         let turn_tp = tracer
             .traceparent("req_1")
@@ -875,6 +882,7 @@ mod tests {
             None,
             Some("hello brain"),
             None,
+            Some("high"),
             None,
         );
         tracer.observe_event(
@@ -923,6 +931,7 @@ mod tests {
             .find(|s| s.name == "centaur.brain.turn")
             .expect("turn span");
         assert!(matches!(turn.status, Status::Error { .. }));
+        assert_eq!(attr(turn, "centaur.thinking").as_deref(), Some("high"));
         assert_eq!(attr(turn, "input.value").as_deref(), Some("hello brain"));
         assert!(
             attr(turn, "lmnr.span.input")
@@ -954,6 +963,7 @@ mod tests {
             1_700_000_000_000,
             None,
             Some("secret prompt"),
+            None,
             None,
             None,
         );
