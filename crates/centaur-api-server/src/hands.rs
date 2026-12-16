@@ -63,6 +63,14 @@ pub struct HandsRuntime {
 const MAX_JOB_TAIL_BODY_BYTES: u64 = 220_000;
 const MAX_JOB_TAIL_OUTPUT_BYTES: usize = 32_768;
 
+/// Principal-level Hand egress policy stored in Console `principals.labels`.
+/// Any principal with `{"hand_egress": "offline"}` receives only offline Hand pods
+/// (`centaur.ai/hand-egress=offline`), regardless of whether it requests a named
+/// profile or a default Hand.
+fn principal_labels_allow_public_egress(labels: &Value) -> bool {
+    labels.get("hand_egress").and_then(Value::as_str) != Some("offline")
+}
+
 fn build_tail_http() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -141,21 +149,48 @@ impl HandsRuntime {
         Ok(spec)
     }
 
+    async fn principal_allows_public_egress(
+        &self,
+        state: &AppState,
+        principal: &str,
+    ) -> Result<bool, ApiError> {
+        use centaur_console_db::areas::principals::{PrincipalError, find_principal_by_oid};
+        let Ok(db) = state.console_db() else {
+            return Ok(true);
+        };
+        match find_principal_by_oid(&db, principal).await {
+            Ok(view) => Ok(principal_labels_allow_public_egress(&view.row.labels)),
+            Err(PrincipalError::NotFound(_)) => Ok(true),
+            Err(error) => Err(ApiError::Internal(format!(
+                "failed to check principal hand egress policy: {error:?}"
+            ))),
+        }
+    }
+
     async fn checkout(
         &self,
         state: &AppState,
         req: LeaseRequest<'_>,
         requested: Option<String>,
     ) -> Result<HandLease, ApiError> {
+        let allow_public_egress = self
+            .principal_allows_public_egress(state, req.principal)
+            .await?;
         let name = match requested {
             Some(name) => Some(name),
             None => self.pool.thread_profile(req.thread_key).await?,
         };
         if let Some(name) = name {
             let profile = self.authorize_profile(state, &name, req.principal).await?;
-            Ok(self.pool.lease_profile(req, &name, profile).await?)
+            Ok(self
+                .pool
+                .lease_profile_with_egress(req, &name, profile, allow_public_egress)
+                .await?)
         } else {
-            Ok(self.pool.lease(req).await?)
+            Ok(self
+                .pool
+                .lease_with_egress(req, allow_public_egress)
+                .await?)
         }
     }
 
@@ -1327,5 +1362,17 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[test]
+    fn principal_hand_egress_label_opt_out() {
+        assert!(principal_labels_allow_public_egress(&json!({})));
+        assert!(principal_labels_allow_public_egress(
+            &json!({ "hand_egress": "online" })
+        ));
+        assert!(!principal_labels_allow_public_egress(
+            &json!({ "hand_egress": "offline" })
+        ));
+        assert!(principal_labels_allow_public_egress(&Value::Null));
     }
 }

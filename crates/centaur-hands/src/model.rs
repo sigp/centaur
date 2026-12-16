@@ -10,6 +10,7 @@ pub struct HandBox {
     pub id: String,
     pub state: String,
     pub profile: Option<String>,
+    pub allow_public_egress: bool,
     pub deadline: Option<OffsetDateTime>,
     pub pod_ip: Option<String>,
     pub iron_proxy_id: Option<String>,
@@ -45,6 +46,7 @@ pub struct LeaseRequest<'a> {
 #[derive(Clone, Debug)]
 pub struct LeaseClaim {
     pub profile: Option<String>,
+    pub allow_public_egress: bool,
     pub lease_id: String,
     pub thread_key: String,
     pub principal: String,

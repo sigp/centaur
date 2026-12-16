@@ -95,6 +95,7 @@ pub trait HandInfra: Send + Sync {
         &self,
         id: &str,
         profile: Option<&crate::HandProfile>,
+        allow_public_egress: bool,
     ) -> HandsResult<String>;
     async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
@@ -202,6 +203,7 @@ impl HandInfra for KubernetesHandInfra {
         &self,
         id: &str,
         profile: Option<&crate::HandProfile>,
+        allow_public_egress: bool,
     ) -> HandsResult<String> {
         let labels = Self::labels(id);
         let proxy = self
@@ -250,6 +252,7 @@ impl HandInfra for KubernetesHandInfra {
         if let Some(profile) = profile {
             apply_profile(&mut pod, profile)?;
         }
+        apply_egress_isolation(&mut pod, allow_public_egress);
         if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
             let _ = self
                 .secrets()
@@ -894,19 +897,25 @@ fn apply_profile(pod: &mut Pod, profile: &crate::HandProfile) -> HandsResult<()>
             .push(empty_dir_volume("docker-graph"));
         spec.containers.push(dind_container(docker));
     }
-    if profile.allow_public_egress == Some(false) {
-        pod.metadata
-            .labels
-            .get_or_insert_default()
-            .insert(HAND_EGRESS_LABEL.into(), HAND_EGRESS_OFFLINE.into());
-    }
     // Kubelet backstop if the control plane goes away.
     spec.active_deadline_seconds = Some(i64::from(profile.max_seconds));
+    if profile.allow_public_egress == Some(false) {
+        apply_egress_isolation(pod, false);
+    }
     pod.metadata
         .annotations
         .get_or_insert_default()
         .insert(SAFE_TO_EVICT_ANNOTATION.into(), "false".into());
     Ok(())
+}
+
+fn apply_egress_isolation(pod: &mut Pod, allow_public_egress: bool) {
+    if !allow_public_egress {
+        pod.metadata
+            .labels
+            .get_or_insert_default()
+            .insert(HAND_EGRESS_LABEL.into(), HAND_EGRESS_OFFLINE.into());
+    }
 }
 
 fn upsert_env(env_list: &mut Vec<EnvVar>, name: &str, value: &str) {
