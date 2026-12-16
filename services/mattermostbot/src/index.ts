@@ -124,6 +124,7 @@ export type {
   ProactiveClassifierInput,
   ProactiveDecision,
   ProactiveThreadMessage,
+  ProactivityPolicy,
 } from "./types";
 
 export {
@@ -161,6 +162,8 @@ const RENDER_RETRY_MAX_ATTEMPTS = 10;
 const FORWARD_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 const PROACTIVE_CLASSIFIER_TIMEOUT_MS = 2_000;
 const PROACTIVE_HISTORY_MESSAGES = 20;
+const PROACTIVE_PARTICIPANTS_MAX = 50;
+const PROACTIVE_PARTICIPANTS_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const PROACTIVE_CLAIM_TTL_MS = 60_000;
 const PROACTIVE_CLAIM_WAIT_MS = 30_000;
 const PROACTIVE_CLAIM_POLL_MS = 250;
@@ -168,6 +171,7 @@ const PROACTIVE_PENDING_GRACE_MS = 60_000;
 const PROACTIVE_PENDING_MAX = 50;
 const PROACTIVE_MENTION_TTL_MS = 60_000;
 const PROACTIVE_PENDING_KEY_PREFIX = "mattermostbot:proactive:pending:";
+const PROACTIVE_HUMANS_KEY_PREFIX = "mattermostbot:proactive:humans:";
 const PROACTIVE_BURST_END_KEY_PREFIX = "mattermostbot:proactive:burst-end:";
 const PROACTIVE_MENTION_KEY_PREFIX = "mattermostbot:proactive:mention:";
 const PROACTIVE_CLAIM_KEY_PREFIX = "mattermostbot:proactive:claim:";
@@ -339,7 +343,9 @@ export function createMattermostbot(
     message: ChatMessage,
     fromSubscribed = false,
   ): void => {
-    if (!options.proactivity) return;
+    if (!options.proactivity || options.proactivity.policy === "when_mentioned") {
+      return;
+    }
     backgroundWaitUntil(
       handleProactiveMessage(thread, message, {
         executionLimiter,
@@ -364,6 +370,9 @@ export function createMattermostbot(
 
   chat.onNewMention(async (thread, message) => {
     if (!(await isAllowedMattermostMessage(message, options, logger))) return;
+    if (isSinglePlayerPolicy(options.proactivity)) {
+      await recordProactiveHumanParticipants(state, thread.id, [message]);
+    }
     const channelType = await resolveMattermostChannelType(options, message.threadId);
     if (!isDirectMattermostBotMention(message, botUserName, channelType)) {
       logger.debug("mattermostbot_mention_ignored_non_direct", {
@@ -387,6 +396,9 @@ export function createMattermostbot(
 
   chat.onSubscribedMessage(async (thread, message) => {
     if (!(await isAllowedMattermostMessage(message, options, logger))) return;
+    if (isSinglePlayerPolicy(options.proactivity)) {
+      await recordProactiveHumanParticipants(state, thread.id, [message]);
+    }
     const channelType = await resolveMattermostChannelType(options, message.threadId);
     if (!isDirectMattermostBotMention(message, botUserName, channelType)) {
       await handleUnmentionedMessage(
@@ -413,6 +425,9 @@ export function createMattermostbot(
   // Operator rules only start threads from top-level posts.
   chat.onNewMessage(/^.*$/s, async (thread, message) => {
     if (!(await isAllowedMattermostMessage(message, options, logger))) return;
+    if (isSinglePlayerPolicy(options.proactivity)) {
+      await recordProactiveHumanParticipants(state, thread.id, [message]);
+    }
     if (isMattermostThreadReply(message)) return;
     scheduleProactiveMessage(thread, message);
   });
@@ -1519,6 +1534,15 @@ async function syncThreadMessageToSession(
   const logger = options.logger ?? noopLogger;
   let state = (await thread.state) ?? {};
   if (input.proactive === true && options.proactivity) {
+    if (
+      isSinglePlayerPolicy(options.proactivity) &&
+      (await isProactiveMultiplayer(input.state, thread.id))
+    ) {
+      mattermostbotMetrics.proactiveDecisions.inc({
+        outcome: "skip_multiplayer",
+      });
+      return;
+    }
     await thread.setState({ proactiveEligible: true });
     state = { ...state, proactiveEligible: true };
   }
@@ -2149,7 +2173,8 @@ async function handleProactiveMessage(
   const { options, state } = input;
   const fromSubscribed = input.fromSubscribed === true;
   const proactivity = options.proactivity;
-  if (!proactivity) return;
+  if (!proactivity || proactivity.policy === "when_mentioned") return;
+  const singlePlayer = isSinglePlayerPolicy(proactivity);
   const rules = resolveProactivityRules(proactivity.rules, thread.id);
   const trace = proactiveTrace(thread, message);
   const record = (outcome: string, fields: JsonObject = {}): void => {
@@ -2160,7 +2185,13 @@ async function handleProactiveMessage(
     });
   };
   let threadState = (await thread.state) ?? {};
-  let skipReason = proactiveSkipReason(rules, threadState, message, fromSubscribed);
+  let skipReason = proactiveSkipReason(
+    rules,
+    threadState,
+    message,
+    fromSubscribed,
+    singlePlayer && (await isProactiveMultiplayer(state, thread.id)),
+  );
   if (skipReason) {
     record(`skip_${skipReason}`);
     return;
@@ -2201,7 +2232,13 @@ async function handleProactiveMessage(
       record("skip_forwarded");
       return;
     }
-    skipReason = proactiveSkipReason(rules, threadState, message, fromSubscribed);
+    skipReason = proactiveSkipReason(
+      rules,
+      threadState,
+      message,
+      fromSubscribed,
+      singlePlayer && (await isProactiveMultiplayer(state, thread.id)),
+    );
     if (skipReason) {
       record(`skip_${skipReason}`);
       return;
@@ -2210,9 +2247,21 @@ async function handleProactiveMessage(
   }
 
   const layers = proactiveLayers(rules, threadState, fromSubscribed);
-  const earlier = isMattermostThreadReply(message)
+  const historyResult = isMattermostThreadReply(message)
     ? await proactiveThreadHistory(thread, message)
-    : [];
+    : { earlier: [], observedHumanIds: proactiveHumanIds([message]) };
+  if (singlePlayer) {
+    const multiplayer = await recordProactiveHumanIds(
+      state,
+      thread.id,
+      historyResult.observedHumanIds,
+    );
+    if (multiplayer) {
+      record("skip_multiplayer");
+      return;
+    }
+  }
+  const earlier = historyResult.earlier;
   const history = earlier
     .filter((item) => !burstIds.has(item.id))
     .map(proactiveThreadMessage);
@@ -2273,6 +2322,7 @@ async function handleProactiveMessage(
       lateState,
       message,
       fromSubscribed,
+      singlePlayer && (await isProactiveMultiplayer(state, thread.id)),
     );
     if (lateSkipReason) {
       record(`skip_${lateSkipReason}`);
@@ -2326,15 +2376,78 @@ function proactiveLayers(
   return layers;
 }
 
+function isSinglePlayerPolicy(
+  proactivity: MattermostbotOptions["proactivity"],
+): boolean {
+  return proactivity?.policy === "single_player";
+}
+
+function proactiveHumansKey(threadId: string): string {
+  return `${PROACTIVE_HUMANS_KEY_PREFIX}${threadId}`;
+}
+
+function proactiveHumanParticipantId(message: ChatMessage): string | undefined {
+  if (message.author.isMe === true || message.author.isBot === true) {
+    return undefined;
+  }
+  return message.author.userId || undefined;
+}
+
+function proactiveHumanIds(messages: readonly ChatMessage[]): string[] {
+  const ids = new Set<string>();
+  for (const item of messages) {
+    const id = proactiveHumanParticipantId(item);
+    if (id) ids.add(id);
+  }
+  return Array.from(ids);
+}
+
+async function recordProactiveHumanIds(
+  state: StateAdapter,
+  threadId: string,
+  ids: readonly string[],
+): Promise<boolean> {
+  const key = proactiveHumansKey(threadId);
+  const existing = new Set(await state.getList<string>(key));
+  for (const id of ids) {
+    if (existing.has(id)) continue;
+    await state.appendToList(key, id, {
+      maxLength: PROACTIVE_PARTICIPANTS_MAX,
+      ttlMs: PROACTIVE_PARTICIPANTS_TTL_MS,
+    });
+    existing.add(id);
+  }
+  return existing.size > 1;
+}
+
+async function recordProactiveHumanParticipants(
+  state: StateAdapter,
+  threadId: string,
+  messages: readonly ChatMessage[],
+): Promise<boolean> {
+  const ids = proactiveHumanIds(messages);
+  if (ids.length === 0) return false;
+  return recordProactiveHumanIds(state, threadId, ids);
+}
+
+async function isProactiveMultiplayer(
+  state: StateAdapter,
+  threadId: string,
+): Promise<boolean> {
+  return new Set(await state.getList<string>(proactiveHumansKey(threadId))).size > 1;
+}
+
 function proactiveSkipReason(
   rules: ProactivityRule[] | undefined,
   state: MattermostbotThreadState,
   message: ChatMessage,
   fromSubscribed = false,
+  multiplayer = false,
 ): string | undefined {
   if (proactiveLayers(rules, state, fromSubscribed).length === 0) {
     return "not_eligible";
   }
+  if (multiplayer) return "multiplayer";
   if (!message.text.trim()) return "empty";
   return undefined;
 }
@@ -2350,13 +2463,16 @@ function proactiveRuleContext(rule: ProactivityRule): string {
 async function proactiveThreadHistory(
   thread: Thread<MattermostbotThreadState>,
   current: ChatMessage,
-): Promise<ChatMessage[]> {
+): Promise<{ earlier: ChatMessage[]; observedHumanIds: string[] }> {
   const currentTimestamp = current.metadata.dateSent.getTime();
   const history: ChatMessage[] = [];
+  const humanIds = new Set<string>(proactiveHumanIds([current]));
   for await (const item of thread.allMessages) {
     if (item.id === current.id) continue;
     if (item.metadata.dateSent.getTime() > currentTimestamp) continue;
     history.push(item);
+    const id = proactiveHumanParticipantId(item);
+    if (id) humanIds.add(id);
   }
   history.sort((left, right) =>
     compareProactiveMessages(
@@ -2364,7 +2480,10 @@ async function proactiveThreadHistory(
       pendingProactiveMessage(right),
     ),
   );
-  return history.slice(-PROACTIVE_HISTORY_MESSAGES);
+  return {
+    earlier: history.slice(-PROACTIVE_HISTORY_MESSAGES),
+    observedHumanIds: Array.from(humanIds),
+  };
 }
 
 async function waitForProactiveBurstEnd(

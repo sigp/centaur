@@ -18,7 +18,7 @@ use nanocode::{
     ModelSelection, ModelTransport, Nanocode, NanocodeError, OpenAi, RuntimeBackend, ServiceTier,
     Thinking, Tools,
     antigravity::{self, AntigravityHarness, GoogleBuilder},
-    backend::{BackendFuture, Prompt},
+    backend::{BackendFuture, Prompt, ToolCollection as _},
     claude::{Claude, ClaudeEnvironment, ClaudeTools, durability::ClaudeCheckpointFormat},
     durability::{
         CheckpointFormat, Error as DurabilityError, InitialSettings, SessionRecord, StoreError,
@@ -68,6 +68,7 @@ pub const PAGE_LIMIT: usize = 500;
 const TURN_RESTARTS: u64 = 3;
 /// The host record that commits the log up to a published event.
 const DURABLE_KEY: &str = "centaur.durable";
+const AS_OF_KEY: &str = "centaur.as_of";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -114,6 +115,9 @@ pub enum Command {
         steer: bool,
         /// The turn's verified Code Mode token, kept in its own metadata.
         tool_token: Option<codemode::TurnToken>,
+        /// Optional verified Code Mode token for a named bot's own principal
+        /// on 1:1 Slack DMs, kept next to `tool_token`.
+        bot_tool_token: Option<codemode::TurnToken>,
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
@@ -279,6 +283,7 @@ enum Open {
     Create {
         model: Option<ModelSelection>,
         thinking: Option<Thinking>,
+        as_of: Option<String>,
     },
 }
 
@@ -291,6 +296,7 @@ struct Thread {
     /// Thinking level last applied to `inbox.agent()`. `None` on reopen so the
     /// next driven turn always synchronizes via `set_thinking`.
     active_thinking: Mutex<Option<Thinking>>,
+    as_of: Option<String>,
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
@@ -312,6 +318,7 @@ impl Brain {
                 input_line,
                 steer,
                 tool_token,
+                bot_tool_token,
                 hands_token,
                 llm_token,
                 upstream_token,
@@ -327,6 +334,7 @@ impl Brain {
                         &input_line,
                         steer,
                         tool_token,
+                        bot_tool_token,
                         hands_token,
                         llm_token,
                         upstream_token,
@@ -403,6 +411,7 @@ impl Brain {
         input_line: &Value,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
+        bot_tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         llm_token: Option<codemode::LlmToken>,
         upstream_token: Option<codemode::TurnToken>,
@@ -425,8 +434,16 @@ impl Brain {
             .as_deref()
             .and_then(|model| parse_model(model).ok());
         let thinking = parse_thinking(turn.reasoning.as_deref());
+        let as_of = tool_token.as_ref().and_then(|token| token.as_of.clone());
         let thread = self
-            .thread(thread_ref, Open::Create { model, thinking })
+            .thread(
+                thread_ref,
+                Open::Create {
+                    model,
+                    thinking,
+                    as_of,
+                },
+            )
             .await
             .map_err(|error| SubmitError::Internal(error.to_string()))?
             .ok_or_else(|| {
@@ -441,6 +458,7 @@ impl Brain {
                 &thread_ref.key,
                 steer,
                 tool_token,
+                bot_tool_token,
                 hands_token,
                 llm_token,
                 upstream_token,
@@ -516,7 +534,11 @@ impl Brain {
         open: Open,
         custom: Option<String>,
     ) -> Result<Option<Thread>, Error> {
-        let hands_on = self.hands.is_some();
+        let initial_as_of = match &open {
+            Open::Create { as_of, .. } => as_of.clone(),
+            Open::Existing => None,
+        };
+        let hands_on = self.hands.is_some() && initial_as_of.is_none();
         let policy = Policy {
             restarts: TURN_RESTARTS,
             effects: if hands_on {
@@ -537,13 +559,27 @@ impl Brain {
                     .map_or(self.thinking, |initial| initial.thinking);
                 (summary.record.model, thinking)
             }
-            (Open::Create { model, thinking }, None) => (
+            (
+                Open::Create {
+                    model, thinking, ..
+                },
+                None,
+            ) => (
                 model.unwrap_or_else(|| self.default_model.clone()),
                 thinking.unwrap_or(self.thinking),
             ),
             (Open::Existing, None) => return Ok(None),
         };
         let session_thinking = normalize_thinking_for_model(&session_model, raw_thinking);
+        let persisted = persisted_as_of(&parts.log).await;
+        let as_of = persisted.clone().or(initial_as_of);
+        if persisted.is_none()
+            && let Some(as_of) = &as_of
+        {
+            parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
+        }
+        let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
+        let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
         // calls; with direct tools, the subagent tools are direct functions
@@ -566,29 +602,36 @@ impl Brain {
             ))
         });
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
-        let hands = self
-            .hands
-            .as_ref()
+        let hands = hands_on
+            .then_some(self.hands.as_ref())
+            .flatten()
             .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
-        for tool in self
-            .code_mode
-            .tools(thread_key, &log, hands.clone(), tracer.clone())
-        {
+        for tool in self.code_mode.tools(
+            thread_key,
+            &log,
+            hands.clone(),
+            tracer.clone(),
+            bot_credentials,
+        ) {
             tools = tools.tool(tool);
         }
         if let Some(hands) = &hands {
             tools = tools.tool(hands.tool());
         }
         let tools = tools.build()?;
-        let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
+        let instructions: Arc<str> = prompt::compose(
+            custom.as_deref(),
+            hands_on,
+            as_of.as_deref(),
+            bot_credentials,
+        )
+        .into();
         let thread_principal = Arc::new(RwLock::new(None));
         let turn_headers = TurnHeaderLayer {
             thread_key: thread_key.to_owned(),
             log: Arc::clone(&log),
             thread_principal: Arc::clone(&thread_principal),
         };
-        // With direct tools the model would also see nanocode's subagent
-        // tools; a brain turn gets exactly the Code Mode and hand tools.
         let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
@@ -600,13 +643,13 @@ impl Brain {
                 self.anthropic_base_url.as_deref(),
                 Arc::clone(&instructions),
                 turn_headers,
+                as_of.as_deref(),
             ))
             .tools(tools)
             .without_cua()
             .runner_management(false)
             .thinking(session_thinking)
-            .durability(parts.store.clone())
-            .without_subagents();
+            .durability(parts.store.clone());
         if session_model.backend.as_str() == antigravity::FAMILY {
             builder = builder.model_instructions(session_model.clone(), instructions);
         }
@@ -648,6 +691,7 @@ impl Brain {
             model: session_model,
             thinking: session_thinking,
             active_thinking: Mutex::new((!reopened).then_some(session_thinking)),
+            as_of,
             inbox,
             wake,
             driving: AtomicBool::new(false),
@@ -667,6 +711,7 @@ impl Thread {
         thread_key: &str,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
+        bot_tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         llm_token: Option<codemode::LlmToken>,
         upstream_token: Option<codemode::TurnToken>,
@@ -677,6 +722,13 @@ impl Thread {
         traceparent: Option<&str>,
         goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
+        if let Some(pinned) = &self.as_of
+            && tool_token.as_ref().and_then(|t| t.as_of.as_deref()) != Some(pinned.as_str())
+        {
+            return Err(SubmitError::BadRequest(format!(
+                "turn as_of does not match the session's pinned cutoff ({pinned})"
+            )));
+        }
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
         // The turn's Code Mode token lives in its own record, and only there:
@@ -685,6 +737,9 @@ impl Thread {
         let mut metadata = json!({"thread_key": thread_key});
         if let Some(token) = tool_token {
             metadata["tool_token"] = json!(token);
+        }
+        if let Some(token) = bot_tool_token {
+            metadata["bot_tool_token"] = json!(token);
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);
@@ -783,47 +838,42 @@ impl Thread {
         normalize_thinking_for_model(&self.model, requested)
     }
 
-    async fn prepare_next_turn_thinking(&self) {
-        let Ok(pending) = self.inbox.log().pending().await else {
-            return;
-        };
-        let Some(next) = pending
+    async fn prepare_next_turn_thinking(&self) -> Option<String> {
+        let pending = self.inbox.log().pending().await.ok()?;
+        let next = pending
             .iter()
             .find(|record| record.state == TurnState::Running)
             .or_else(|| {
                 pending
                     .iter()
                     .find(|record| record.state == TurnState::Queued)
-            })
-        else {
-            return;
-        };
+            })?;
         let target = self.turn_thinking(next);
         let current = *self
             .active_thinking
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current == Some(target) {
-            return;
-        }
-        match self.inbox.agent().set_thinking(target).await {
-            Ok(()) => {
-                *self
-                    .active_thinking
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+        if current != Some(target) {
+            match self.inbox.agent().set_thinking(target).await {
+                Ok(()) => {
+                    *self
+                        .active_thinking
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target);
+                }
+                Err(error) => {
+                    warn!(
+                        session_id = %self.session_id,
+                        request_id = %next.request_id,
+                        model = %self.model,
+                        thinking = %target,
+                        %error,
+                        "failed to update per-turn thinking"
+                    );
+                }
             }
-            Err(error) => {
-                warn!(
-                    session_id = %self.session_id,
-                    request_id = %next.request_id,
-                    model = %self.model,
-                    thinking = %target,
-                    %error,
-                    "failed to update per-turn thinking"
-                );
-            }
         }
+        Some(next.request_id.clone())
     }
 
     async fn running(&self) -> Result<Option<String>, String> {
@@ -950,8 +1000,24 @@ impl Thread {
         let thread = Arc::clone(self);
         nanocode_executor::spawn(async move {
             loop {
-                thread.prepare_next_turn_thinking().await;
-                match thread.inbox.drive(None).await {
+                // Pin `drive` to the exact turn whose thinking we just applied
+                // so a newly submitted turn cannot race between `set_thinking`
+                // and `inbox.drive(None)`.
+                let next = match thread.prepare_next_turn_thinking().await {
+                    Some(request_id) => Some(request_id),
+                    None => {
+                        let has_runtime_pending = thread
+                            ._runtime
+                            .pending_turns(&thread.session_id)
+                            .await
+                            .is_ok_and(|turns| !turns.is_empty());
+                        if !has_runtime_pending {
+                            break;
+                        }
+                        None
+                    }
+                };
+                match thread.inbox.drive(next.as_deref()).await {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
@@ -1055,26 +1121,25 @@ impl InboxHost for Host {
                 if let Some(telemetry) = &model_telemetry {
                     log_model_telemetry(&self.session_id, request_id, telemetry);
                 }
-                if needs_otel
-                    && let Some(tracer) = &self.tracer
-                    && let Some(request_id) = request_id
-                {
+                if needs_otel && let Some(tracer) = &self.tracer {
                     if body["type"] == "running" {
-                        let trace_meta = turn_trace_metadata(
-                            &self.log,
-                            request_id,
-                            tracer.capture_transcripts(),
-                        )
-                        .await;
-                        tracer.start_turn(
-                            request_id,
-                            expanded.created_at,
-                            trace_meta.traceparent.as_deref(),
-                            trace_meta.input.as_deref(),
-                            trace_meta.model.as_deref(),
-                            trace_meta.thinking.as_deref(),
-                            trace_meta.turn_metadata.as_ref(),
-                        );
+                        if let Some(request_id) = request_id {
+                            let trace_meta = turn_trace_metadata(
+                                &self.log,
+                                request_id,
+                                tracer.capture_transcripts(),
+                            )
+                            .await;
+                            tracer.start_turn(
+                                request_id,
+                                expanded.created_at,
+                                trace_meta.traceparent.as_deref(),
+                                trace_meta.input.as_deref(),
+                                trace_meta.model.as_deref(),
+                                trace_meta.thinking.as_deref(),
+                                trace_meta.turn_metadata.as_ref(),
+                            );
+                        }
                     } else {
                         tracer.observe_event(
                             request_id,
@@ -1182,10 +1247,13 @@ pub(crate) enum ModelTelemetry<'a> {
 }
 
 pub(crate) fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
-    if body["source"] != "agent" {
+    let event = if body["source"] == "agent" {
+        &body["event"]
+    } else if body["source"] == "subagent" && body["update"]["type"] == "event" {
+        &body["update"]["event"]
+    } else {
         return None;
-    }
-    let event = &body["event"];
+    };
     let payload = &event["payload"];
     let ns_to_ms = |key: &str| payload[key].as_u64().map(|ns| ns / 1_000_000);
     let call_index = payload["call_index"]
@@ -1458,7 +1526,34 @@ fn openai(
         builder = builder.api_base_url(base_url.trim_end_matches('/'));
     }
     Ok(CodexHarness::new(builder.build()?)
+        .direct_subagents(true)
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
+}
+
+/// Read `as_of` from the session's durable host field, falling back to any
+/// pending turn's persisted metadata for sessions created before `AS_OF_KEY`.
+async fn persisted_as_of(log: &OneLog) -> Option<String> {
+    if let Some(as_of) = log
+        .read(|fold| {
+            fold.host(AS_OF_KEY)
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        })
+        .await
+    {
+        return Some(as_of);
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        tool_token: Option<codemode::TurnToken>,
+    }
+    let pending = log.pending().await.ok()?;
+    pending.into_iter().find_map(|record| {
+        serde_json::from_str::<Metadata>(record.metadata.get())
+            .ok()
+            .and_then(|meta| meta.tool_token)
+            .and_then(|token| token.as_of)
+    })
 }
 
 /// Direct-tool Claude harness for `centaur-brain`.
@@ -1468,11 +1563,13 @@ fn openai(
 /// `request.tools` — while enabling `direct_tools_for` also injects
 /// `upstream_web()` (`WebSearch`/`WebFetch`) and `upstream_context()`.
 /// Implementing `RuntimeBackend` directly keeps `code_only(false)` so Claude
-/// receives the exact `ToolExposure::DirectOnly` Centaur Code Mode / Hand tools
-/// with no extra web tools and no `upstream_context` mutations.
+/// receives the exact `ToolExposure::DirectOnly` Centaur Code Mode, Hand, and
+/// nanocode subagent tools with no extra web tools and no `upstream_context`
+/// mutations.
 struct DirectClaudeHarness {
     client: ClaudeClient,
     instructions: Arc<str>,
+    as_of_date: Option<String>,
 }
 
 impl RuntimeBackend for DirectClaudeHarness {
@@ -1503,10 +1600,12 @@ impl RuntimeBackend for DirectClaudeHarness {
             defaults,
             workspace,
             services,
+            subagents,
             ..
         } = request;
         let client = self.client.clone();
         let instructions = Arc::clone(&self.instructions);
+        let as_of_date = self.as_of_date.clone();
         let settings = settings.or(&defaults);
         Box::pin(async move {
             if spec.model.family() != HarnessFamily::Claude {
@@ -1514,13 +1613,15 @@ impl RuntimeBackend for DirectClaudeHarness {
                     "the Claude harness requires a Claude model".into(),
                 ));
             }
+            let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
+            if let Some(date) = &as_of_date {
+                env = env.date(date.clone());
+            }
             let mut builder = Agent::builder(Claude::new(client, spec.model.as_str()))
                 .thinking(spec.thinking)?
                 .spawn_factory(spec.spawn_factory)
                 .host_context(spec.host_context)
-                .environment(
-                    ClaudeEnvironment::new().project_instructions(instructions.to_string()),
-                )
+                .environment(env)
                 .workspace(workspace.to_string_lossy().into_owned())
                 .code_only(false);
             let tools = settings.tools;
@@ -1536,9 +1637,14 @@ impl RuntimeBackend for DirectClaudeHarness {
                 let selected = tools
                     .materialize(handle.clone())
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-                let selected = services
+                let mut selected = services
                     .prepare_tools(&handle, selected, process_store.clone())
                     .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+                if let Some(subagents) = &subagents {
+                    let authority = nanocode_agent_config::configuration::DelegationAuthority::Turn;
+                    selected = selected
+                        .add_shared_tools(subagents.direct_tools(handle.clone(), authority))?;
+                }
                 nanocode::claude::install_shared_tools(root.clone(), &handle, selected)
             });
             if let Some(checkpoint) = spec.checkpoint {
@@ -1556,19 +1662,25 @@ impl RuntimeBackend for DirectClaudeHarness {
 /// follow the base system prompt. That replaces the environment nanocode
 /// would derive from the process's working directory, which the brain's
 /// agents cannot reach anyway.
+///
+/// When `as_of` is set, the environment date is pinned to the cutoff day
+/// (`DirectClaudeHarness` never enables `WebSearch` or `WebFetch`).
 fn claude(
     base_url: Option<&str>,
     instructions: Arc<str>,
     turn_headers: TurnHeaderLayer,
+    as_of: Option<&str>,
 ) -> DirectClaudeHarness {
     let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
     let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
         url.trim_end_matches('/')
     });
+    let as_of_date = as_of.map(|value| value.get(..10).unwrap_or(value).to_owned());
     DirectClaudeHarness {
         client: ClaudeClient::with_api_key(format!("{base}/messages"), key)
             .with_http_layer(turn_headers),
         instructions,
+        as_of_date,
     }
 }
 
@@ -1577,6 +1689,9 @@ fn claude(
 /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
 /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
 fn google(base_url: Option<&str>) -> AntigravityHarness {
+    // Do not enable `direct_subagents(true)`: nanocode's `spawn_agent` schema
+    // has a required-field `$ref` cycle (`$defs.array.properties.items.anyOf.1`)
+    // that the Gemini API rejects with HTTP 400.
     let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
     if let Some(base_url) = base_url {
         let key = std::env::var("GEMINI_API_KEY")
@@ -1639,9 +1754,10 @@ pub(crate) fn normalize_thinking_for_model(
 
 /// Parse a model name into a nanocode [`ModelSelection`].
 ///
-/// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
-/// and `google/<model>` to nanocode's Antigravity backend; delegates all other
-/// names to nanocode's built-in OpenAI/Claude parser.
+/// Routes `neon` (alias for `gemini-4-neon`), `hydrogen` (alias for
+/// `gemini-4-hydrogen`), `gemini*`, `antigravity/<model>`, and `google/<model>`
+/// to nanocode's Antigravity backend; delegates all other names to nanocode's
+/// built-in OpenAI/Claude parser.
 pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1664,6 +1780,9 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
     }
     if trimmed.eq_ignore_ascii_case("neon") {
         return Ok(AntigravityHarness::selection(antigravity::DEFAULT_MODEL));
+    }
+    if trimmed.eq_ignore_ascii_case("hydrogen") {
+        return Ok(AntigravityHarness::selection("gemini-4-hydrogen"));
     }
     if trimmed.to_ascii_lowercase().starts_with("gemini") {
         return Ok(AntigravityHarness::selection(trimmed));
@@ -1842,6 +1961,22 @@ mod tests {
             parse_model("gpt-6.2-astra").unwrap().as_str(),
             "gpt-6.2-astra"
         );
+
+        let hydrogen = parse_model("hydrogen").unwrap();
+        assert_eq!(hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(hydrogen.as_str(), "gemini-4-hydrogen");
+
+        let explicit_hydrogen = parse_model("gemini-4-hydrogen").unwrap();
+        assert_eq!(explicit_hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(explicit_hydrogen.as_str(), "gemini-4-hydrogen");
+
+        let prefixed_hydrogen = parse_model("antigravity/gemini-4-hydrogen").unwrap();
+        assert_eq!(prefixed_hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(prefixed_hydrogen.as_str(), "gemini-4-hydrogen");
+
+        let google_hydrogen = parse_model("google/gemini-4-hydrogen").unwrap();
+        assert_eq!(google_hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(google_hydrogen.as_str(), "gemini-4-hydrogen");
         let luna = parse_model("luna").unwrap();
         assert_eq!(luna.backend.as_str(), "codex");
 
@@ -2127,6 +2262,7 @@ mod tests {
         let turns = Arc::new(FakeTurns(StdMutex::new(Some(codemode::Running {
             request_id: "exe_1".into(),
             token: None,
+            bot_token: None,
             hands_token: None,
             llm_token: Some(codemode::LlmToken {
                 token: "jwt-live".into(),
@@ -2158,6 +2294,7 @@ mod tests {
         *turns.0.lock().unwrap() = Some(codemode::Running {
             request_id: "exe_2".into(),
             token: None,
+            bot_token: None,
             hands_token: None,
             llm_token: Some(codemode::LlmToken {
                 token: "jwt-expired".into(),
@@ -2175,6 +2312,7 @@ mod tests {
         *turns.0.lock().unwrap() = Some(codemode::Running {
             request_id: "exe_3".into(),
             token: None,
+            bot_token: None,
             hands_token: None,
             llm_token: Some(codemode::LlmToken {
                 token: "jwt-oid".into(),

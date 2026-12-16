@@ -250,6 +250,7 @@ const GEMINI_MODEL_ID = /^gemini-(\d+(?:\.\d+)?)((?:-[a-z]+)*)$/;
 export function modelDisplayName(model: string): string {
   const id = model.toLowerCase();
   if (id === "neon") return "Gemini 4 Neon";
+  if (id === "hydrogen") return "Gemini 4 Hydrogen";
   const gemini = GEMINI_MODEL_ID.exec(id);
   if (gemini) {
     const [, version = "", variant = ""] = gemini;

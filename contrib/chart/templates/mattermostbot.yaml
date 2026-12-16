@@ -4,7 +4,9 @@
 {{- end }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $proactivity := .Values.mattermostbot.proactivity -}}
-{{- $proactivityRules := and $proactivity.enabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
+{{- $proactivityPolicy := $proactivity.policy | default (ternary "always" "when_mentioned" (eq ($proactivity.enabled | default false) true)) -}}
+{{- $proactivityActive := ne $proactivityPolicy "when_mentioned" -}}
+{{- $proactivityRules := and $proactivityActive (or $proactivity.defaultRules $proactivity.channelRules) -}}
 {{- $mattermostMetricsAnnotations := dict -}}
 {{- if .Values.mattermostbot.metrics.scrapeAnnotations -}}
 {{- $mattermostMetricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" .Values.mattermostbot.metrics.path "prometheus.io/port" "3001" -}}
@@ -153,9 +155,11 @@ spec:
               value: {{ .Values.mattermostbot.messageOverridesStrategy.openaiBaseUrl | quote }}
             - name: MATTERMOSTBOT_MESSAGE_OVERRIDES_TIMEOUT_MS
               value: {{ .Values.mattermostbot.messageOverridesStrategy.timeoutMs | quote }}
+            - name: MATTERMOSTBOT_PROACTIVITY_POLICY
+              value: {{ $proactivityPolicy | quote }}
             - name: MATTERMOSTBOT_PROACTIVITY_ENABLED
-              value: {{ .Values.mattermostbot.proactivity.enabled | quote }}
-{{- if .Values.mattermostbot.proactivity.enabled }}
+              value: {{ $proactivityActive | quote }}
+{{- if $proactivityActive }}
             - name: MATTERMOSTBOT_PROACTIVITY_CLASSIFIER
               value: {{ .Values.mattermostbot.proactivity.classifier | quote }}
 {{- if gt (int .Values.mattermostbot.proactivity.debounceMs) 0 }}
