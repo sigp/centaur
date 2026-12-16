@@ -9,10 +9,13 @@ export function parseWorkflowCommands(raw?: string): MattermostbotOptions["workf
     (rule.title === undefined || rule.title === null || (typeof rule.title === "string" && /^[^\r\n\t\x00-\x1f]{1,80}$/.test(rule.title.trim()) && rule.title.trim().length > 0)) &&
     (rule.channel_terminal === undefined || typeof rule.channel_terminal === "boolean") &&
     (rule.channel_controls === undefined || typeof rule.channel_controls === "boolean") &&
-    typeof rule.command === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.command) &&
+    (rule.command === undefined || rule.command === null || (typeof rule.command === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.command))) &&
     typeof rule.workflow === "string" && /^[a-z][a-z0-9_-]*$/.test(rule.workflow)
   )) throw new Error("Invalid MATTERMOSTBOT_WORKFLOW_COMMANDS");
-  return rules;
+  return rules.map((rule) => ({
+    ...rule,
+    ...(rule.command == null ? { command: undefined } : {}),
+  }));
 }
 
 export function parseWorkflowMention(text: string, bot: string) {

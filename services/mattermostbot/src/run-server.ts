@@ -46,11 +46,11 @@ function snapshot({ rule, run, user, canManage, canAttach }: Binding) {
   return {
     ...run.status,
     root: run.root_id,
-    command: rule.command,
+    command: rule.command ?? rule.workflow,
     workflow: rule.workflow,
     ...(rule.title ? { title: rule.title.trim() } : {}),
     started: run.started,
-    owner: run.author === user,
+    owner: run.author === user || (run.sandbox === true && canManage),
     can_manage: canManage,
     attachable: run.attachable && !ended(run) && canAttach,
     ended: ended(run),
@@ -99,12 +99,14 @@ async function findRuns(o: MattermostbotOptions, user: string) {
   const team = o.teamAllowlist?.length === 1 ? o.teamAllowlist[0] : undefined;
   return {
     runs: channels.flatMap((c) => c.runs).sort((a, b) => b.run.started - a.run.started),
-    commands: channels.map(({ rule }) => ({
-      command: rule.command,
-      mention: "@" + (o.userName ?? "centaur").replace(/^@/, "") + " !" + rule.command,
-      channel: rule.channel_name,
-      team,
-    })),
+    commands: channels
+      .filter(({ rule }) => Boolean(rule.command))
+      .map(({ rule }) => ({
+        command: rule.command!,
+        mention: "@" + (o.userName ?? "centaur").replace(/^@/, "") + " !" + rule.command!,
+        channel: rule.channel_name,
+        team,
+      })),
   };
 }
 
@@ -167,8 +169,9 @@ export function startRunServer(o: MattermostbotOptions, verifyForTest?: Verify) 
         assertAccess(runId.test(id) && b, 404, "Run unavailable");
         if (!action) return reply({ run: snapshot(b), site: o.baseUrl });
         if (action === "artifacts") {
-          // Shared controls do not grant access to saved files.
-          assertAccess(user === b.run.author);
+          // Shared controls do not grant access to saved files for user-authored runs;
+          // channel-scoped sandbox runs grant access to verified private channel members.
+          assertAccess(user === b.run.author || (b.run.sandbox === true && b.canManage));
           assertAccess(!expected || runId.test(expected), 404, "Artifact unavailable");
           const url = new URL("/api/workflows/mattermost/artifacts", o.apiUrl);
           url.search = new URLSearchParams({

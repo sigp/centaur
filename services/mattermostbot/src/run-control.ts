@@ -8,6 +8,7 @@ export type Rule = NonNullable<MattermostbotOptions["workflowCommands"]>[number]
 export interface Run {
   author: string;
   root_id: string;
+  sandbox?: boolean;
   started: number;
   attachable: boolean;
   channel_terminal?: boolean;
@@ -109,7 +110,10 @@ export async function recent(o: MattermostbotOptions, rule: Rule): Promise<Run[]
   const { runs } = await command(o, rule, "runs");
   if (!Array.isArray(runs)) throw new ControlError(502, "Run list unavailable");
   return (runs as Run[]).filter(
-    (r) => mmId.test(r.root_id) && mmId.test(r.author) && runId.test(r.status?.run_id),
+    (r) =>
+      runId.test(r.status?.run_id) &&
+      ((mmId.test(r.root_id) && mmId.test(r.author)) ||
+        (r.sandbox === true && (mmId.test(r.root_id) || runId.test(r.root_id)))),
   );
 }
 export async function isMember(o: MattermostbotOptions, rule: Rule, id: string) {
@@ -291,7 +295,7 @@ export async function runAction(o: MattermostbotOptions, body: unknown) {
   )
     throw new ControlError(403, "Unavailable workflow action");
   const view = await command(o, rule, "status", { root_id: root, user_id: b.user_id, expected_run: id });
-  const prefix = "@" + (o.userName ?? "centaur") + " !" + rule.command;
+  const prefix = rule.command ? "@" + (o.userName ?? "centaur") + " !" + rule.command : "";
   if (action === "stop")
     return {
       ephemeral_text: `[Confirm cancellation in Centaur](${o.runControl!.origin}/runs/${id}#stop)`,
@@ -325,7 +329,28 @@ export async function updateCards(o: MattermostbotOptions, state: StateAdapter) 
   for (const rule of o.workflowCommands ?? []) {
     for (const run of await recent(o, rule)) {
       const id = run.status.run_id;
-      const pointer = await state.get<Pointer>(key(id));
+      let pointer = await state.get<Pointer>(key(id));
+      if (!pointer) {
+        if (
+          o.runControl &&
+          run.sandbox === true &&
+          !ended(run) &&
+          mmId.test(run.root_id) &&
+          Date.now() / 1000 - run.started < 3600 &&
+          (await state.setIfNotExists("workflow-card-claim:v1:" + id, true, ttl))
+        ) {
+          try {
+            await postCard(o, state, rule, run.root_id, id);
+            pointer = await state.get<Pointer>(key(id));
+          } catch {
+            await state.delete("workflow-card-claim:v1:" + id).catch(() => {});
+            o.logger?.warn("workflow_card_post_failed", { run: id });
+            continue;
+          }
+        } else {
+          continue;
+        }
+      }
       if (!pointer || pointer.root !== run.root_id || !mmId.test(pointer.post)) continue;
       const data = card(o, rule, pointer.root, id, run);
       const stamp = createHash("sha256").update(JSON.stringify(data)).digest("hex");
