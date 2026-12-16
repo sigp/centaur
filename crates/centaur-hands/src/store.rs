@@ -175,9 +175,9 @@ impl HandStore for PgHandStore {
         let result = sqlx::query(
             "INSERT INTO hand_profile_usage(profile,day,starts) VALUES ($1,(now() AT TIME ZONE 'UTC')::date,1)
              ON CONFLICT (profile,day) DO UPDATE SET starts=hand_profile_usage.starts+1
-             WHERE hand_profile_usage.starts < $2"
+             WHERE $2 = 0 OR hand_profile_usage.starts < $2"
         ).bind(name).bind(profile.max_starts_per_day).execute(&mut *tx).await?;
-        if result.rows_affected() == 0 {
+        if profile.max_starts_per_day > 0 && result.rows_affected() == 0 {
             return Err(HandsError::Budget);
         }
         tx.commit().await?;
@@ -500,6 +500,24 @@ mod tests {
             store.reserve("h3", &other, &profile, 10).await,
             Err(HandsError::Budget)
         ));
+        assert!(store.list_all().await.unwrap().is_empty());
+
+        let mut unlimited = crate::profile::example();
+        unlimited.max_starts_per_day = 0;
+        let mut unlimited_claim = claim("thread:unlimited-1");
+        unlimited_claim.profile = Some(new_lease_id());
+        for i in 1..=3 {
+            let id = format!("hu{i}");
+            let mut c = unlimited_claim.clone();
+            c.thread_key = format!("thread:unlimited-{i}");
+            let row = store.reserve(&id, &c, &unlimited, 10).await.unwrap();
+            store
+                .retire(&row.id, "creating", None)
+                .await
+                .unwrap()
+                .unwrap();
+            store.delete_deleting(&row.id).await.unwrap();
+        }
         assert!(store.list_all().await.unwrap().is_empty());
     }
 

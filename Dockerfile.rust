@@ -275,11 +275,23 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]
 
 # Dedicated performance Hands keep the same proxy, entrypoint and non-root UID.
 FROM hand AS hand-rust
+ARG TARGETARCH
+ARG DEBIAN_FRONTEND=noninteractive
 USER root
 # The ISA-L dependency builds its own native library, including x86 assembly.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential clang libclang-dev cmake libssl-dev pkg-config \
-        autoconf automake libtool nasm protobuf-compiler libprotobuf-dev mold python3 time libzstd-dev zlib1g-dev \
+# Retry apt-get on transient Ubuntu mirror sync 404s.
+RUN --mount=type=cache,id=hand-rust-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    for attempt in 1 2 3; do \
+      rm -rf /var/lib/apt/lists/* \
+      && apt-get update \
+      && apt-get install -y --no-install-recommends \
+          build-essential clang libclang-dev cmake libssl-dev pkg-config \
+          autoconf automake libtool nasm protobuf-compiler libprotobuf-dev mold python3 time libzstd-dev zlib1g-dev \
+      && break; \
+      if [ "${attempt}" -eq 3 ]; then exit 1; fi; \
+      echo "hand-rust apt-get attempt ${attempt} failed; retrying..." >&2; \
+      sleep 10; \
+    done \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=rust-base /usr/local/rustup /usr/local/rustup
 COPY --from=rust-base /usr/local/cargo/bin/ /usr/local/cargo/bin/

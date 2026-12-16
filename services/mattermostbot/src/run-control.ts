@@ -6,6 +6,7 @@ import { workflowStatusText } from "./workflow-commands";
 
 export type Rule = NonNullable<MattermostbotOptions["workflowCommands"]>[number];
 export interface Run {
+  task_id?: string;
   author: string;
   root_id: string;
   sandbox?: boolean;
@@ -191,7 +192,14 @@ function signature(
     .digest();
 }
 
-export function card(o: MattermostbotOptions, rule: Rule, root: string, id: string, run?: Run) {
+export function card(
+  o: MattermostbotOptions,
+  rule: Rule,
+  root: string,
+  id: string,
+  run?: Run,
+  taskId?: string,
+) {
   const conf = o.runControl!;
   const state = run?.status.state ?? "pending";
   const done = run && ended(run);
@@ -233,10 +241,17 @@ export function card(o: MattermostbotOptions, rule: Rule, root: string, id: stri
     },
   }));
   const heading = rule.title?.trim() || rule.workflow.replaceAll("_", " ");
+  const resolvedTaskId =
+    taskId && runId.test(taskId)
+      ? taskId
+      : run?.task_id && runId.test(run.task_id)
+        ? run.task_id
+        : undefined;
   return {
     message: `**${heading}** · ${links.join("  ·  ")}`,
     props: {
       centaur_run_id: id,
+      ...(resolvedTaskId ? { centaur_task_id: resolvedTaskId } : {}),
       attachments: [
         {
           fallback: `${heading} · ${state}`,
@@ -304,8 +319,75 @@ export async function runAction(o: MattermostbotOptions, body: unknown) {
 }
 
 type Pointer = { post: string; root: string; stamp?: string };
+type ThreadPost = {
+  id?: string;
+  root_id?: string;
+  channel_id?: string;
+  user_id?: string;
+  delete_at?: number;
+  create_at?: number;
+  props?: {
+    centaur_run_id?: string;
+    centaur_task_id?: string;
+    attachments?: Array<{ text?: string }>;
+  };
+};
 const key = (id: string) => "workflow-card:v1:" + id;
+const claimKey = (id: string) => "workflow-card-claim:v1:" + id;
+const cardIdentity = (id: string, taskId?: string) => (taskId && runId.test(taskId) ? taskId : id);
 const ttl = 8 * 24 * 3600 * 1000;
+
+async function findExistingThreadCard(
+  o: MattermostbotOptions,
+  rule: Rule,
+  root: string,
+  id: string,
+  taskId?: string,
+  hand?: string,
+): Promise<string | undefined> {
+  try {
+    const [me, thread] = await Promise.all([
+      mm<{ id?: string }>(o, "users/me"),
+      mm<{ order?: string[]; posts?: Record<string, ThreadPost> }>(o, `posts/${root}/thread`),
+    ]);
+    if (!me?.id || !mmId.test(me.id) || !thread?.posts || typeof thread.posts !== "object") {
+      return undefined;
+    }
+    const candidates = Object.values(thread.posts)
+      .filter(
+        (post): post is ThreadPost & { id: string } =>
+          Boolean(post?.id && mmId.test(post.id)) &&
+          post.channel_id === rule.channel &&
+          post.root_id === root &&
+          post.user_id === me.id &&
+          (post.delete_at ?? 0) === 0 &&
+          typeof post.props?.centaur_run_id === "string",
+      )
+      .sort((a, b) => (b.create_at ?? 0) - (a.create_at ?? 0));
+
+    if (taskId && runId.test(taskId)) {
+      const byTask = candidates.find((post) => post.props?.centaur_task_id === taskId);
+      if (byTask) return byTask.id;
+    }
+    const byRun = candidates.find((post) => post.props?.centaur_run_id === id);
+    if (byRun) return byRun.id;
+
+    // Recover legacy cards posted before centaur_task_id existed when a task
+    // retries across a rollout: a Hand ID belongs to a single workflow task.
+    if (hand && handId.test(hand)) {
+      const needle = "Hand `" + hand + "`";
+      const byHand = candidates.find(
+        (post) =>
+          !post.props?.centaur_task_id &&
+          post.props?.attachments?.some((att) => typeof att?.text === "string" && att.text.includes(needle)),
+      );
+      if (byHand) return byHand.id;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export async function postCard(
   o: MattermostbotOptions,
@@ -313,15 +395,26 @@ export async function postCard(
   rule: Rule,
   root: string,
   id: string,
+  taskId?: string,
+  run?: Run,
 ) {
   if (!runId.test(id) || !mmId.test(root)) return false;
-  if (await state.get(key(id))) return true;
+  const resolvedTaskId = taskId && runId.test(taskId) ? taskId : run?.task_id && runId.test(run.task_id) ? run.task_id : undefined;
+  const cardId = cardIdentity(id, resolvedTaskId);
+  if (await state.get(key(cardId))) return true;
+  if (cardId !== id && (await state.get(key(id)))) return true;
+  const data = card(o, rule, root, id, run, resolvedTaskId);
   const post = await mm<{ id: string }>(o, "posts", "POST", {
     channel_id: rule.channel,
     root_id: root,
-    ...card(o, rule, root, id),
+    ...data,
   });
-  await state.set(key(id), { post: post.id, root } satisfies Pointer, ttl);
+  const stamp = run ? createHash("sha256").update(JSON.stringify(data)).digest("hex") : undefined;
+  await state.set(
+    key(cardId),
+    { post: post.id, root, ...(stamp ? { stamp } : {}) } satisfies Pointer,
+    ttl,
+  );
   return true;
 }
 
@@ -329,38 +422,68 @@ export async function updateCards(o: MattermostbotOptions, state: StateAdapter) 
   for (const rule of o.workflowCommands ?? []) {
     for (const run of await recent(o, rule)) {
       const id = run.status.run_id;
-      let pointer = await state.get<Pointer>(key(id));
-      if (!pointer) {
-        if (
-          o.runControl &&
+      const taskId = run.task_id && runId.test(run.task_id) ? run.task_id : undefined;
+      const cardId = cardIdentity(id, taskId);
+      let legacyKey: string | undefined;
+      let pointer = await state.get<Pointer>(key(cardId));
+      if (!pointer && cardId !== id) {
+        pointer = await state.get<Pointer>(key(id));
+        if (pointer) legacyKey = key(id);
+      }
+      if (!pointer && o.runControl && !ended(run) && mmId.test(run.root_id)) {
+        const existingPost = await findExistingThreadCard(
+          o,
+          rule,
+          run.root_id,
+          id,
+          taskId,
+          run.status.hand,
+        );
+        if (existingPost) {
+          pointer = { post: existingPost, root: run.root_id };
+          await state.set(key(cardId), pointer, ttl);
+        } else if (
           run.sandbox === true &&
-          !ended(run) &&
-          mmId.test(run.root_id) &&
           Date.now() / 1000 - run.started < 3600 &&
-          (await state.setIfNotExists("workflow-card-claim:v1:" + id, true, ttl))
+          (await state.setIfNotExists(claimKey(cardId), true, ttl))
         ) {
           try {
-            await postCard(o, state, rule, run.root_id, id);
-            pointer = await state.get<Pointer>(key(id));
+            const racedPost = await findExistingThreadCard(
+              o,
+              rule,
+              run.root_id,
+              id,
+              taskId,
+              run.status.hand,
+            );
+            if (racedPost) {
+              pointer = { post: racedPost, root: run.root_id };
+              await state.set(key(cardId), pointer, ttl);
+            } else {
+              await postCard(o, state, rule, run.root_id, id, taskId, run);
+              pointer = await state.get<Pointer>(key(cardId));
+            }
           } catch {
-            await state.delete("workflow-card-claim:v1:" + id).catch(() => {});
-            o.logger?.warn("workflow_card_post_failed", { run: id });
+            await state.delete(claimKey(cardId)).catch(() => {});
+            o.logger?.warn("workflow_card_post_failed", { run: id, task: cardId });
             continue;
           }
-        } else {
-          continue;
         }
       }
       if (!pointer || pointer.root !== run.root_id || !mmId.test(pointer.post)) continue;
-      const data = card(o, rule, pointer.root, id, run);
+      const data = card(o, rule, pointer.root, id, run, taskId);
       const stamp = createHash("sha256").update(JSON.stringify(data)).digest("hex");
-      if (stamp === pointer.stamp) continue;
+      if (stamp === pointer.stamp && !legacyKey) continue;
       try {
         await mm(o, "posts/" + pointer.post + "/patch", "PUT", data);
-        if (ended(run)) await state.delete(key(id));
-        else await state.set(key(id), { ...pointer, stamp }, ttl);
+        if (ended(run)) {
+          await state.delete(key(cardId));
+        } else {
+          await state.set(key(cardId), { ...pointer, stamp }, ttl);
+        }
+        if (legacyKey) await state.delete(legacyKey).catch(() => {});
       } catch {
-        o.logger?.warn("workflow_card_refresh_failed", { run: id });
+        o.logger?.warn("workflow_card_refresh_failed", { run: id, task: cardId });
       }
     }
   }

@@ -86,6 +86,7 @@ impl HandsRuntime {
         self.profiles
             .get(name)
             .map(|profile| profile.max_starts_per_day)
+            .filter(|&limit| limit > 0)
     }
 
     /// Build from api-rs's turn-token signer. The lease routes accept only

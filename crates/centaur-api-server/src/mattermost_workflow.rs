@@ -303,7 +303,7 @@ pub(crate) async fn command(
                     .profile
                     .as_deref()
                     .and_then(|p| state.hands()?.profile_daily_limit(p));
-                json!({"root_id":r.root_id,"author":r.author,"sandbox":r.sandbox,"started":r.started,
+                json!({"task_id":r.task_id,"root_id":r.root_id,"author":r.author,"sandbox":r.sandbox,"started":r.started,
                     "attachable":r.attachable(),"channel_terminal":r.channel_terminal,
                     "channel_controls":r.channel_controls,"status":r.status(limit)})
             })
@@ -654,6 +654,7 @@ mod tests {
         assert_eq!(view["hand"], hand);
         assert_eq!(view["model"], "test-model");
         assert_eq!(view["starts_left"], 4);
+        assert!(one(&pool, &cmd).await.unwrap().status(None)["starts_left"].is_null());
         assert_eq!(view["turns"], 5);
         assert!(view["remaining_seconds"].as_i64().unwrap() <= 900);
         assert!(!view.to_string().contains("private"));

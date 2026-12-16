@@ -765,7 +765,8 @@ export function createMattermostbot(
             );
             return answer("Check the workflow list before retrying.");
           }
-          await postCard(options, state, rule, post.id, run.run_id).catch(() => false);
+          const taskId = typeof run.task_id === "string" ? run.task_id : undefined;
+          await postCard(options, state, rule, post.id, run.run_id, taskId).catch(() => false);
           return answer("[Open run](" + origin + "/runs/" + run.run_id + ")");
         } catch {
           return answer("Could not confirm delivery. Check your workflow list.");
@@ -1472,10 +1473,11 @@ export async function handleWorkflowCommand(
     await thread.post("Could not confirm the workflow started. Check the workflow runs before retrying.");
     return true;
   }
+  const taskId = isJsonObject(data) ? stringValue(data.task_id) : undefined;
   if (
     options.runControl &&
     state &&
-    (await postCard(options, state, rule, message.id, runId).catch(() => false))
+    (await postCard(options, state, rule, message.id, runId, taskId).catch(() => false))
   )
     return true;
   await thread.post(`Started \`${rule.workflow}\` (run ${runId}). Reply here with \`${prefix} status\` to check progress. Request cancellation with \`${prefix} stop\`.`);

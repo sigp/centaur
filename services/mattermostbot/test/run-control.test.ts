@@ -425,3 +425,224 @@ test("commandless workflow rules expose sandbox runs to private channel members 
     server.stop(true);
   }
 });
+
+test("updateCards tracks cards by task_id across retries without posting duplicates", async () => {
+  const { options } = fixture(true, true);
+  const state = createMemoryState();
+  await state.connect();
+  const sandboxRule = {
+    channel: rule.channel,
+    workflow: "lighthouse_mainnet_ab",
+    title: "Lighthouse Live-Network A/B",
+    channel_terminal: true,
+    channel_controls: true,
+  };
+  options.workflowCommands = [sandboxRule];
+  const taskId = "22222222-2222-4222-8222-222222222222";
+  const attempt1 = "11111111-1111-4111-8111-111111111111";
+  const attempt2 = "33333333-3333-4333-8333-333333333333";
+  const secondTaskId = "44444444-4444-4444-8444-444444444444";
+  const secondTaskRun = "55555555-5555-4555-8555-555555555555";
+  const card1PostId = "p".repeat(26);
+  const card2PostId = "q".repeat(26);
+  const threadPosts: Record<string, Record<string, unknown>> = {};
+  const posted: Array<Record<string, unknown>> = [];
+  const patched: Array<{ postId: string; body: Record<string, unknown> }> = [];
+  let currentRuns: Run[] = [
+    {
+      task_id: taskId,
+      author: "",
+      root_id: root,
+      sandbox: true,
+      started: Math.floor(Date.now() / 1000) - 60,
+      attachable: true,
+      channel_terminal: true,
+      channel_controls: true,
+      status: { run_id: attempt1, state: "running", hand: "hnd_0123456789ab", turns: 4, max_turns: 48 },
+    },
+  ];
+  const baseFetch = options.fetch!;
+  options.fetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/workflows/mattermost/command")) {
+      return Response.json({ runs: currentRuns });
+    }
+    if (url.endsWith(`/api/v4/posts/${root}/thread`)) {
+      return Response.json({ order: Object.keys(threadPosts), posts: threadPosts });
+    }
+    if (url.endsWith("/api/v4/posts") && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      const newPostId = posted.length === 0 ? card1PostId : card2PostId;
+      posted.push(body);
+      threadPosts[newPostId] = {
+        id: newPostId,
+        channel_id: rule.channel,
+        root_id: root,
+        user_id: bot,
+        delete_at: 0,
+        create_at: Date.now() + posted.length,
+        ...body,
+      };
+      return Response.json({ id: newPostId });
+    }
+    const patchMatch = /\/api\/v4\/posts\/([a-z0-9]{26})\/patch$/.exec(url);
+    if (patchMatch && init?.method === "PUT") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      patched.push({ postId: patchMatch[1]!, body });
+      threadPosts[patchMatch[1]!] = { ...threadPosts[patchMatch[1]!], ...body };
+      return Response.json({ id: patchMatch[1]! });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    // Initial poll posts one card with live status and task_id.
+    await updateCards(options, state);
+    expect(posted).toHaveLength(1);
+    expect(patched).toHaveLength(0);
+    expect(posted[0]).toMatchObject({
+      root_id: root,
+      props: { centaur_run_id: attempt1, centaur_task_id: taskId },
+    });
+
+    // Workflow retry changes run_id while task_id stays the same: must patch in place, never post a duplicate.
+    currentRuns = [
+      {
+        ...currentRuns[0]!,
+        status: { ...currentRuns[0]!.status, run_id: attempt2, state: "sleeping", turns: 5 },
+      },
+    ];
+    await updateCards(options, state);
+    expect(posted).toHaveLength(1);
+    expect(patched).toHaveLength(1);
+    expect(patched[0]!.postId).toBe(card1PostId);
+    expect(patched[0]!.body).toMatchObject({
+      props: { centaur_run_id: attempt2, centaur_task_id: taskId },
+    });
+    expect(String(patched[0]!.body.message)).toContain("/runs/" + attempt2);
+
+    // Even if state is lost, thread recovery adopts the existing card by centaur_task_id instead of duplicating.
+    const freshState = createMemoryState();
+    await freshState.connect();
+    try {
+      currentRuns = [
+        {
+          ...currentRuns[0]!,
+          status: { ...currentRuns[0]!.status, run_id: attempt2, state: "running", turns: 6 },
+        },
+      ];
+      await updateCards(options, freshState);
+      expect(posted).toHaveLength(1);
+      expect(patched).toHaveLength(2);
+      expect(patched[1]!.postId).toBe(card1PostId);
+
+      // A genuinely separate workflow task in the same thread still gets its own card.
+      currentRuns = [
+        currentRuns[0]!,
+        {
+          task_id: secondTaskId,
+          author: "",
+          root_id: root,
+          sandbox: true,
+          started: Math.floor(Date.now() / 1000) - 5,
+          attachable: true,
+          channel_terminal: true,
+          channel_controls: true,
+          status: { run_id: secondTaskRun, state: "running", hand: "hnd_fedcba987654", turns: 1, max_turns: 48 },
+        },
+      ];
+      await updateCards(options, freshState);
+      expect(posted).toHaveLength(2);
+      expect(posted[1]).toMatchObject({
+        root_id: root,
+        props: { centaur_run_id: secondTaskRun, centaur_task_id: secondTaskId },
+      });
+    } finally {
+      await freshState.disconnect();
+    }
+  } finally {
+    await state.disconnect();
+  }
+});
+
+test("updateCards recovers a pre-upgrade card without centaur_task_id by Hand ID when a task retries", async () => {
+  const { options } = fixture(true, true);
+  const state = createMemoryState();
+  await state.connect();
+  const sandboxRule = {
+    channel: rule.channel,
+    workflow: "lighthouse_mainnet_ab",
+    title: "Lighthouse Live-Network A/B",
+    channel_terminal: true,
+    channel_controls: true,
+  };
+  options.workflowCommands = [sandboxRule];
+  const taskId = "66666666-6666-4666-8666-666666666666";
+  const oldAttempt = "77777777-7777-4777-8777-777777777777";
+  const newAttempt = "88888888-8888-4888-8888-888888888888";
+  const legacyPostId = "z".repeat(26);
+  const posted: unknown[] = [];
+  const patched: Array<{ postId: string; body: Record<string, unknown> }> = [];
+  const baseFetch = options.fetch!;
+  options.fetch = (async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/api/workflows/mattermost/command")) {
+      return Response.json({
+        runs: [
+          {
+            task_id: taskId,
+            author: "",
+            root_id: root,
+            sandbox: true,
+            started: Math.floor(Date.now() / 1000) - 1800,
+            attachable: true,
+            channel_terminal: true,
+            channel_controls: true,
+            status: { run_id: newAttempt, state: "sleeping", hand: "hnd_c595a5ca57ca", turns: 5, max_turns: 48 },
+          },
+        ],
+      });
+    }
+    if (url.endsWith(`/api/v4/posts/${root}/thread`)) {
+      return Response.json({
+        order: [legacyPostId],
+        posts: {
+          [legacyPostId]: {
+            id: legacyPostId,
+            channel_id: rule.channel,
+            root_id: root,
+            user_id: bot,
+            delete_at: 0,
+            create_at: Date.now() - 1800_000,
+            props: {
+              centaur_run_id: oldAttempt,
+              attachments: [{ text: "Hand `hnd_c595a5ca57ca` (leased) · profile `lighthouse-mainnet-ab`" }],
+            },
+          },
+        },
+      });
+    }
+    if (url.endsWith("/api/v4/posts") && init?.method === "POST") {
+      posted.push(JSON.parse(String(init.body)));
+      return Response.json({ id: "w".repeat(26) });
+    }
+    const patchMatch = /\/api\/v4\/posts\/([a-z0-9]{26})\/patch$/.exec(url);
+    if (patchMatch && init?.method === "PUT") {
+      patched.push({ postId: patchMatch[1]!, body: JSON.parse(String(init.body)) as Record<string, unknown> });
+      return Response.json({ id: patchMatch[1]! });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    await updateCards(options, state);
+    expect(posted).toHaveLength(0);
+    expect(patched).toHaveLength(1);
+    expect(patched[0]!.postId).toBe(legacyPostId);
+    expect(patched[0]!.body).toMatchObject({
+      props: { centaur_run_id: newAttempt, centaur_task_id: taskId },
+    });
+  } finally {
+    await state.disconnect();
+  }
+});

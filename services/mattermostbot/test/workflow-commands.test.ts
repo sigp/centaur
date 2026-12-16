@@ -1,5 +1,21 @@
 import { expect, test } from "bun:test";
-import { parseWorkflowCommands, parseWorkflowMention } from "../src/workflow-commands";
+import { parseWorkflowCommands, parseWorkflowMention, workflowStatusText } from "../src/workflow-commands";
+
+test("workflowStatusText hides the daily start counter when starts_left is null", () => {
+  const limited = workflowStatusText(
+    { state: "running", profile: "fast", hand: "hnd_0123456789ab", hand_state: "leased", starts_left: 2 },
+    "",
+    false,
+  );
+  expect(limited).toContain("2 shared profile starts left today (UTC).");
+
+  const unlimited = workflowStatusText(
+    { state: "running", profile: "fast", hand: "hnd_0123456789ab", hand_state: "leased", starts_left: null },
+    "",
+    false,
+  );
+  expect(unlimited).not.toContain("shared profile starts left today");
+});
 
 test("workflow commands require explicit configuration and a leading bot mention", () => {
   expect(parseWorkflowCommands()).toEqual([]);
