@@ -1884,11 +1884,12 @@ impl SessionRuntime {
     pub async fn stop_workflow_owned_sandboxes(
         &self,
         workflow_run_id: &str,
+        workflow_task_id: Option<&str>,
         reason: &str,
     ) -> Result<WorkflowSandboxCleanupReport, SessionRuntimeError> {
         let sandboxes = self
             .store
-            .list_workflow_owned_sandboxes(workflow_run_id)
+            .list_workflow_owned_sandboxes(workflow_run_id, workflow_task_id)
             .await?;
         let mut report = WorkflowSandboxCleanupReport::default();
 
@@ -1997,7 +1998,7 @@ impl SessionRuntime {
         if self.brain.is_some() || self.hand_releaser.is_some() {
             let owned_threads = self
                 .store
-                .list_workflow_owned_threads(workflow_run_id)
+                .list_workflow_owned_threads(workflow_run_id, workflow_task_id)
                 .await?;
             for thread_key in owned_threads {
                 if let Some(brain) = &self.brain
@@ -14075,7 +14076,7 @@ mod adoption_tests {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
         let runtime = runtime_with(&store, backend.clone());
         let report = runtime
-            .stop_workflow_owned_sandboxes(&workflow_run_id, "test")
+            .stop_workflow_owned_sandboxes(&workflow_run_id, None, "test")
             .await
             .expect("cleanup workflow sandboxes");
 
@@ -14323,7 +14324,7 @@ mod adoption_tests {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
         let runtime = runtime_with(&store, backend.clone());
         let report = runtime
-            .stop_workflow_owned_sandboxes(&workflow_run_id, "test")
+            .stop_workflow_owned_sandboxes(&workflow_run_id, None, "test")
             .await
             .expect("cleanup workflow sandboxes");
 
@@ -14368,7 +14369,7 @@ mod adoption_tests {
         backend.mark_stop_missing("sbx-missing");
         let runtime = runtime_with(&store, backend);
         let report = runtime
-            .stop_workflow_owned_sandboxes(&workflow_run_id, "test")
+            .stop_workflow_owned_sandboxes(&workflow_run_id, None, "test")
             .await
             .expect("cleanup workflow sandboxes");
 
@@ -14376,6 +14377,59 @@ mod adoption_tests {
         assert_eq!(
             store.get_session(&thread_key).await.unwrap().sandbox_id,
             None
+        );
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workflow_cleanup_matches_task_id_across_retry_attempts() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let attempt_1_run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let attempt_2_run_id = format!("run-{}", uuid::Uuid::new_v4());
+        let task_id = format!("task-{}", uuid::Uuid::new_v4());
+        let thread_key =
+            ThreadKey::parse(format!("test:wf-retry-{}", uuid::Uuid::new_v4())).unwrap();
+        store
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Nanocode,
+                None,
+                json!({
+                    "source": "absurd_workflow",
+                    "workflow_run_id": attempt_1_run_id,
+                    "workflow_task_id": task_id,
+                    "workflow_owned_thread": true,
+                }),
+                Default::default(),
+            )
+            .await
+            .expect("create session");
+
+        struct RecordingReleaser(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl HandReleaser for RecordingReleaser {
+            async fn release_thread(&self, thread_key: &str) -> Result<Option<String>, String> {
+                self.0.lock().unwrap().push(thread_key.to_owned());
+                Ok(Some("hnd_retry".to_owned()))
+            }
+        }
+
+        let releaser = Arc::new(RecordingReleaser(std::sync::Mutex::new(Vec::new())));
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with(&store, backend).with_hand_releaser(Some(releaser.clone()));
+
+        // Attempt 2 completes with a new run_id but the same task_id.
+        runtime
+            .stop_workflow_owned_sandboxes(&attempt_2_run_id, Some(&task_id), "workflow_completed")
+            .await
+            .expect("cleanup workflow hand across retry");
+
+        assert_eq!(
+            *releaser.0.lock().unwrap(),
+            vec![thread_key.as_str().to_owned()]
         );
         reset_test_store(&store).await;
     }
