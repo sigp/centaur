@@ -334,15 +334,15 @@ one and returns it:
   "title": "Editor",
   "body": "Ada prefers Neovim over VS Code for Rust work.",
   "occurred_at": "2024-01-02T09:00:00Z",
-  "readers": ["principal:prn_5CO4fITZ", "role:eng"],
+  "readers": ["principal:prn_5CO4fITZ"],
   "metadata": { "topic": "tools" }
 }
 ```
 
 `body` is required and must not be blank; the other fields are optional and unknown fields are
-rejected. `readers` defaults to the writer alone, and may name only `public`,
-the writer, and its roles, by opaque or foreign ID. The table's limits
-apply. The service names each document by a UUIDv7, its `external_id`:
+rejected. `readers` defaults to the writer alone, and may name only the writer itself (by opaque or
+foreign ID) or an empty list to hide the document; publishing to `public` or `role:*` is rejected
+with 403. The table's limits apply. The service names each document by a UUIDv7, its `external_id`:
 
 ```json
 {
@@ -351,7 +351,7 @@ apply. The service names each document by a UUIDv7, its `external_id`:
   "title": "Editor",
   "body": "Ada prefers Neovim over VS Code for Rust work.",
   "occurred_at": "2024-01-02T09:00:00Z",
-  "readers": ["principal:prn_5CO4fITZ", "role:eng"],
+  "readers": ["principal:prn_5CO4fITZ"],
   "metadata": { "topic": "tools" },
   "written_by": "prn_5CO4fITZ",
   "created_at": "2024-01-02T09:00:01Z",

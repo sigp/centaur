@@ -4,8 +4,11 @@
 //! Any principal can create a document in any source. The service names it
 //! by a UUIDv7 and records the principal as its writer; only the writer can
 //! reach it through these endpoints, and every other principal gets 404.
-//! Readers default to the writer and may name only `public`, the writer, or
-//! its roles. Rows written directly to the table have no writer and cannot be reached here.
+//! Readers default to the writer and may name only the writer itself (or an
+//! empty list to hide the document). Publishing to `public` or `role:*` is
+//! rejected on this API so a DM or private channel cannot exfiltrate private
+//! data into shared or public search results. Rows written directly to the
+//! table have no writer and cannot be reached here.
 //! Documents are searched and read through `/query` and `/documents`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +34,7 @@ use crate::{
     config::CUSTOM_PROJECT_TASK,
     credentials::PrincipalIdentity,
     custom_documents::CustomProjectParams,
-    query::{ApiError, QueryState, authenticate, custom_readers, principal_oid},
+    query::{ApiError, QueryState, authenticate, principal_oid},
     telemetry,
 };
 
@@ -391,8 +394,10 @@ fn writer(identity: &PrincipalIdentity) -> Result<String, ApiError> {
     principal_oid(identity).ok_or(ApiError::Internal)
 }
 
-/// The requested readers, which may name only everyone, the writer, and its
-/// roles, or the writer alone by default.
+/// The requested readers, restricted to the writer's own principal (or empty
+/// to hide the document). Rejects `public`, `role:*`, and other principals so
+/// a compromised DM or private channel cannot publish private data to shared
+/// roles or public principals.
 fn readers(
     identity: &PrincipalIdentity,
     writer: &str,
@@ -401,10 +406,13 @@ fn readers(
     let Some(requested) = requested else {
         return Ok(vec![format!("principal:{writer}")]);
     };
-    let allowed = custom_readers(identity);
+    let mut allowed = vec![format!("principal:{writer}")];
+    if let Some(foreign_id) = &identity.principal_foreign_id {
+        allowed.push(format!("principal:{foreign_id}"));
+    }
     if let Some(reader) = requested.iter().find(|reader| !allowed.contains(reader)) {
         return Err(ApiError::Forbidden(format!(
-            "reader {reader:?} is neither public, you, nor one of your roles"
+            "reader {reader:?} is not your principal; custom documents may only be readable by their writer"
         )));
     }
     Ok(requested.to_vec())
@@ -566,14 +574,27 @@ mod tests {
         assert_eq!(document.metadata["written_by"], "prn_5CO4fITZ");
         assert!(found(pool, &bob(), "neovim").await.is_empty());
 
-        // Other principals cannot reach it, even when they can read it.
-        let replacement = request(json!({ "body": "Ada prefers Helix", "readers": ["role:eng"] }));
+        // Other principals cannot reach or replace it, and role/public writes are forbidden.
+        let replacement = request(json!({ "body": "Ada prefers Helix" }));
         assert_eq!(
             replace(pool, &bob(), "memory", id, &replacement)
                 .await
                 .unwrap_err(),
             ApiError::NotFound
         );
+        for forbidden in [json!(["role:eng"]), json!(["public"])] {
+            assert!(matches!(
+                replace(
+                    pool,
+                    &ada(),
+                    "memory",
+                    id,
+                    &request(json!({ "body": "Ada prefers Helix", "readers": forbidden })),
+                )
+                .await,
+                Err(ApiError::Forbidden(_))
+            ));
+        }
         let replaced = replace(pool, &ada(), "memory", id, &replacement)
             .await
             .unwrap();
@@ -582,24 +603,9 @@ mod tests {
             ("", "pending")
         );
         project().await.unwrap();
-        assert_eq!(found(pool, &bob(), "helix").await, ["Ada prefers Helix"]);
+        assert_eq!(found(pool, &ada(), "helix").await, ["Ada prefers Helix"]);
+        assert!(found(pool, &bob(), "helix").await.is_empty());
         assert!(found(pool, &carol(), "helix").await.is_empty());
-
-        // A public document is readable by every principal.
-        let public = create(
-            pool,
-            &ada(),
-            "memory",
-            &request(json!({ "body": "Ada prefers Zed", "readers": ["public"] })),
-        )
-        .await
-        .unwrap();
-        assert_eq!(public.readers, ["public"]);
-        project().await.unwrap();
-        assert_eq!(found(pool, &carol(), "zed").await, ["Ada prefers Zed"]);
-        delete(pool, &ada(), "memory", &public.external_id)
-            .await
-            .unwrap();
         for result in [
             delete(pool, &bob(), "memory", id).await,
             delete(pool, &ada(), "notes", id).await,
@@ -654,7 +660,7 @@ mod tests {
 
         // Deleting removes the document from search at once.
         delete(pool, &ada(), "memory", id).await.unwrap();
-        assert!(found(pool, &bob(), "helix").await.is_empty());
+        assert!(found(pool, &ada(), "helix").await.is_empty());
         assert!(listed(pool, &ada(), id).await.is_none());
 
         // Rows written directly to the table have no writer to reach them.
@@ -690,8 +696,6 @@ mod tests {
 
         for readers in [
             json!(["principal:prn_5CO4fITZ", "principal:ada"]),
-            json!(["role:role_1Uc5uCJR", "role:eng"]),
-            json!(["public"]),
             json!([]),
         ] {
             assert_eq!(
@@ -703,7 +707,14 @@ mod tests {
                 readers
             );
         }
-        for reader in ["principal:prn_xUC2fVYG", "role:sales", "user:ada"] {
+        for reader in [
+            "public",
+            "role:role_1Uc5uCJR",
+            "role:eng",
+            "principal:prn_xUC2fVYG",
+            "role:sales",
+            "user:ada",
+        ] {
             assert!(
                 matches!(
                     write(json!({ "body": "note", "readers": [reader] })).await,

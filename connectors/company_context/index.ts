@@ -74,8 +74,8 @@ export interface CustomDocumentInput {
   /** RFC 3339 time the content occurred, used by search time filters. */
   occurred_at?: string;
   /**
-   * Who can read it: `public`, `principal:<your id>`, or `role:<one of your roles>`.
-   * Defaults to the writer alone; an empty list hides the document from everyone.
+   * Who can read it: only `principal:<your id>` (defaults to the writer alone), or an empty list
+   * `[]` to hide the document. Publishing to `public` or `role:*` is rejected by the API.
    */
   readers?: string[];
   /** JSON object returned with the document and matched by the search `metadata` filter. */
@@ -171,7 +171,7 @@ export async function read_document(args: { document_id: string }, ctx: Ctx): Pr
 }
 
 /**
- * Create a custom document in `source`, readable only by the caller unless `readers` is set.
+ * Create a custom document in `source`, readable only by the caller (or hidden if `readers: []`).
  * Returns it with its new `external_id`; it is searchable once `status` is `projected`,
  * usually within seconds. In a channel session the caller is the channel's principal.
  */
