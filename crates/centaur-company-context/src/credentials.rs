@@ -1,7 +1,7 @@
 use std::{str::FromStr, sync::Arc};
 
-use active_record_encryption::ActiveRecordEncryption;
 use anyhow::{Context, Result, bail};
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, Utc};
 use sqlx::{
     PgPool, Row,
@@ -59,7 +59,7 @@ const SLACK_BOT_CONVERSATION_TYPES: [&str; 2] = ["public_channel", "private_chan
 #[derive(Clone)]
 pub struct ConsoleCredentials {
     pool: PgPool,
-    encryption: Arc<ActiveRecordEncryption>,
+    encryption: Arc<SecretCipher>,
     /// Whether Drive sync is scheduled; readiness requires a Drive credential
     /// only then.
     drive_enabled: bool,
@@ -142,12 +142,20 @@ impl ConsoleCredentials {
             .connect_with(options)
             .await
             .context("connect to Console database")?;
+        let encryption = Arc::new(
+            SecretCipher::from_env_with_legacy(
+                config.active_record_primary_key.as_deref(),
+                config.active_record_key_derivation_salt.as_deref(),
+            )
+            .context("configure Console database encryption")?,
+        );
+        encryption
+            .verify_kms_auth()
+            .await
+            .context("verify Cloud KMS workload identity authentication")?;
         let credentials = Self {
             pool,
-            encryption: Arc::new(ActiveRecordEncryption::new(
-                &config.active_record_primary_key,
-                &config.active_record_key_derivation_salt,
-            )),
+            encryption,
             drive_enabled: config.drive_enabled,
             google_oauth_app_slug: config.google_oauth_app_slug.clone(),
             granola_oauth_app_slug: config.granola_oauth_app_slug.clone(),
@@ -289,7 +297,8 @@ impl ConsoleCredentials {
         Ok(GoogleCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Google broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Google broker access token")
+                .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
                 .unwrap_or_default(),
@@ -390,7 +399,8 @@ impl ConsoleCredentials {
         Ok(GranolaCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")
+                .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
                 .unwrap_or_default(),
@@ -564,7 +574,8 @@ impl ConsoleCredentials {
         Ok(SlackCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")
+                .await?,
             conversation_types: conversation_types(&scopes, &self.slack_conversation_types),
             can_read_files: scopes.iter().any(|scope| scope == "files:read"),
         })
@@ -602,8 +613,26 @@ impl ConsoleCredentials {
                    CASE WHEN EXISTS (
                        SELECT 1 FROM oauth_apps app
                        WHERE app.provider = 'slack' AND app.slug = $4 AND app.enabled = TRUE
-                   ) THEN NULLIF(BTRIM(p.slack_user_id), '') END AS slack_user_id,
-                   NULLIF(BTRIM(p.slack_team_id), '') AS slack_team_id,
+                   ) THEN COALESCE(
+                       NULLIF(BTRIM(p.slack_user_id), ''),
+                       (
+                           SELECT NULLIF(BTRIM(ui.subject), '')
+                           FROM user_identities ui
+                           WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack'
+                           ORDER BY ui.email_verified DESC, ui.id ASC
+                           LIMIT 1
+                       )
+                   ) END AS slack_user_id,
+                   COALESCE(
+                       NULLIF(BTRIM(p.slack_team_id), ''),
+                       (
+                           SELECT NULLIF(BTRIM(ui.team_id), '')
+                           FROM user_identities ui
+                           WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack'
+                           ORDER BY ui.email_verified DESC, ui.id ASC
+                           LIMIT 1
+                       )
+                   ) AS slack_team_id,
                    CASE WHEN EXISTS (
                        SELECT 1 FROM oauth_apps app
                        WHERE app.provider = 'slack' AND app.slug = $4 AND app.enabled = TRUE
@@ -663,11 +692,16 @@ impl ConsoleCredentials {
         self.pool.close().await;
     }
 
-    fn decrypt_required(&self, encrypted: Option<String>, description: &str) -> Result<String> {
+    async fn decrypt_required(
+        &self,
+        encrypted: Option<String>,
+        description: &str,
+    ) -> Result<String> {
         let encrypted = encrypted.with_context(|| format!("{description} is absent"))?;
         let value = self
             .encryption
             .decrypt(&encrypted)
+            .await
             .with_context(|| format!("decrypt {description}"))?;
         if value.trim().is_empty() {
             bail!("{description} is empty");
@@ -711,7 +745,7 @@ mod tests {
         .unwrap();
         ConsoleCredentials {
             pool: pool.clone(),
-            encryption: Arc::new(ActiveRecordEncryption::new("primary", "salt")),
+            encryption: Arc::new(SecretCipher::legacy_only("primary", "salt")),
             drive_enabled: true,
             google_oauth_app_slug: "google".to_owned(),
             granola_oauth_app_slug: "granola".to_owned(),
@@ -762,7 +796,11 @@ mod tests {
             r#"
             CREATE TABLE principals (
                 id bigint PRIMARY KEY, labels jsonb NOT NULL DEFAULT '{}', slack_user_id text,
-                slack_team_id text, foreign_id text
+                slack_team_id text, foreign_id text, console_user_id bigint
+            );
+            CREATE TABLE user_identities (
+                id bigint PRIMARY KEY, user_id bigint NOT NULL, provider text NOT NULL,
+                subject text NOT NULL, team_id text, email_verified boolean NOT NULL DEFAULT false
             );
             CREATE TABLE roles (id bigint PRIMARY KEY, foreign_id text);
             CREATE TABLE principal_roles (principal_id bigint, role_id bigint);
@@ -781,7 +819,7 @@ mod tests {
                 history_enabled boolean NOT NULL DEFAULT false
             );
 
-            INSERT INTO principals VALUES
+            INSERT INTO principals (id, labels, slack_user_id, slack_team_id, foreign_id) VALUES
                 (1, '{}', 'U-ADA', 'T1', 'ada'),
                 (2, '{"google_subject": "G-BOB"}', NULL, NULL, NULL);
             INSERT INTO roles VALUES (1, 'eng'), (2, NULL);
@@ -951,7 +989,7 @@ mod tests {
         assert!(credentials.ready().await);
 
         // A live Drive credential makes a deployment that syncs Drive ready.
-        let access_token = credentials.encryption.encrypt("token").unwrap();
+        let access_token = credentials.encryption.encrypt("token").await.unwrap();
         sqlx::query(
             r#"
             INSERT INTO broker_credentials (id, oauth_app_id, access_token, scopes)

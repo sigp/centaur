@@ -9,6 +9,9 @@ use sqlx::{PgPool, Row};
 
 use crate::{Result, areas::principals::like_pattern};
 
+/// Active owners of verified DMs. Proxy identity and grants must agree.
+pub const DM_OWNERS_SQL: &str = include_str!("../sql/mattermost_dm_owners.sql");
+
 /// The env vars api-rs reads to reach Mattermost as the bot.
 pub const BASE_URL_ENV: &str = "MATTERMOST_BASE_URL";
 pub const BOT_TOKEN_ENV: &str = "MATTERMOST_BOT_TOKEN";

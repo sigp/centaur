@@ -10,9 +10,8 @@ use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource,
     EnvVar as K8sEnvVar, HTTPGetAction, KeyToPath, Pod, PodSecurityContext, PodSpec,
     PodTemplateSpec, Probe, ProjectedVolumeSource, ResourceClaim as K8sResourceClaim,
-    ResourceRequirements as K8sResourceRequirements, SecretEnvSource, SecretProjection,
-    SecurityContext, Service, ServicePort, ServiceSpec, Sysctl, Volume, VolumeMount,
-    VolumeProjection,
+    ResourceRequirements as K8sResourceRequirements, SecretProjection, SecurityContext, Service,
+    ServicePort, ServiceSpec, Sysctl, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -52,6 +51,7 @@ const PROXY_TLS_MODE: &str = "mitm";
 const PROXY_TLS_CA_CERT_PATH: &str = "/etc/iron-proxy/ca.crt";
 const PROXY_TLS_CA_KEY_PATH: &str = "/etc/iron-proxy/ca.key";
 const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
+const PROXY_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const PROXY_LOG_LEVEL: &str = "info";
 // iron-proxy binds ports below 1024 (DNS on PROXY_DNS_LISTEN) with every
@@ -108,8 +108,8 @@ pub struct IronProxyConfig {
     pub ca_key_secret_name: String,
     /// Entry in `ca_key_secret_name` holding the PEM CA private key.
     pub ca_key_secret_key: String,
-    pub env_from_secret_names: Vec<String>,
-    pub extra_env: BTreeMap<String, String>,
+    pub env_from: Vec<EnvFromSource>,
+    pub extra_env: Vec<K8sEnvVar>,
     pub upstream_deny_cidrs: Vec<String>,
     /// SSH listener settings for paired proxies; `None` leaves SSH off.
     pub ssh: Option<crate::ssh::SshProxyConfig>,
@@ -155,8 +155,8 @@ impl IronProxyConfig {
             ca_cert_secret_key: CA_CERT_FILE.to_owned(),
             ca_key_secret_name: ca_key_secret_name.into(),
             ca_key_secret_key: CA_KEY_FILE.to_owned(),
-            env_from_secret_names: Vec::new(),
-            extra_env: BTreeMap::new(),
+            env_from: Vec::new(),
+            extra_env: Vec::new(),
             upstream_deny_cidrs: Vec::new(),
             ssh: None,
             database_cidrs: Vec::new(),
@@ -279,7 +279,15 @@ impl AgentSandboxBackend {
         })?;
         let pg = self.resolved_pg();
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
-        let labels = spec.iron_control_proxy_labels.clone();
+        let mut labels = spec.iron_control_proxy_labels.clone();
+        if centaur_sandbox_core::is_codemode_workload(&spec.labels) {
+            labels.insert(
+                centaur_sandbox_core::WORKLOAD_LABEL.to_owned(),
+                centaur_sandbox_core::CODEMODE_WORKLOAD.to_owned(),
+            );
+        } else {
+            labels.remove(centaur_sandbox_core::WORKLOAD_LABEL);
+        }
 
         Ok(Some(self.resolved_iron_proxy_for_principal(
             id,
@@ -366,11 +374,23 @@ impl AgentSandboxBackend {
         let pg = self.resolved_pg_for_recreation(Some(&sandbox));
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
         let observability_enabled = sandbox_observability_enabled(&sandbox);
+        let mut labels = BTreeMap::new();
+        if sandbox
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(centaur_sandbox_core::is_codemode_workload)
+        {
+            labels.insert(
+                centaur_sandbox_core::WORKLOAD_LABEL.to_owned(),
+                centaur_sandbox_core::CODEMODE_WORKLOAD.to_owned(),
+            );
+        }
         Ok(Some(self.resolved_iron_proxy_for_principal(
             id,
             principal_id,
             requester_principal_id,
-            BTreeMap::new(),
+            labels,
             ResolvedIronProxyRuntime {
                 pg,
                 replace_placeholders,
@@ -1886,6 +1906,7 @@ fn iron_proxy_env_vars(
             "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
             PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
         ),
+        ("IRON_PROXY_USER_AGENT", PROXY_USER_AGENT.to_owned()),
         ("IRON_DNS_LISTEN", PROXY_DNS_LISTEN.to_owned()),
         ("IRON_DNS_PROXY_IP", PROXY_DNS_PROXY_IP.to_owned()),
         ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
@@ -1904,8 +1925,8 @@ fn iron_proxy_env_vars(
             ),
         );
     }
-    for (name, value) in &iron_proxy.extra_env {
-        env.insert(name.clone(), env_var(name, value));
+    for var in &iron_proxy.extra_env {
+        env.insert(var.name.clone(), var.clone());
     }
     // Single-listener Postgres local config. The control plane owns every
     // upstream DSN + role (the pg_dsn secrets) and multiplexes them through this
@@ -1933,19 +1954,7 @@ fn iron_proxy_env_vars(
 }
 
 fn iron_proxy_env_from(iron_proxy: &IronProxyConfig) -> Option<Vec<EnvFromSource>> {
-    (!iron_proxy.env_from_secret_names.is_empty()).then(|| {
-        iron_proxy
-            .env_from_secret_names
-            .iter()
-            .map(|name| EnvFromSource {
-                secret_ref: Some(SecretEnvSource {
-                    name: name.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .collect()
-    })
+    (!iron_proxy.env_from.is_empty()).then(|| iron_proxy.env_from.clone())
 }
 
 fn iron_proxy_volumes(iron_proxy: &IronProxyConfig) -> Vec<Volume> {

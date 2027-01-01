@@ -16,6 +16,9 @@ use crate::model::{self, ConsoleModel};
 #[derive(Clone, Debug)]
 pub struct PrincipalView {
     pub row: PrincipalRow,
+    /// Resolved Slack user ID (from `user_identities` for `kind = 'user'`, or
+    /// `row.slack_user_id` for other kinds).
+    pub slack_user_id: Option<String>,
     pub direct_permissions: Vec<super::PermissionRow>,
     /// Role permissions of every assigned role, ordered by permission id.
     pub role_permissions: Vec<super::PermissionRow>,
@@ -106,8 +109,24 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
         super::mattermost::direct_permissions(pool, Grantee::Principal(row.id)).await?;
     let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
     let mattermost_role_permissions = super::mattermost::role_permissions(pool, &role_ids).await?;
+    let slack_user_id = if row.kind == "user"
+        && let Some(uid) = row.console_user_id
+    {
+        sqlx::query_scalar(
+            "SELECT NULLIF(btrim(subject), '') FROM user_identities \
+             WHERE user_id = $1 AND provider = 'slack' \
+             ORDER BY email_verified DESC, id ASC LIMIT 1",
+        )
+        .bind(uid)
+        .fetch_optional(pool)
+        .await?
+        .flatten()
+    } else {
+        row.slack_user_id.clone()
+    };
     Ok(PrincipalView {
         row,
+        slack_user_id,
         direct_permissions,
         role_permissions,
         roles,
@@ -248,7 +267,7 @@ pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayloa
     ConsolePrincipalPayload {
         principal: PrincipalPayload::from(view),
         kind: view.row.kind.clone(),
-        slack_user_id: view.row.slack_user_id.clone(),
+        slack_user_id: view.slack_user_id.clone(),
         roles: view.roles.iter().map(role_summary).collect(),
         inherited_slack_channel_permissions: permissions_payload(&view.role_permissions, true),
         inherited_mattermost_channel_permissions: super::mattermost::merge_permissions(

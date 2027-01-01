@@ -28,9 +28,10 @@ use centaur_codemode_protocol::{
     },
 };
 use nanocode::{
-    session_host::TurnState,
+    durability::Sql,
+    session_host::{SessionLog, TurnState},
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
-    turnlog::{EffectClass, Effects, OneLog},
+    turnlog::{EffectClass, Effects},
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -164,6 +165,7 @@ pub fn effects() -> Effects {
         .declare(tools::LOAD, EffectClass::None)
         .declare(tools::EXECUTE, EffectClass::External)
         .declare("list_agents", EffectClass::None)
+        .declare("list_agent_models", EffectClass::None)
         .declare("wait_agent", EffectClass::None)
         .declare("list_models", EffectClass::None)
 }
@@ -583,7 +585,7 @@ pub trait Turns: Send + Sync {
     fn running(&self) -> RunningFuture<'_>;
 }
 
-impl Turns for OneLog {
+impl<H: Sql + Send + Sync + ?Sized + 'static> Turns for SessionLog<H> {
     fn running(&self) -> RunningFuture<'_> {
         Box::pin(async move {
             #[derive(Default, Deserialize)]
@@ -1133,32 +1135,31 @@ pub(crate) mod tests {
 
     #[test]
     fn the_session_log_journals_only_cells() {
-        use nanocode::turnlog::{MemoryLog, Policy};
+        use nanocode::gates::{ClaudeExtract, GateStateStore, log::MemoryGates};
+        use nanocode::turnlog::EffectGate;
         let runtime = nanocode_executor::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let policy = Policy {
-                effects: effects(),
-                ..Policy::default()
-            };
             let session_id = uuid::Uuid::now_v7().to_string();
-            let logs = crate::worker::thread_logs(Arc::new(MemoryLog::new()));
-            let parts = crate::worker::open_turnlog(&logs, &session_id, &policy)
-                .await
-                .unwrap();
-            assert_eq!(parts.gate.effect(tools::SEARCH), EffectClass::None);
-            assert_eq!(parts.gate.effect(tools::LOAD), EffectClass::None);
-            assert_eq!(parts.gate.effect(tools::EXECUTE), EffectClass::External);
-            assert!(parts.gate.effect(tools::EXECUTE).needs_row());
-            assert!(!parts.gate.effect(tools::SEARCH).needs_row());
+            let facts = crate::worker::gate_facts(
+                Arc::new(MemoryGates::new()),
+                effects(),
+                Arc::new(ClaudeExtract::new(Vec::new())),
+            );
+            let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts))).unwrap();
+            assert_eq!(facts.effect(tools::SEARCH), EffectClass::None);
+            assert_eq!(facts.effect(tools::LOAD), EffectClass::None);
+            assert_eq!(facts.effect(tools::EXECUTE), EffectClass::External);
+            assert!(facts.effect(tools::EXECUTE).needs_row());
+            assert!(!facts.effect(tools::SEARCH).needs_row());
             // The first store in the process starts nanocode's shared store
             // runtime from a task on this runtime. Wait for the store to answer
             // so that task runs before this runtime drops; otherwise later
             // stores in this test binary report "shared durability store
             // stopped".
-            assert!(parts.store.summary(&session_id).await.unwrap().is_none());
+            assert!(store.summary(&session_id).await.unwrap().is_none());
         });
     }
 
@@ -1373,11 +1374,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// Ed25519 test keys, as PEM.
+    /// ECDSA P-384 test keys, as PEM.
     pub(crate) mod keys {
         use aws_lc_rs::{
             encoding::AsDer,
-            signature::{Ed25519KeyPair, KeyPair},
+            signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
         };
         use base64::Engine as _;
 
@@ -1394,9 +1395,13 @@ pub(crate) mod tests {
 
         /// A fresh (private PEM, public PEM) pair.
         pub(crate) fn pair() -> (String, String) {
-            let pkcs8 =
-                Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
-            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+                &ECDSA_P384_SHA384_FIXED_SIGNING,
+                &aws_lc_rs::rand::SystemRandom::new(),
+            )
+            .unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
             let spki = pair.public_key().as_der().unwrap();
             (
                 pem("PRIVATE KEY", pkcs8.as_ref()),

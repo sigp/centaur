@@ -22,6 +22,7 @@ function makeTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
     direct_message_user_id: null,
     delivery_providers: ["mattermost"],
     cron_expression: "0 9 * * *",
+    run_at: null,
     timezone: "America/Los_Angeles",
     schedule_preset: "daily",
     schedule_label: "Daily at 9:00 PT",

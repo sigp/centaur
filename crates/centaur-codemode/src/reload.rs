@@ -37,7 +37,9 @@ impl Reloader {
         if revision == engine.catalog().revision {
             return false;
         }
-        match catalog::Catalog::load(&self.roots, engine.catalog().files) {
+        let current = engine.catalog();
+        match catalog::Catalog::load_with_mcp(&self.roots, current.files, current.include_mcp_only)
+        {
             Ok(catalog) if catalog.connectors.is_empty() => {
                 tracing::warn!("catalog reload found no connectors; keeping the loaded catalog");
                 false
@@ -63,12 +65,17 @@ impl Reloader {
 
     /// Check every interval, for as long as the process lives.
     pub async fn run(self, engine: Engine) {
-        let mut ticker = tokio::time::interval(self.interval);
+        let reloader = Arc::new(self);
+        let mut ticker = tokio::time::interval(reloader.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            self.once(&engine);
+            let reloader = Arc::clone(&reloader);
+            let engine = engine.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || reloader.once(&engine)).await {
+                tracing::warn!(%error, "catalog reload task failed");
+            }
         }
     }
 }

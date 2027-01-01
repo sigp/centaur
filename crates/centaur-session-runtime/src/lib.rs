@@ -1020,6 +1020,53 @@ impl SessionRuntime {
         Ok(self.store.get_session(thread_key).await?)
     }
 
+    /// Load the persisted JSON metadata for a session.
+    pub async fn session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Value, SessionRuntimeError> {
+        Ok(self.store.get_session_metadata(thread_key).await?)
+    }
+
+    /// Merge top-level fields into a session's persisted JSON metadata.
+    pub async fn merge_session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+        patch: &Value,
+    ) -> Result<(), SessionRuntimeError> {
+        Ok(self.store.merge_session_metadata(thread_key, patch).await?)
+    }
+
+    /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
+    pub async fn brain_thread_status(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<brain::ThreadStatus, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain.thread_status(thread_key).await?)
+    }
+
+    /// Open a `nanocode` thread's event stream from `centaur-brain`.
+    pub async fn brain_events(
+        &self,
+        thread_key: &ThreadKey,
+        after_event_id: i64,
+        execution_id: Option<&str>,
+    ) -> Result<brain::BrainEventStream, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain
+            .events(thread_key, after_event_id, execution_id)
+            .await?)
+    }
+
     fn resolve_stored_persona(
         &self,
         persona_id: Option<&str>,
@@ -2639,7 +2686,7 @@ impl SessionRuntime {
             }
         }
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
-        // the user's `slack_dm` principal and the bot's principal layers below
+        // the user's `user` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
         let fallback_principal = if thread_key.is_slack_dm() {
             resolved_bot
@@ -2861,6 +2908,31 @@ impl SessionRuntime {
                     ))
                 });
         }
+        if thread_key.as_str().starts_with("mcp-subagent:")
+            && let Ok(metadata) = self.store.get_session_metadata(thread_key).await
+            && let Some(slug) = metadata
+                .get("bot_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return source
+                .bot_config(slug)
+                .await
+                .map(|cfg| {
+                    cfg.map(|mut c| {
+                        // MCP subagents always run strictly under the caller's
+                        // principal — never layer the bot's own principal.
+                        c.principal_id = None;
+                        (c, true)
+                    })
+                })
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load config for bot {slug:?}: {error}"
+                    ))
+                });
+        }
         let Some(principal) = session.iron_control_principal.as_deref() else {
             return Ok(None);
         };
@@ -3023,7 +3095,7 @@ impl SessionRuntime {
 
     /// Mint an alternate Code Mode token bound strictly to a named Slack bot's
     /// principal (no fallback or requester), for 1:1 DMs where the primary
-    /// token is the user's `slack_dm` principal.
+    /// token is the user's `user` principal.
     async fn brain_bot_tool_token(
         &self,
         thread_key: &ThreadKey,
@@ -4892,18 +4964,6 @@ impl SessionRuntime {
         let thread_key = &execution.thread_key;
         let execution_id = execution.execution_id.as_str();
         if execution.status == ExecutionStatus::Queued {
-            // A queued request from the removed MCP v1 tool host carries a
-            // tool-host protocol line that no harness understands.
-            if is_legacy_mcp_tool_host_execution(execution) {
-                self.fail_orphaned_execution(
-                    thread_key,
-                    execution_id,
-                    "",
-                    "MCP v1 tool host calls are no longer supported",
-                )
-                .await;
-                return Ok(OrphanAdoption::Failed);
-            }
             // mark_execution_running is an atomic claim, so a periodic scan
             // can safely race the accepting process without double delivery.
             let request = match self.store.execution_request(execution_id).await {
@@ -8475,16 +8535,6 @@ fn nonzero_duration_millis(value: u64) -> Result<Duration, SessionRuntimeError> 
     Ok(Duration::from_millis(value))
 }
 
-/// Executions created by the removed MCP v1 tool host are marked with
-/// `mcp_tool_host_call` metadata.
-fn is_legacy_mcp_tool_host_execution(execution: &SessionExecution) -> bool {
-    execution
-        .metadata
-        .get("mcp_tool_host_call")
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
 /// The system prompt section listing Console skills, one line each; `None`
 /// when there are none.
 fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
@@ -8557,6 +8607,12 @@ fn proxy_labels_from_session_metadata(
         && let Some(channel_id) = slack_conversation_id(thread_key)
     {
         labels.insert("centaur.slack_channel_id".to_owned(), channel_id.to_owned());
+    }
+    if thread_key.is_slack_dm()
+        && !thread_key.as_str().starts_with("slack:bot:")
+        && metadata.get("api_client_id").is_none()
+    {
+        labels.insert("centaur.slack_dm".to_owned(), "true".to_owned());
     }
     labels
 }
@@ -9766,7 +9822,7 @@ mod tests {
             .with_codemode_token_signer(Some(signer))
             .with_system_prompt_source(Some(Arc::new(BotPrompts)));
 
-        // DM with named bot -> user's slack_dm principal is primary, bot is fallback.
+        // DM with named bot -> user's `user` principal is primary, bot is fallback.
         let dm_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
         let mut dm_session = nanocode_test_session(&dm_key);
         dm_session.iron_control_principal = Some("prn_user_dm".to_owned());
@@ -10765,31 +10821,6 @@ mod tests {
             resolve_session_harness(&default_codex, None, None),
             &HarnessType::Codex
         );
-    }
-
-    #[test]
-    fn legacy_mcp_tool_host_executions_are_recognized_by_metadata() {
-        let now = OffsetDateTime::now_utc();
-        let execution = |metadata: Value| SessionExecution {
-            execution_id: "exe-1".to_owned(),
-            idempotency_key: None,
-            thread_key: ThreadKey::parse("mcp:prn_test").unwrap(),
-            status: ExecutionStatus::Queued,
-            metadata,
-            error: None,
-            created_at: now,
-            updated_at: now,
-            started_at: None,
-            completed_at: None,
-        };
-
-        assert!(is_legacy_mcp_tool_host_execution(&execution(
-            json!({"mcp_tool_host_call": true, "tool": "slack"})
-        )));
-        assert!(!is_legacy_mcp_tool_host_execution(&execution(json!({}))));
-        assert!(!is_legacy_mcp_tool_host_execution(&execution(
-            json!({"mcp_tool_host_call": false})
-        )));
     }
 
     #[test]

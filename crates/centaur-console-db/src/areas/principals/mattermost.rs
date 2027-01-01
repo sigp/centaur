@@ -342,7 +342,7 @@ mod tests {
         .unwrap();
         let principal: i64 = sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'mm', 'user', '{}'::jsonb, $2, now(), now()) RETURNING id",
+             VALUES ($1, 'mm', 'mattermost_channel', '{}'::jsonb, $2, now(), now()) RETURNING id",
         )
         .bind(format!("mm-perms-p-{suffix}"))
         .bind(user)

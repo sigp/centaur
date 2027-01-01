@@ -12,12 +12,31 @@ use crate::{ApiError, models::ProxyRecord, tokens::CODEMODE_SANDBOX_ID};
 fn principal_fields(principal: &str, fallback_clause: &str) -> String {
     format!(
         "pr.sync_config_cache_version AS principal_cache_version, \
-         to_jsonb(pr) AS principal, u.email AS console_user_email, u.id AS console_user_id, \
+         CASE WHEN pr.kind = 'user' THEN \
+             to_jsonb(pr) || jsonb_build_object( \
+                 'slack_user_id', ( \
+                     SELECT NULLIF(btrim(ui.subject), '') FROM user_identities ui \
+                     WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                     ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                 ), \
+                 'slack_team_id', ( \
+                     SELECT NULLIF(btrim(ui.team_id), '') FROM user_identities ui \
+                     WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                     ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                 ), \
+                 'slack_email', u.email \
+             ) \
+         ELSE to_jsonb(pr) END AS principal, \
+         u.email AS console_user_email, u.id AS console_user_id, \
          COALESCE(u.admin, false) AS console_user_admin, u.status AS console_user_status, \
+         COALESCE(pr.kind = 'user', false) AS slack_bot_home_team, \
          EXISTS ( \
              SELECT 1 FROM slack_bot_channels sb \
              WHERE sb.team_id = pr.slack_team_id \
-         ) AS slack_bot_home_team, \
+               AND sb.channel_id = pr.slack_channel_id \
+               AND sb.active = true \
+               AND sb.archived = false \
+         ) AS slack_channel_active, \
          EXISTS ( \
              SELECT 1 FROM grants rg JOIN static_secrets rs ON rs.id = rg.static_secret_id \
              JOIN broker_credentials rb ON rb.id = rs.broker_credential_id \
@@ -44,96 +63,19 @@ fn actor_email_expr(actor_id: &str) -> String {
         "( \
              SELECT NULLIF(lower(trim(au.email)), '') \
              FROM principals ap \
-            JOIN users au ON au.status = 'active' AND ( \
-                ( \
-                    ( \
-                        ap.kind = 'console_user' \
-                        OR ( \
-                            ap.kind = 'slack_dm' \
-                            AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
-                            AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
-                            AND NULLIF(lower(trim(ap.slack_email)), '') = NULLIF(lower(trim(au.email)), '') \
-                            AND EXISTS ( \
-                                SELECT 1 FROM slack_bot_channels sb \
-                                WHERE sb.team_id = ap.slack_team_id \
-                                  AND sb.active \
-                            ) \
-                            AND NOT EXISTS ( \
-                                SELECT 1 FROM user_identities conflict \
-                                WHERE conflict.user_id = au.id \
-                                  AND conflict.provider = 'slack' \
-                                  AND conflict.subject !~ '^\\s*$' \
-                                  AND conflict.team_id !~ '^\\s*$' \
-                                  AND (lower(trim(conflict.subject)), lower(trim(conflict.team_id))) \
-                                      IS DISTINCT FROM (lower(trim(ap.slack_user_id)), lower(trim(ap.slack_team_id))) \
-                            ) \
-                            AND NOT EXISTS ( \
-                                SELECT 1 FROM user_identities owner \
-                                WHERE owner.user_id <> au.id \
-                                  AND owner.provider = 'slack' \
-                                  AND lower(trim(owner.subject)) = lower(trim(ap.slack_user_id)) \
-                                  AND lower(trim(owner.team_id)) = lower(trim(ap.slack_team_id)) \
-                            ) \
-                        ) \
-                    ) \
-                    AND au.id = ap.console_user_id \
-                    AND EXISTS ( \
-                         SELECT 1 FROM user_identities cui \
-                         WHERE cui.user_id = au.id \
-                           AND cui.email_verified \
-                           AND NULLIF(lower(trim(cui.email)), '') = NULLIF(lower(trim(au.email)), '') \
-                     ) \
-                 ) \
-                 OR ( \
-                     ap.kind IS DISTINCT FROM 'console_user' \
-                     AND EXISTS ( \
-                         SELECT 1 FROM user_identities ui \
-                         WHERE ui.user_id = au.id AND ui.provider = 'slack' \
-                           AND ui.email_verified \
-                           AND NULLIF(lower(trim(ui.email)), '') = NULLIF(lower(trim(au.email)), '') \
-                           AND ui.subject ~ '^([UW][A-Z0-9]{{8,}}|USLACK)$' \
-                           AND ui.team_id ~ '^[TE][A-Z0-9]{{8,}}$' \
-                           AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
-                           AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
-                           AND lower(trim(ui.subject)) = lower(trim(ap.slack_user_id)) \
-                           AND lower(trim(ui.team_id)) = lower(trim(ap.slack_team_id)) \
-                           AND NOT EXISTS ( \
-                               SELECT 1 FROM user_identities other \
-                               WHERE other.user_id = ui.user_id AND other.provider = 'slack' \
-                                 AND other.subject !~ '^\\s*$' AND other.team_id !~ '^\\s*$' \
-                                 AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id) \
-                           ) \
-                     ) \
-                 ) \
-                 OR ( \
-                     ap.foreign_id ~ '^mattermost-channel-[a-z0-9]{{26}}$' \
-                     AND NULLIF(trim(ap.labels->>'centaur.mattermost_dm_email'), '') IS NOT NULL \
-                     AND ap.labels->>'email' = ap.labels->>'centaur.mattermost_dm_email' \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM mattermost_bot_channels ch \
-                         WHERE ap.foreign_id = 'mattermost-channel-' || ch.channel_id \
-                     ) \
-                     AND EXISTS ( \
-                         SELECT 1 FROM user_identities mui \
-                         WHERE mui.user_id = au.id \
-                           AND mui.provider = 'google' \
-                           AND mui.email_verified \
-                           AND lower(trim(mui.email)) = lower(trim(ap.labels->>'centaur.mattermost_dm_email')) \
-                           AND lower(trim(au.email)) = lower(trim(mui.email)) \
-                     ) \
-                     AND NOT EXISTS ( \
-                         SELECT 1 FROM user_identities other_mui \
-                         WHERE other_mui.user_id <> au.id \
-                           AND other_mui.provider = 'google' \
-                           AND other_mui.email_verified \
-                           AND lower(trim(other_mui.email)) = lower(trim(ap.labels->>'centaur.mattermost_dm_email')) \
-                     ) \
-                 ) \
+             LEFT JOIN ({dm_owners}) dm ON dm.principal_id = ap.id \
+             JOIN users au ON au.status = 'active' AND ( \
+                 (ap.kind = 'user' AND au.id = ap.console_user_id) OR au.id = dm.user_id \
              ) \
              WHERE ap.id = {actor_id} \
-             ORDER BY au.id \
-             LIMIT 1 \
-         ) AS actor_email"
+               AND EXISTS ( \
+                   SELECT 1 FROM user_identities cui \
+                   WHERE cui.user_id = au.id \
+                     AND cui.email_verified \
+                     AND NULLIF(lower(trim(cui.email)), '') = NULLIF(lower(trim(au.email)), '') \
+               ) \
+         ) AS actor_email",
+        dm_owners = centaur_console_db::mattermost_channels::DM_OWNERS_SQL,
     )
 }
 
@@ -168,6 +110,7 @@ pub(crate) async fn load_proxy(
             fallback_principal_id: None,
             requester_principal_id: row.get("requester_principal_id"),
             suppress_console_delegate: false,
+            autonomous_channel_turn: false,
             principal_assigned_at: row.get("principal_assigned_at"),
             requester_principal_assigned_at: row.get("requester_principal_assigned_at"),
             principal_cache_version: None,
@@ -178,6 +121,7 @@ pub(crate) async fn load_proxy(
             console_user_admin: false,
             console_user_status: None,
             slack_bot_home_team: false,
+            slack_channel_active: false,
             slack_history_channel_ids: json!([]),
             has_owner_only_grant: false,
         };
@@ -195,6 +139,7 @@ pub(crate) async fn load_principal_record(
     fallback_principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
     suppress_console_delegate: bool,
+    autonomous_channel_turn: bool,
 ) -> Result<Option<ProxyRecord>, ApiError> {
     let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
     let fallback_clause = "OR ($2::bigint IS NOT NULL AND (permissions.principal_id = $2         OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2)))";
@@ -224,6 +169,7 @@ pub(crate) async fn load_principal_record(
             fallback_principal_id: resolved_fallback_principal_id,
             requester_principal_id,
             suppress_console_delegate,
+            autonomous_channel_turn,
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
@@ -234,6 +180,7 @@ pub(crate) async fn load_principal_record(
             console_user_admin: false,
             console_user_status: None,
             slack_bot_home_team: false,
+            slack_channel_active: false,
             slack_history_channel_ids: json!([]),
             has_owner_only_grant: false,
         };
@@ -251,6 +198,7 @@ fn apply_principal_fields(row: &PgRow, record: &mut ProxyRecord) {
     record.console_user_admin = row.get("console_user_admin");
     record.console_user_status = row.get("console_user_status");
     record.slack_bot_home_team = row.get("slack_bot_home_team");
+    record.slack_channel_active = row.get("slack_channel_active");
     record.slack_history_channel_ids = row.get("slack_history_channel_ids");
     record.has_owner_only_grant = row.get("has_owner_only_grant");
 }
