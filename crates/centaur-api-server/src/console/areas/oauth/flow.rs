@@ -352,11 +352,7 @@ async fn exchange_code(
         ("code".to_owned(), code.to_owned()),
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
     ];
-    let mut headers = if provider.key() == GITHUB_KEY {
-        vec![http::header("Accept", "application/json")]
-    } else {
-        provider.extra_token_headers()
-    };
+    let mut headers = provider.extra_token_headers();
     match provider.token_endpoint_auth_method() {
         "client_secret_basic" => {
             let Some(secret) = client_secret.filter(|value| !value.is_empty()) else {
