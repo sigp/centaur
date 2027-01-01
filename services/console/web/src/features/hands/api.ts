@@ -149,11 +149,10 @@ export async function fetchArtifactPreview(
   return { text, truncated, binary: false };
 }
 
-export function useArtifactPreview(runId: string, artifactId: string | null) {
+export function useArtifactPreview(runId: string, artifactId: string) {
   return useQuery({
     queryKey: ["hands", runId, "artifact-preview", artifactId],
-    queryFn: ({ signal }) => fetchArtifactPreview(runId, artifactId!, signal),
-    enabled: Boolean(artifactId),
+    queryFn: ({ signal }) => fetchArtifactPreview(runId, artifactId, signal),
     retry: false,
     gcTime: 0,
   });

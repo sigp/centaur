@@ -40,47 +40,49 @@ candidate_grants AS (
     WHERE $3::bigint IS NOT NULL
       AND pr.principal_id = $3
 ),
--- An owner-only app's token serves only its owner, through the owner's own
--- direct grant, whichever principal the turn runs as. The owner is the
--- requester (or the principal itself when there is none): a Console-user
--- principal of the connecting user, a verified Mattermost DM on its own
--- turn, or a Slack principal whose user id and
--- team match the connecting user's single verified Slack identity. Keep in
--- step with PrincipalCredentialReconciliation#connection_owner? and
--- UserIdentity.unambiguous_slack_identity in Console.
+-- Gate all grants on active Console user status when the primary principal
+-- (or requester principal for requester-contributed grants) is linked to a
+-- Console user. An owner-only app's token serves only its active owner through
+-- the owner's own direct grant, including a verified Mattermost DM acting
+-- for itself. Keep in step with
+-- `reconciliation::connection_owner_for`.
 effective_grants AS (
     SELECT g.* FROM candidate_grants g
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
     LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id
     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
+    LEFT JOIN principals primary_p ON primary_p.id = $1
+    LEFT JOIN users primary_u ON primary_u.id = primary_p.console_user_id
+    LEFT JOIN principals fallback_p ON fallback_p.id = $3
+    LEFT JOIN users fallback_u ON fallback_u.id = fallback_p.console_user_id
     LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
-    WHERE oa.owner_only IS NOT TRUE OR (
-        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
-            (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
-            (actor.id = $1 AND $2 IS NULL AND EXISTS (
-                SELECT 1 FROM mattermost_dm_owners dm
-                WHERE dm.principal_id = actor.id AND dm.user_id = bc.created_by_id
-            )) OR
-            (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
-                SELECT 1 FROM user_identities ui
-                WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'
-                  AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$'
-                  AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
-                  AND NULLIF(trim(actor.slack_user_id), '') IS NOT NULL
-                  AND NULLIF(trim(actor.slack_team_id), '') IS NOT NULL
-                  AND lower(trim(ui.subject)) = lower(trim(actor.slack_user_id))
-                  AND lower(trim(ui.team_id)) = lower(trim(actor.slack_team_id))
-                  -- Identities missing a subject or team are ignored, as in
-                  -- Console; any other distinct pair makes the owner ambiguous.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM user_identities other
-                      WHERE other.user_id = ui.user_id AND other.provider = 'slack'
-                        AND other.subject !~ '^\s*$' AND other.team_id !~ '^\s*$'
-                        AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id)
-                  )
-            ))
-        )
-    )
+    LEFT JOIN users actor_u ON actor_u.id = actor.console_user_id
+    WHERE (primary_p.console_user_id IS NULL OR primary_u.status = 'active')
+      AND (
+          $3::bigint IS NULL
+          OR g.tier <> 0
+          OR fallback_p.console_user_id IS NULL
+          OR fallback_u.status = 'active'
+      )
+      AND (
+          $2::bigint IS NULL
+          OR g.principal_id IS DISTINCT FROM $2
+          OR actor.console_user_id IS NULL
+          OR actor_u.status = 'active'
+      )
+      AND (
+          oa.owner_only IS NOT TRUE OR (
+              NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id
+              AND (
+                  (actor.kind = 'user' AND actor.console_user_id = bc.created_by_id
+                   AND actor_u.status = 'active')
+                  OR ($2 IS NULL AND actor.id = $1 AND EXISTS (
+                      SELECT 1 FROM mattermost_dm_owners dm
+                      WHERE dm.principal_id = actor.id AND dm.user_id = bc.created_by_id
+                  ))
+              )
+          )
+      )
 ),
 credential_refs AS (
     SELECT DISTINCT ON (ref.kind, ref.credential_id)
@@ -153,17 +155,24 @@ sources AS (
         sr.kind,
         sr.credential_id,
         jsonb_agg(
-            sr.source || jsonb_strip_nulls(jsonb_build_object('broker_access_token',
-                -- An owner-only token is delivered only while live, from an
-                -- enabled app and an active owner, through its own wrapper.
-                CASE WHEN oa.owner_only IS NOT TRUE THEN bc.access_token
-                     WHEN NOT bc.dead AND (bc.expires_at IS NULL OR bc.expires_at > CURRENT_TIMESTAMP)
-                          AND oa.enabled AND credential_owner.status = 'active'
+            sr.source || jsonb_strip_nulls(jsonb_build_object(
+                'broker_access_token',
+                -- A broker token is delivered only while live and unexpired;
+                -- owner-only tokens additionally require an enabled app, active
+                -- owner, and their own wrapper.
+                CASE WHEN bc.dead OR (bc.expires_at IS NOT NULL AND bc.expires_at <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) THEN NULL
+                     WHEN oa.owner_only IS NOT TRUE THEN bc.access_token
+                     WHEN oa.enabled AND credential_owner.status = 'active'
                           AND sr.kind = 'static' AND EXISTS (
                               SELECT 1 FROM static_secrets wrapper
                               WHERE wrapper.id = sr.credential_id AND wrapper.broker_credential_id = bc.id
                           )
-                     THEN bc.access_token END))
+                     THEN bc.access_token END,
+                'broker_expires_at',
+                CASE WHEN bc.expires_at IS NOT NULL
+                          AND NOT bc.dead
+                          AND bc.expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+                     THEN FLOOR(EXTRACT(EPOCH FROM (bc.expires_at AT TIME ZONE 'UTC')))::bigint END))
             ORDER BY sr.source_id
         ) AS sources
     FROM source_rows AS sr

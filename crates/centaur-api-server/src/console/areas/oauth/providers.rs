@@ -212,7 +212,7 @@ const PROVIDERS: [ProviderSpec; 11] = [
         display_name: "Slack",
         authorization_endpoint: Some("https://slack.com/oauth/v2/authorize"),
         token_endpoint: None,
-        api_hosts: &["slack.com"],
+        api_hosts: &["slack.com", "files.slack.com"],
         identity_scopes: &[],
         required_scopes: &["search:read"],
         separator: ",",
@@ -407,6 +407,15 @@ impl Provider {
         }
     }
 
+    pub(crate) fn extra_token_headers(&self) -> Vec<http::Header> {
+        // GitHub defaults to a form-encoded response, but exchange_code expects JSON.
+        if self.kind == GITHUB_KEY {
+            vec![http::header("Accept", "application/json")]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn extra_token_params(&self) -> Vec<(String, String)> {
         if self.kind == CUSTOM_KEY {
             self.config_str("resource")
@@ -545,6 +554,18 @@ impl Provider {
                 http_methods: vec!["POST".to_owned()],
                 paths: vec!["/mcp/auth".to_owned()],
             }]),
+            SLACK_KEY => Some(vec![
+                WrappingRule {
+                    host: "slack.com".to_owned(),
+                    http_methods: Vec::new(),
+                    paths: Vec::new(),
+                },
+                WrappingRule {
+                    host: "files.slack.com".to_owned(),
+                    http_methods: vec!["GET".to_owned()],
+                    paths: Vec::new(),
+                },
+            ]),
             CUSTOM_KEY => {
                 let resource = self.config_str("resource")?;
                 let url = url::Url::parse(&resource).ok()?;
@@ -1529,6 +1550,16 @@ mod tests {
     use garde::Validate;
 
     #[test]
+    fn github_token_exchange_requests_json() {
+        let github = Provider::registry(GITHUB_KEY).unwrap();
+        assert_eq!(
+            github.extra_token_headers(),
+            vec![http::header("Accept", "application/json")]
+        );
+        assert!(custom(Map::new()).extra_token_headers().is_empty());
+    }
+
+    #[test]
     fn foreign_id_subject_escapes_unsafe_bytes_only() {
         let provider = custom(Map::new());
         assert_eq!(
@@ -1688,7 +1719,17 @@ mod tests {
         );
         let slack = Provider::registry("slack").unwrap();
         assert_eq!(slack.authorization_scope_param(), "user_scope");
+        assert_eq!(
+            slack.api_hosts(),
+            vec!["slack.com".to_owned(), "files.slack.com".to_owned()]
+        );
         assert_eq!(slack.required_scopes(), vec!["search:read".to_owned()]);
+        let slack_rules = slack.credential_request_rules().unwrap();
+        assert_eq!(slack_rules.len(), 2);
+        assert_eq!(slack_rules[0].host, "slack.com");
+        assert!(slack_rules[0].http_methods.is_empty());
+        assert_eq!(slack_rules[1].host, "files.slack.com");
+        assert_eq!(slack_rules[1].http_methods, vec!["GET".to_owned()]);
     }
 
     #[test]

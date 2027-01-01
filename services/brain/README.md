@@ -18,7 +18,7 @@ centaur-brain serve --listen 0.0.0.0:8790
 ```
 
 Thread keys are percent-encoded path segments. Every `/v1/threads/*` route
-requires `Authorization: Bearer <token>`, a short-lived Ed25519 JWT minted by
+requires `Authorization: Bearer <token>`, a short-lived ES384 (or legacy Ed25519) JWT minted by
 api-rs (`iss = "centaur-api"`, `aud = "centaur-brain"`, bound to `thread_key`)
 and verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Its audience is distinct
 from Code Mode turn tokens (`aud = "centaur-codemode"`), so neither kind of
@@ -28,7 +28,7 @@ token can be accepted as the other. `/healthz` is unauthenticated for probes.
 |-------|---------|
 | `GET /healthz` | Readiness and liveness. |
 | `POST /v1/threads/{thread_key}/turns` | Submit a turn: `{"request_id", "input_line", "steer", "tool_token", "hands_token", "system_prompt"}`. Idempotent by `request_id`; a different input under the same id is a 409. `steer: true` folds the turn into the running one when there is one. The tokens and `system_prompt` are optional; see [Code Mode](#code-mode), [Hands](#hands), and [System prompt](#system-prompt). |
-| `GET /v1/threads/{thread_key}` | The thread's unfinished turns: `{"running", "queued"}`. |
+| `GET /v1/threads/{thread_key}` | Unfinished turns and conversation state: `{"running", "queued", "has_history"}`. |
 | `POST /v1/threads/{thread_key}/interrupt` | Cancel the running turn. |
 | `GET /v1/threads/{thread_key}/events?after_event_id=N[&execution_id=R]` | The thread's session event stream, in the same SSE format as api-rs `/api/session/{key}/events`. |
 
@@ -36,6 +36,11 @@ token can be accepted as the other. `/healthz` is unauthenticated for probes.
 harness. The request id is the execution id clients see. A thread gets a fresh
 UUIDv7 nanocode session id the first time it appears, recorded in
 `nanocode.thread_sessions` (in memory without a database).
+
+Send `include_brain_history: true` when creating or reopening a nanocode
+session through api-rs. If `brain_has_history` is `false`, send the context
+the agent needs with the next turn. A pending turn or saved conversation
+returns `true`. An older server can omit the field, which means unknown.
 
 ## Event stream
 
@@ -173,7 +178,7 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   Secret named by `brain.databaseUrl.existingSecretName`; the migration init
   container enables the login with that password on every start, so rotating
   it means changing the Secret and restarting the pod.
-- `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — required SPKI PEM Ed25519 key that
+- `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — required SPKI PEM ECDSA P-384 (or legacy Ed25519; concatenated multi-PEM supported during rotation) key that
   verifies turn tokens, including the `centaur-hands` token.
 - `CENTAUR_CODEMODE_EXECUTOR_URL` — required base URL of the Code Mode
   executor.

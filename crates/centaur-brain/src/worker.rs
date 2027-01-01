@@ -6,45 +6,48 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use nanocode::{
-    Agent, BackendId, ClaudeClient, CodexHarness, DurableAgentExt as _, HarnessFamily, HostFuture,
+    Agent, BackendId, ClaudeClient, CodexHarness, DurableAgentExt as _, HarnessFamily,
     ModelSelection, ModelTransport, Nanocode, NanocodeError, OpenAi, RuntimeBackend, ServiceTier,
     Thinking, Tools,
     antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::{BackendFuture, Prompt, ToolCollection as _},
     claude::{Claude, ClaudeEnvironment, ClaudeTools, durability::ClaudeCheckpointFormat},
     durability::{
-        CheckpointFormat, Error as DurabilityError, InitialSettings, SessionRecord, StoreError,
-        StoreFuture,
+        CheckpointFormat, InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlDialect,
+        SqlStatement, StateSummary, StoreError,
     },
-    scope::{
-        self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
-        ScopeError, Wiring, Written,
+    gates::{
+        AntigravityExtract, ClaudeExtract, CodexExtract, Extract, GateConfig, GateFacts,
+        GateStateStore, Policy as GatePolicy, SharedGates, Tools as GateTools, Window,
+        log::{
+            AtRisk, Codec, Dictionary, LEVEL_MIN, Level, MemoryGates, Session as GateSession,
+            SqlGates, ThinkingRetention,
+        },
     },
     session_host::{
-        Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox,
-        TurnRecord, TurnState,
+        Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, SessionLog, Submission, Submitted,
+        TurnInbox, TurnRecord, TurnState,
     },
     tools::ToolExposure,
-    turnlog::{
-        FinishedFilter, LogHost, MemoryLog, OneLog, Parts as TurnLogParts, Policy, SqlLog,
-        ThreadFold, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy,
-    },
+    turnlog::{EffectClass, EffectGate, Effects},
 };
 use nanocode_agent_config::configuration::{AgentResult, RuntimeRequest};
 use nanocode_http::{
     layer::{BoxFuture, Error as HttpLayerError, Layer, Next, Request, Response},
     types::{HeaderName, HeaderValue},
 };
-use nanocode_partitions::{Partition, Row as PartitionRow};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
+use nanocode_store_sqlite::{Sqlite, Synchronous};
 use opentelemetry_sdk::trace::SdkTracer;
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -66,11 +69,10 @@ pub const PAGE_LIMIT: usize = 500;
 /// How many times a turn interrupted by a crash is resumed before it fails,
 /// so a turn that crashes the brain cannot crash-loop it.
 const TURN_RESTARTS: u64 = 3;
-/// The host record that commits the log up to a published event.
-const DURABLE_KEY: &str = "centaur.durable";
 const AS_OF_KEY: &str = "centaur.as_of";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone)]
 pub struct Config {
@@ -160,11 +162,12 @@ pub enum Command {
     },
 }
 
-/// The turns a thread has not finished, from its durable log.
-#[derive(Debug)]
+/// Unfinished turns and whether the brain has context for the next one.
+#[derive(Debug, Default, serde::Serialize)]
 pub struct ThreadStatus {
     pub running: Option<String>,
     pub queued: Vec<String>,
+    pub has_history: bool,
 }
 
 #[derive(Debug)]
@@ -212,13 +215,19 @@ pub fn spawn(
 }
 
 async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
+    let effects = if config.hands.is_some() {
+        hands::effects()
+    } else {
+        codemode::effects()
+    };
+    let storage = open_storage(config.database_url.as_deref(), effects).await?;
     let brain = Arc::new(Brain {
-        thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+        storage,
         default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
         openai_base_url: config.openai_base_url,
         anthropic_base_url: config.anthropic_base_url,
-        gemini_base_url: config.gemini_base_url,
+        google: google(config.gemini_base_url.as_deref()),
         code_mode: config.code_mode,
         hands: config.hands,
         activity_events: config.activity_events,
@@ -237,28 +246,65 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
     Ok(())
 }
 
-async fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
-    Ok(match database_url {
+struct Storage {
+    sql: Arc<dyn Sql>,
+    session_log_migrated: Migrated,
+    gates: SharedGates,
+    effects: Effects,
+    has_legacy_log: bool,
+    /// Keeps the ephemeral SQLite directory alive when `BRAIN_DATABASE_URL` is unset.
+    _tempdir: Option<tempfile::TempDir>,
+}
+
+async fn open_storage(database_url: Option<&str>, effects: Effects) -> Result<Storage, Error> {
+    let (sql, session_log_migrated, gates, has_legacy_log, tempdir): (
+        Arc<dyn Sql>,
+        Migrated,
+        SharedGates,
+        bool,
+        Option<tempfile::TempDir>,
+    ) = match database_url {
         Some(url) => {
             let pool = PgPool::new(PgOptions::parse(url)?, PG_CONNECTIONS);
-            let sql = Arc::new(PgSql::reading(pool.clone(), pool));
-            let migrated = SqlLog::migrate(&*sql).await?;
-            Arc::new(SqlLog::new(sql, &migrated))
+            let pg = Arc::new(PgSql::reading(pool.clone(), pool));
+            let gates: SharedGates = Arc::new(SqlGates::log(Arc::clone(&pg)).await?);
+            let migrated = SessionLog::migrate(&*pg).await?;
+            let has_legacy_log = has_legacy_nanocode_log(&*pg).await?;
+            (pg, migrated, gates, has_legacy_log, None)
         }
         None => {
             warn!("BRAIN_DATABASE_URL is unset; sessions do not survive a restart");
-            Arc::new(MemoryLog::new())
+            let tempdir = tempfile::tempdir()?;
+            let sqlite = Arc::new(Sqlite::open(
+                &tempdir.path().join("session_log.sqlite"),
+                Synchronous::Normal,
+            )?);
+            let migrated = SessionLog::migrate(&*sqlite).await?;
+            let gates: SharedGates = Arc::new(MemoryGates::new());
+            (sqlite, migrated, gates, false, Some(tempdir))
         }
+    };
+    migrate_brain_tables(sql.as_ref()).await?;
+    Ok(Storage {
+        sql,
+        session_log_migrated,
+        gates,
+        effects,
+        has_legacy_log,
+        _tempdir: tempdir,
     })
 }
 
 struct Brain {
-    thread_logs: Arc<ThreadLogs>,
+    storage: Storage,
     default_model: ModelSelection,
     thinking: Thinking,
     openai_base_url: Option<String>,
     anthropic_base_url: Option<String>,
-    gemini_base_url: Option<String>,
+    /// Shared across sessions so `AntigravityHarness`'s internal `OnceCell`
+    /// caches and single-flights Vertex AI `Endpoint` / ADC discovery, the
+    /// `GoogleAuth` token source, and the HTTP client.
+    google: AntigravityHarness,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
@@ -266,11 +312,72 @@ struct Brain {
     capture_transcripts: bool,
     capture_tool_traces: bool,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
-    /// Serializes opening, so a thread is opened once.
-    opening: tokio::sync::Mutex<()>,
+    /// Per-session locks so a thread is opened once without serializing
+    /// unrelated sessions across DB or network I/O.
+    opening: OpeningLocks,
     /// Bumped whenever a thread opens, so an event stream waiting for a
     /// thread's first turn looks again at once.
     opened: watch::Sender<u64>,
+}
+
+/// Per-session mutex map that cleans up entries once no caller references them.
+#[derive(Default)]
+struct OpeningLocks {
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+struct OpeningEntry<'a> {
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    session_id: String,
+    locks: &'a Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl OpeningLocks {
+    fn entry(&self, session_id: &str) -> OpeningEntry<'_> {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = locks
+            .get(session_id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
+                lock
+            });
+        OpeningEntry {
+            lock: Some(lock),
+            session_id: session_id.to_owned(),
+            locks: &self.locks,
+        }
+    }
+}
+
+impl OpeningEntry<'_> {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock
+            .as_ref()
+            .expect("opening lock present until drop")
+            .lock()
+            .await
+    }
+}
+
+impl Drop for OpeningEntry<'_> {
+    fn drop(&mut self) {
+        self.lock.take();
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locks
+            .get(&self.session_id)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.session_id);
+        }
+    }
 }
 
 /// How [`Brain::thread`] may open a thread that is not open yet.
@@ -297,7 +404,7 @@ struct Thread {
     /// next driven turn always synchronizes via `set_thinking`.
     active_thinking: Mutex<Option<Thinking>>,
     as_of: Option<String>,
-    inbox: TurnInbox<OneLog>,
+    inbox: TurnInbox<SessionLog<dyn Sql>>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
     capture_transcripts: bool,
@@ -355,11 +462,8 @@ impl Brain {
             }
             Command::Status { thread, reply } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(thread)) => thread.status().await,
-                    Ok(None) => Ok(ThreadStatus {
-                        running: None,
-                        queued: Vec::new(),
-                    }),
+                    Ok(Some(thread)) => thread.status(&self.storage.gates).await,
+                    Ok(None) => Ok(ThreadStatus::default()),
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = reply.send(outcome);
@@ -499,7 +603,8 @@ impl Brain {
         let Some(system_prompt) = thread.system_prompt.as_deref() else {
             return Ok(None);
         };
-        let _opening = self.opening.lock().await;
+        let opening = self.opening.entry(&session_id);
+        let _opening = opening.lock().await;
         if let Some(open) = self.open_thread(&session_id) {
             return Ok(Some(open));
         }
@@ -538,26 +643,28 @@ impl Brain {
             Open::Create { as_of, .. } => as_of.clone(),
             Open::Existing => None,
         };
-        let hands_on = self.hands.is_some() && initial_as_of.is_none();
-        let policy = Policy {
-            restarts: TURN_RESTARTS,
-            effects: if hands_on {
-                hands::effects()
-            } else {
-                codemode::effects()
-            },
-            ..Policy::default()
-        };
-        let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
-        let existing = parts.store.summary(session_id).await?;
+        let existing = load_record(self.storage.sql.as_ref(), session_id).await?;
+        if existing.is_none()
+            && self
+                .storage
+                .gates
+                .tip(&GateSession::new(session_id))
+                .await?
+                .is_some()
+        {
+            return Err(format!(
+                "session {session_id} has gate history without a persisted summary"
+            )
+            .into());
+        }
         let reopened = existing.is_some();
-        let (session_model, raw_thinking) = match (open, existing) {
-            (_, Some(summary)) => {
-                let thinking = summary
-                    .record
+        let (session_model, raw_thinking) = match (open, &existing) {
+            (_, Some(record)) => {
+                let thinking = record
                     .initial
+                    .as_ref()
                     .map_or(self.thinking, |initial| initial.thinking);
-                (summary.record.model, thinking)
+                (record.model.clone(), thinking)
             }
             (
                 Open::Create {
@@ -571,23 +678,37 @@ impl Brain {
             (Open::Existing, None) => return Ok(None),
         };
         let session_thinking = normalize_thinking_for_model(&session_model, raw_thinking);
-        let persisted = persisted_as_of(&parts.log).await;
-        let as_of = persisted.clone().or(initial_as_of);
-        if persisted.is_none()
-            && let Some(as_of) = &as_of
+        let session_log = Arc::new(SessionLog::new(
+            Arc::clone(&self.storage.sql),
+            session_id,
+            &self.storage.session_log_migrated,
+        ));
+        let (facts, store) = self.storage.open_session_store(&session_model)?;
+        let mut durable = last_seq(&session_log).await?;
+        if durable == 0
+            && self.storage.has_legacy_log
+            && has_legacy_session(self.storage.sql.as_ref(), session_id).await?
         {
-            parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
+            durable = seed_cutover_seq(&session_log).await?;
         }
+        let existing_as_of = existing
+            .as_ref()
+            .and_then(|record| record.metadata.get(AS_OF_KEY))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let persisted = match existing_as_of.clone() {
+            Some(as_of) => Some(as_of),
+            None => persisted_as_of(&session_log).await,
+        };
+        let as_of = persisted.or(initial_as_of);
         let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
         let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
-        // calls; with direct tools, the subagent tools are direct functions
-        // too.
+        // calls.
         let mut tools = Tools::builder()
             .without_defaults()
-            .effect_gate(Arc::clone(&parts.gate))
-            .cell_journals(parts.journals.clone())
+            .effect_gate(Arc::clone(&facts) as Arc<dyn EffectGate>)
             .exposure(ToolExposure::DirectOnly);
         let tracer = self.tracer.clone().map(|tracer| {
             Arc::new(otel::ThreadTracer::new(
@@ -601,7 +722,7 @@ impl Brain {
                 self.capture_tool_traces,
             ))
         });
-        let log: Arc<dyn codemode::Turns> = parts.log.clone();
+        let log: Arc<dyn codemode::Turns> = session_log.clone();
         let hands = hands_on
             .then_some(self.hands.as_ref())
             .flatten()
@@ -638,28 +759,28 @@ impl Brain {
                 Arc::clone(&instructions),
                 turn_headers.clone(),
             )?)
-            .google(google(self.gemini_base_url.as_deref()))
             .harness(claude(
                 self.anthropic_base_url.as_deref(),
                 Arc::clone(&instructions),
                 turn_headers,
                 as_of.as_deref(),
             ))
+            .google(self.google.clone())
             .tools(tools)
             .without_cua()
             .runner_management(false)
             .thinking(session_thinking)
-            .durability(parts.store.clone());
+            .durability(store.clone())
+            .gate_turns(facts);
         if session_model.backend.as_str() == antigravity::FAMILY {
             builder = builder.model_instructions(session_model.clone(), instructions);
         }
         let runtime = builder.build_async().await?;
         // Everything already in the log is durable; later events become
         // visible only once the host has committed them.
-        let durable = last_seq(&parts.log).await?;
         let (wake, _) = watch::channel(durable);
         let host = Arc::new(Host {
-            log: Arc::clone(&parts.log),
+            log: Arc::clone(&session_log),
             wake: wake.clone(),
             last_forwarded_seq: AtomicU64::new(durable),
             session_id: session_id.to_owned(),
@@ -671,15 +792,30 @@ impl Brain {
             thinking: session_thinking,
             service_tier: ServiceTier::default(),
         });
+        if let Some(as_of) = &as_of {
+            record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
+        }
+        if existing.is_none() || (existing_as_of.is_none() && as_of.is_some()) {
+            save_record(self.storage.sql.as_ref(), &record, existing.is_some()).await?;
+        }
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
-            &parts.store,
+            &store,
             record,
-            parts.log,
+            session_log,
             host,
             LOG_WINDOW,
         )
         .await?;
+        if let Some(seq) =
+            fail_exhausted_restarts(self.storage.sql.as_ref(), inbox.log(), session_id).await?
+        {
+            wake.send_if_modified(|latest| {
+                let newer = seq > *latest;
+                *latest = (*latest).max(seq);
+                newer
+            });
+        }
         nanocode_executor::spawn(pump);
         info!(
             session_id,
@@ -889,16 +1025,23 @@ impl Thread {
             .map(|record| record.request_id))
     }
 
-    async fn status(&self) -> Result<ThreadStatus, String> {
+    async fn status(&self, gates: &SharedGates) -> Result<ThreadStatus, String> {
         let pending = self
             .inbox
             .log()
             .pending()
             .await
             .map_err(|error| error.to_string())?;
+        // A session ID, prompt pin or cutover event can outlive the actual
+        // conversation. A pending turn already carries its own context.
         let mut status = ThreadStatus {
-            running: None,
-            queued: Vec::new(),
+            has_history: !pending.is_empty()
+                || gates
+                    .tip(&GateSession::new(&self.session_id))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some(),
+            ..ThreadStatus::default()
         };
         for record in pending {
             match record.state {
@@ -946,12 +1089,6 @@ impl Thread {
             .await
             .map_err(|error| error.to_string())?;
         if let Some(seq) = appended.iter().map(|event| event.seq).max() {
-            let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
-            self.inbox
-                .log()
-                .effect(DURABLE_KEY, marker)
-                .await
-                .map_err(|error| error.to_string())?;
             self.wake(seq);
         }
         Ok(true)
@@ -1048,12 +1185,10 @@ impl Thread {
     }
 }
 
-/// Commits what the inbox logs, then wakes event streams up to it. The log
-/// buffers events between its own commit points and replays a turn from the
-/// last one after a crash; committing on publish keeps every event a client
-/// sees durable, so a client never sees one that a crash takes back.
+/// Flushes the session log and wakes event streams up to the highest committed
+/// sequence number, then forwards telemetry and activity-summary inputs.
 struct Host {
-    log: Arc<OneLog>,
+    log: Arc<SessionLog<dyn Sql>>,
     /// The highest committed seq.
     wake: watch::Sender<u64>,
     /// The highest seq already forwarded to `activity_events`, tracked
@@ -1072,11 +1207,7 @@ impl InboxHost for Host {
                 return Ok(());
             };
             if seq > *self.wake.borrow() {
-                let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
-                self.log
-                    .effect(DURABLE_KEY, marker)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                self.log.flush().await.map_err(|error| error.to_string())?;
                 self.wake.send_if_modified(|latest| {
                     let newer = seq > *latest;
                     *latest = (*latest).max(seq);
@@ -1176,7 +1307,7 @@ struct TurnTraceMetadata {
 }
 
 async fn turn_trace_metadata(
-    log: &OneLog,
+    log: &SessionLog<dyn Sql>,
     request_id: &str,
     capture_transcripts: bool,
 ) -> TurnTraceMetadata {
@@ -1416,7 +1547,7 @@ fn log_model_telemetry(session_id: &str, request_id: Option<&str>, telemetry: &M
 }
 
 /// The last seq in a session log.
-async fn last_seq(log: &OneLog) -> Result<u64, Error> {
+async fn last_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
     let mut cursor = 0;
     loop {
         let page = log.page(cursor, PAGE_LIMIT).await?;
@@ -1428,8 +1559,7 @@ async fn last_seq(log: &OneLog) -> Result<u64, Error> {
 }
 
 /// Attaches per-turn Centaur identity headers to every outbound LLM HTTP
-/// request made by `centaur-brain` (both OpenAI Responses and Anthropic
-/// Messages):
+/// request made by `centaur-brain`:
 ///
 /// - `x-centaur-thread`: the thread key;
 /// - `x-centaur-turn-token`: the running turn's signed `centaur-llm` JWT (when live);
@@ -1530,18 +1660,9 @@ fn openai(
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
-/// Read `as_of` from the session's durable host field, falling back to any
-/// pending turn's persisted metadata for sessions created before `AS_OF_KEY`.
-async fn persisted_as_of(log: &OneLog) -> Option<String> {
-    if let Some(as_of) = log
-        .read(|fold| {
-            fold.host(AS_OF_KEY)
-                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
-        })
-        .await
-    {
-        return Some(as_of);
-    }
+/// Read `as_of` from any pending turn's persisted metadata as a fallback when
+/// `SessionRecord.metadata` does not yet carry `AS_OF_KEY`.
+async fn persisted_as_of(log: &SessionLog<dyn Sql>) -> Option<String> {
     #[derive(Default, serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
@@ -1591,6 +1712,10 @@ impl RuntimeBackend for DirectClaudeHarness {
 
     fn checkpoint_format(&self) -> Option<Arc<dyn CheckpointFormat>> {
         Some(Arc::new(ClaudeCheckpointFormat))
+    }
+
+    fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn Extract>> {
+        Some(Arc::new(ClaudeExtract::new(tools)))
     }
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
@@ -1689,10 +1814,9 @@ fn claude(
 /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
 /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
 fn google(base_url: Option<&str>) -> AntigravityHarness {
-    // Do not enable `direct_subagents(true)`: nanocode's `spawn_agent` schema
-    // has a required-field `$ref` cycle (`$defs.array.properties.items.anyOf.1`)
-    // that the Gemini API rejects with HTTP 400.
-    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+    let mut harness = AntigravityHarness::new()
+        .direct_tools_for(|_| true)
+        .direct_subagents(true);
     if let Some(base_url) = base_url {
         let key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("GOOGLE_API_KEY"))
@@ -1790,148 +1914,240 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
     trimmed.parse()
 }
 
-/// Single-node [`ThreadLogs`] over `log` using the legacy `OneLog` path,
-/// preserving compatibility with the existing `nanocode_log` table.
-pub(crate) fn thread_logs(log: Arc<dyn LogHost>) -> Arc<ThreadLogs> {
-    Arc::new(
-        ThreadLogs::new(Wiring {
-            fold: Arc::new(ThreadFold::new(ThreadPolicy {
-                part_rows: 64,
-                finished_max: None,
-                row_bytes_max: None,
-                recent_rows: 64,
-                events_ahead: 64,
-                finished_filter: FinishedFilter {
-                    bytes: 1024,
-                    hashes: 4,
-                },
-            })),
-            log,
-            leases: Arc::new(LocalLeases),
-            checkpoints: Arc::new(NoCheckpoints),
-            route: Arc::new(NoRoute),
-            policy: scope::Policy {
-                checkpoint_rows: 64,
-                checkpoint_ms: 60_000,
-                resident_bytes_max: 64 * 1024 * 1024,
-                forward_ms: 5_000,
-                admit_ms: 5_000,
-            },
-            clock: Arc::new(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64)
-            }),
-            claimed: None,
-        })
-        .with_paths(Arc::new(LegacyPaths)),
-    )
+struct BrainEffects(Effects);
+
+impl GateTools for BrainEffects {
+    fn effect(&self, tool: &str) -> EffectClass {
+        self.0.of(tool)
+    }
 }
 
-pub(crate) async fn open_turnlog(
-    logs: &Arc<ThreadLogs>,
-    session_id: &str,
-    policy: &Policy,
-) -> Result<TurnLogParts, DurabilityError> {
-    let over = OneLog::over(Arc::clone(logs), session_id, policy).await?;
-    let log = over
-        .legacy()
-        .ok_or_else(|| StoreError::Backend("expected legacy OneLog".into()))?;
-    let store = nanocode::session_store(log.store())?.with_logged_prompts();
-    let journals = log.journals().await?;
-    Ok(TurnLogParts {
-        gate: log.gate(),
-        journals,
-        log,
+fn extract_for_model(model: &ModelSelection) -> Arc<dyn Extract> {
+    match model.backend.as_str() {
+        "codex" => Arc::new(CodexExtract::new(false, Vec::new())),
+        family if family == antigravity::FAMILY => Arc::new(AntigravityExtract::new(Vec::new())),
+        _ => Arc::new(ClaudeExtract::new(Vec::new())),
+    }
+}
+
+pub(crate) fn gate_facts(
+    store: SharedGates,
+    effects: Effects,
+    extract: Arc<dyn Extract>,
+) -> Arc<GateFacts> {
+    let level = Level::new(LEVEL_MIN).expect("minimum zstd level is valid");
+    Arc::new(GateFacts::new(GateConfig {
         store,
-    })
+        policy: GatePolicy {
+            codec: Codec::Zstd {
+                level,
+                dictionary: Dictionary::GATELOG_V1,
+            },
+            at_risk: AtRisk::STANDARD,
+            seen: Window::Turns(1),
+            thinking: ThinkingRetention::Session,
+        },
+        extract,
+        tools: Arc::new(BrainEffects(effects)),
+        workspace: None,
+    }))
 }
 
-struct LegacyPaths;
-
-impl ThreadPaths for LegacyPaths {
-    fn path(&self, _thread: &str) -> ThreadPath {
-        ThreadPath::Legacy
-    }
-}
-
-struct LocalLeases;
-
-impl Leases for LocalLeases {
-    fn node(&self) -> &str {
-        "local"
-    }
-
-    fn partition(&self, _scope: &str) -> Partition {
-        Partition(0)
-    }
-
-    fn held(&self, _part: Partition) -> Option<u64> {
-        Some(1)
-    }
-
-    fn row(&self, _part: Partition) -> StoreFuture<'_, Result<PartitionRow<String>, StoreError>> {
-        Box::pin(std::future::ready(Ok(PartitionRow::Held {
-            holder: "local".to_owned(),
-            epoch: 1,
-            expires_at: u64::MAX,
-            cursor: 0,
-        })))
-    }
-
-    fn claim(&self, _part: Partition) -> StoreFuture<'_, Result<u64, StoreError>> {
-        Box::pin(std::future::ready(Ok(1)))
-    }
-
-    fn release(&self, _part: Partition) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(std::future::ready(Ok(())))
-    }
-
-    fn renew(&self) -> StoreFuture<'_, Result<Vec<Partition>, StoreError>> {
-        Box::pin(std::future::ready(Ok(vec![Partition(0)])))
+impl Storage {
+    fn open_session_store(
+        &self,
+        model: &ModelSelection,
+    ) -> Result<(Arc<GateFacts>, SessionStore), Error> {
+        let facts = gate_facts(
+            Arc::clone(&self.gates),
+            self.effects.clone(),
+            extract_for_model(model),
+        );
+        let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))?;
+        Ok((facts, store))
     }
 }
 
-struct NoCheckpoints;
-
-impl Checkpoints for NoCheckpoints {
-    fn latest<'a>(
-        &'a self,
-        _scope: &'a str,
-    ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
-        Box::pin(std::future::ready(Ok(None)))
-    }
-
-    fn parts<'a>(
-        &'a self,
-        _digests: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
-        Box::pin(std::future::ready(Ok(Vec::new())))
-    }
-
-    fn write<'a>(
-        &'a self,
-        _fence: &'a Fence,
-        _manifest: &'a Manifest,
-        _listing: &'a Listing,
-        _parts: &'a [(String, String)],
-    ) -> StoreFuture<'a, Result<Written, StoreError>> {
-        Box::pin(std::future::ready(Ok(Written::Landed)))
-    }
+async fn sql_scalar(
+    sql: &dyn Sql,
+    op: &'static str,
+    query: &'static str,
+    params: Vec<&str>,
+) -> Result<Option<String>, StoreError> {
+    let results = sql
+        .transaction(op, &[SqlStatement { sql: query, params }])
+        .await?;
+    Ok(results
+        .into_iter()
+        .next()
+        .and_then(|rows| rows.into_iter().next())
+        .and_then(|row| row.into_iter().next())
+        .flatten())
 }
 
-struct NoRoute;
+async fn migrate_brain_tables(sql: &dyn Sql) -> Result<(), StoreError> {
+    let stmts = [
+        SqlStatement {
+            sql: "CREATE TABLE IF NOT EXISTS centaur_session_summaries (session_id TEXT PRIMARY KEY, body TEXT NOT NULL)",
+            params: Vec::new(),
+        },
+        SqlStatement {
+            sql: "CREATE TABLE IF NOT EXISTS centaur_turn_restarts (session_id TEXT NOT NULL, request_id TEXT NOT NULL, restarts BIGINT NOT NULL, PRIMARY KEY (session_id, request_id))",
+            params: Vec::new(),
+        },
+    ];
+    sql.transaction("migrate_centaur_brain_tables", &stmts)
+        .await
+        .map(|_| ())
+}
 
-impl<F: Resident> Route<F> for NoRoute {
-    fn forward<'a>(
-        &'a self,
-        holder: &'a str,
-        _scope: &'a str,
-        _command: F::Command,
-    ) -> StoreFuture<'a, Result<Committed<F::Reply>, ScopeError>> {
-        let holder = holder.to_owned();
-        Box::pin(std::future::ready(Err(ScopeError::Routed { holder })))
+/// Persists a session's [`SessionRecord`] in `centaur_session_summaries`.
+/// `SqlGates::log` (nanocode's Postgres layout) reports `keeps_records() == false`,
+/// so `centaur-brain` stores the record here to recover model, thinking, and
+/// `as_of` across restarts.
+async fn save_record(sql: &dyn Sql, record: &SessionRecord, overwrite: bool) -> Result<(), Error> {
+    let query = match (sql.dialect() == SqlDialect::Postgres, overwrite) {
+        (true, true) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES ($1::text, $2::text) ON CONFLICT (session_id) DO UPDATE SET body = EXCLUDED.body"
+        }
+        (false, true) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES (?1, ?2) ON CONFLICT (session_id) DO UPDATE SET body = excluded.body"
+        }
+        (true, false) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES ($1::text, $2::text) ON CONFLICT (session_id) DO NOTHING"
+        }
+        (false, false) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES (?1, ?2) ON CONFLICT (session_id) DO NOTHING"
+        }
+    };
+    let body = serde_json::to_string(&StateSummary {
+        value: serde_json::to_string(record)?,
+        ..StateSummary::default()
+    })?;
+    sql_scalar(
+        sql,
+        "write_centaur_session_summary",
+        query,
+        vec![&record.session_id, &body],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn load_record(sql: &dyn Sql, session_id: &str) -> Result<Option<SessionRecord>, Error> {
+    let query = if sql.dialect() == SqlDialect::Postgres {
+        "SELECT body FROM centaur_session_summaries WHERE session_id = $1::text"
+    } else {
+        "SELECT body FROM centaur_session_summaries WHERE session_id = ?1"
+    };
+    let Some(body) =
+        sql_scalar(sql, "read_centaur_session_summary", query, vec![session_id]).await?
+    else {
+        return Ok(None);
+    };
+    let summary: StateSummary = serde_json::from_str(&body)?;
+    Ok(Some(serde_json::from_str(&summary.value)?))
+}
+
+async fn bump_turn_restarts(
+    sql: &dyn Sql,
+    session_id: &str,
+    request_id: &str,
+) -> Result<u64, Error> {
+    let query = if sql.dialect() == SqlDialect::Postgres {
+        "INSERT INTO centaur_turn_restarts (session_id, request_id, restarts) VALUES ($1::text, $2::text, 1) ON CONFLICT (session_id, request_id) DO UPDATE SET restarts = centaur_turn_restarts.restarts + 1 RETURNING CAST(restarts AS TEXT)"
+    } else {
+        "INSERT INTO centaur_turn_restarts (session_id, request_id, restarts) VALUES (?1, ?2, 1) ON CONFLICT (session_id, request_id) DO UPDATE SET restarts = centaur_turn_restarts.restarts + 1 RETURNING CAST(restarts AS TEXT)"
+    };
+    let text = sql_scalar(
+        sql,
+        "bump_centaur_turn_restarts",
+        query,
+        vec![session_id, request_id],
+    )
+    .await?
+    .ok_or("bump_turn_restarts returned no row")?;
+    Ok(text.parse::<u64>()?)
+}
+
+/// Fail any turn that was already `Running` when this session opened and has
+/// exceeded [`TURN_RESTARTS`] crash resumptions, preventing a poisoned turn
+/// from crash-looping the brain across pod restarts. Returns the highest seq
+/// appended if any turn was failed.
+async fn fail_exhausted_restarts(
+    sql: &dyn Sql,
+    log: &SessionLog<dyn Sql>,
+    session_id: &str,
+) -> Result<Option<u64>, Error> {
+    let mut max_seq = None;
+    for turn in log.pending().await? {
+        if turn.state != TurnState::Running {
+            continue;
+        }
+        let restarts = bump_turn_restarts(sql, session_id, &turn.request_id).await?;
+        if restarts > TURN_RESTARTS {
+            warn!(
+                session_id,
+                request_id = %turn.request_id,
+                restarts,
+                "failing turn after exceeding crash restart limit"
+            );
+            let mut fields = Map::new();
+            fields.insert(
+                "error".to_owned(),
+                json!(format!(
+                    "turn interrupted by {restarts} restarts; giving up after {TURN_RESTARTS}"
+                )),
+            );
+            if let Some((_, event)) = log
+                .finish(&turn.request_id, TurnState::Failed, &fields)
+                .await?
+            {
+                max_seq = Some(max_seq.map_or(event.seq, |cur: u64| cur.max(event.seq)));
+            }
+        }
     }
+    Ok(max_seq)
+}
+
+async fn has_legacy_nanocode_log(sql: &dyn Sql) -> Result<bool, Error> {
+    let val = sql_scalar(
+        sql,
+        "check_legacy_nanocode_log",
+        "SELECT CASE WHEN to_regclass('nanocode_log') IS NOT NULL THEN '1' ELSE '0' END",
+        Vec::new(),
+    )
+    .await?;
+    Ok(val.is_some_and(|v| v == "1"))
+}
+
+/// `SessionLog` seq seeded for a pre-cutover session that has rows in
+/// `nanocode_log`. Legacy `OneLog` allocated event seqs in 16,384-seq blocks
+/// independent of `nanocode_log.seq` row numbers, so seeding at `1 << 32`
+/// guarantees new `event.id`s (`seq * 64 ≈ 2.75e11`, well within JS
+/// `MAX_SAFE_INTEGER`) are strictly above any `lastEventId` cached by
+/// `slackbotv2`.
+const CUTOVER_SEQ_FLOOR: u64 = 1 << 32;
+
+async fn seed_cutover_seq(log: &SessionLog<dyn Sql>) -> Result<u64, Error> {
+    let marker = LoggedEvent {
+        seq: CUTOVER_SEQ_FLOOR,
+        request_id: None,
+        created_at: 0,
+        event: to_raw_value(&json!({"type": "centaur.cutover"}))?,
+    };
+    Ok(log.import_events(0, &[marker]).await?)
+}
+
+async fn has_legacy_session(sql: &dyn Sql, session_id: &str) -> Result<bool, Error> {
+    let val = sql_scalar(
+        sql,
+        "has_legacy_nanocode_session",
+        "SELECT '1' FROM nanocode_log WHERE scope = $1::text LIMIT 1",
+        vec![session_id],
+    )
+    .await?;
+    Ok(val.is_some())
 }
 
 #[cfg(test)]
@@ -2384,5 +2600,205 @@ mod tests {
             Some("prn_only_oid")
         );
         assert_eq!(header(&captured[3], "x-gateway-principal"), None);
+    }
+
+    fn run_on_executor<F: Future<Output = ()>>(fut: F) {
+        nanocode_executor::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+    }
+
+    async fn test_storage(path: &std::path::Path) -> Storage {
+        let sql: Arc<dyn Sql> = Arc::new(Sqlite::open(path, Synchronous::Normal).unwrap());
+        let session_log_migrated = SessionLog::migrate(sql.as_ref()).await.unwrap();
+        migrate_brain_tables(sql.as_ref()).await.unwrap();
+        Storage {
+            sql,
+            session_log_migrated,
+            gates: Arc::new(MemoryGates::new()),
+            effects: codemode::effects(),
+            has_legacy_log: false,
+            _tempdir: None,
+        }
+    }
+
+    #[test]
+    fn cutover_marker_advances_session_log_seq_without_emitting_events() {
+        run_on_executor(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = test_storage(&dir.path().join("cutover.sqlite")).await;
+            let log = SessionLog::new(
+                Arc::clone(&storage.sql),
+                "sess-cutover",
+                &storage.session_log_migrated,
+            );
+
+            assert_eq!(seed_cutover_seq(&log).await.unwrap(), CUTOVER_SEQ_FLOOR);
+            assert_eq!(last_seq(&log).await.unwrap(), CUTOVER_SEQ_FLOOR);
+
+            let appended = log
+                .append(&[LogEntry {
+                    request_id: Some("req-1".to_owned()),
+                    event: to_raw_value(&json!({"type": "running", "request_id": "req-1"}))
+                        .unwrap(),
+                }])
+                .await
+                .unwrap();
+            assert!(appended[0].seq > CUTOVER_SEQ_FLOOR);
+
+            let mut projector = crate::projector::Projector::new("sess-cutover", "slack:C1:1.0");
+            let projected: Vec<_> = log
+                .page(0, 10)
+                .await
+                .unwrap()
+                .events
+                .into_iter()
+                .flat_map(|event| {
+                    let body: Value = serde_json::from_str(event.event.get()).unwrap();
+                    projector.project(&crate::projector::Entry {
+                        seq: event.seq,
+                        request_id: event.request_id.as_deref(),
+                        created_at_ms: event.created_at,
+                        body: &body,
+                    })
+                })
+                .collect();
+            assert!(!projected.is_empty());
+            assert!(
+                projected
+                    .iter()
+                    .all(|e| e.id >= appended[0].seq * crate::projector::EVENTS_PER_ENTRY)
+            );
+        });
+    }
+
+    #[test]
+    fn session_record_survives_restart() {
+        run_on_executor(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("restart.sqlite");
+            let session_id = uuid::Uuid::now_v7().to_string();
+            let model = parse_model("claude-sonnet-4-6").unwrap();
+
+            {
+                let storage = test_storage(&db_path).await;
+                let mut record = SessionRecord::root(&session_id, model.clone(), None);
+                record.initial = Some(InitialSettings {
+                    thinking: Thinking::High,
+                    service_tier: ServiceTier::default(),
+                });
+                record
+                    .metadata
+                    .insert(AS_OF_KEY.to_owned(), json!("2025-01-01"));
+                save_record(storage.sql.as_ref(), &record, false)
+                    .await
+                    .unwrap();
+            }
+
+            {
+                let storage = test_storage(&db_path).await;
+                let recovered = load_record(storage.sql.as_ref(), &session_id)
+                    .await
+                    .unwrap()
+                    .expect("session record must survive restart");
+                assert_eq!(recovered.model, model);
+                assert_eq!(recovered.initial.map(|i| i.thinking), Some(Thinking::High));
+                assert_eq!(
+                    recovered.metadata.get(AS_OF_KEY),
+                    Some(&json!("2025-01-01"))
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn exhausted_crash_restarts_fail_running_turn() {
+        run_on_executor(async {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = test_storage(&dir.path().join("restarts.sqlite")).await;
+            let session_id = "sess-crash-loop";
+            let log = SessionLog::new(
+                Arc::clone(&storage.sql),
+                session_id,
+                &storage.session_log_migrated,
+            );
+
+            log.submit(&Submission {
+                request_id: "req-poison".to_owned(),
+                prompt: Prompt::new("crash me"),
+                hand: None,
+                metadata: to_raw_value(&json!({})).unwrap(),
+            })
+            .await
+            .unwrap();
+            log.start("req-poison").await.unwrap();
+
+            for _ in 0..TURN_RESTARTS {
+                fail_exhausted_restarts(storage.sql.as_ref(), &log, session_id)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    log.turn("req-poison").await.unwrap().unwrap().state,
+                    TurnState::Running
+                );
+            }
+            fail_exhausted_restarts(storage.sql.as_ref(), &log, session_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                log.turn("req-poison").await.unwrap().unwrap().state,
+                TurnState::Failed
+            );
+        });
+    }
+
+    #[test]
+    fn opening_locks_serialize_same_session_without_blocking_others() {
+        run_on_executor(async {
+            let opening = Arc::new(OpeningLocks::default());
+
+            // Hold session A's opening lock.
+            let entry_a1 = opening.entry("sess-a");
+            let guard_a1 = entry_a1.lock().await;
+
+            // Session B opens concurrently without blocking on session A.
+            {
+                let entry_b = opening.entry("sess-b");
+                let _guard_b = entry_b.lock().await;
+            }
+            assert!(!opening.locks.lock().unwrap().contains_key("sess-b"));
+
+            // A second caller for session A waits until the first releases.
+            let acquired_a2 = Arc::new(AtomicBool::new(false));
+            let opening_a2 = Arc::clone(&opening);
+            let flag_a2 = Arc::clone(&acquired_a2);
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let waiter = nanocode_executor::spawn(async move {
+                let entry_a2 = opening_a2.entry("sess-a");
+                let _ = entered_tx.send(());
+                let _guard_a2 = entry_a2.lock().await;
+                flag_a2.store(true, Ordering::Release);
+            });
+            entered_rx.await.unwrap();
+            nanocode_executor::sleep(Duration::from_millis(20)).await;
+            assert!(!acquired_a2.load(Ordering::Acquire));
+
+            // A cancelled waiter for session A does not leak its entry.
+            let cancelled = {
+                let entry_a3 = opening.entry("sess-a");
+                drop(entry_a3);
+                true
+            };
+            assert!(cancelled);
+
+            // Releasing session A lets the queued waiter proceed and cleans up.
+            drop(guard_a1);
+            drop(entry_a1);
+            waiter.await.unwrap();
+            assert!(acquired_a2.load(Ordering::Acquire));
+            assert!(opening.locks.lock().unwrap().is_empty());
+        });
     }
 }

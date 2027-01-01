@@ -21,9 +21,10 @@ pub use flow::{
 
 use std::collections::HashMap;
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::SecretCipher;
 use serde_json::{Map, Value};
 use sqlx::{PgPool, types::Json};
+use std::sync::Arc;
 use time::{Duration, PrimitiveDateTime};
 
 use crate::Result;
@@ -46,6 +47,57 @@ pub const DEFAULT_EARLY_REFRESH_FRACTION: f64 = 0.2;
 pub const DEFAULT_MAX_REFRESH_INTERVAL_SECONDS: i32 = 86_400;
 /// The Preqin token endpoint.
 pub const PREQIN_TOKEN_ENDPOINT: &str = "https://api.preqin.com/connect/token";
+/// Default token endpoint for GCP Workload Identity credentials when no valid
+/// target service account has been supplied yet.
+pub const GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT: &str = "https://iamcredentials.googleapis.com";
+/// Maximum length of a GCP service account email.
+const MAX_GCP_SERVICE_ACCOUNT_LEN: usize = 256;
+
+/// Returns whether `value` is a canonical GCP service account email
+/// (`<local>@<domain>.gserviceaccount.com`) safe to embed in an IAM Credentials
+/// URL path.
+pub fn is_valid_gcp_service_account(value: &str) -> bool {
+    let sa = value.trim();
+    if sa.is_empty() || sa.len() > MAX_GCP_SERVICE_ACCOUNT_LEN {
+        return false;
+    }
+    let Some((local, domain)) = sa.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || local.is_empty() || local.starts_with('.') || local.ends_with('.') {
+        return false;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    if !domain.ends_with(".gserviceaccount.com") || domain == ".gserviceaccount.com" {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Pinned IAM Credentials endpoint for a GCP Workload Identity credential.
+pub fn gcp_workload_identity_token_endpoint(service_account: Option<&str>) -> String {
+    match service_account
+        .map(str::trim)
+        .filter(|sa| is_valid_gcp_service_account(sa))
+    {
+        Some(sa) => format!(
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
+        ),
+        None => GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT.to_owned(),
+    }
+}
 /// The dead reason recorded on disconnect.
 pub const DISCONNECTED_DEAD_REASON: &str = "disconnected";
 /// The URL-safe identifier format shared by OAuth apps and broker credentials.
@@ -61,8 +113,9 @@ pub fn url_safe(value: &str) -> bool {
 
 /// Active Record encryption for the write-only attributes in this area, keyed
 /// from the same `CENTAUR_CONSOLE_AR_ENCRYPTION_*` settings.
+#[derive(Clone)]
 pub struct OauthEncryption {
-    inner: ActiveRecordEncryption,
+    inner: Arc<SecretCipher>,
 }
 
 impl std::fmt::Debug for OauthEncryption {
@@ -76,25 +129,21 @@ impl std::fmt::Debug for OauthEncryption {
 impl OauthEncryption {
     pub fn new(primary_key: &str, salt: &str) -> Self {
         Self {
-            inner: ActiveRecordEncryption::new(primary_key, salt),
+            inner: Arc::new(SecretCipher::legacy_only(primary_key, salt)),
         }
     }
 
-    /// The deployment's keys. Absent keys mean encrypted attributes cannot be
-    /// read or written; handlers treat that as a configuration failure rather
-    /// than silently storing plaintext. The environment is read in
-    /// `areas::encryption` only.
     pub fn from_env() -> Option<Self> {
-        let (primary_key, salt) = super::encryption::keys().ok()?;
-        Some(Self::new(&primary_key, &salt))
+        let inner = super::encryption::global_cipher().ok()?;
+        Some(Self { inner })
     }
 
-    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
-        Ok(self.inner.encrypt(plaintext)?)
+    pub async fn encrypt(&self, plaintext: &str) -> Result<String> {
+        Ok(self.inner.encrypt(plaintext).await?)
     }
 
-    pub fn decrypt(&self, ciphertext: &str) -> Result<String> {
-        Ok(self.inner.decrypt(ciphertext)?)
+    pub async fn decrypt(&self, ciphertext: &str) -> Result<String> {
+        Ok(self.inner.decrypt(ciphertext).await?)
     }
 }
 
@@ -330,6 +379,7 @@ pub struct BrokerCredential {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_key: Option<String>,
+    pub private_key: Option<String>,
     /// Encrypted JSON: the column holds an encrypted JSON document of header
     /// names to values.
     pub token_endpoint_headers: Option<String>,
@@ -355,10 +405,12 @@ pub struct BrokerCredential {
 }
 
 /// The credential list's projection and filter, shared by the console and
-/// bearer indexes. The label filter binds `$1`.
+/// bearer indexes. The label filter binds `$1`, optional search pattern `$2`,
+/// and optional decoded OID row id `$3`.
 pub const CREDENTIAL_LIST_SELECT: &str = "SELECT *";
-pub const CREDENTIAL_LIST_FROM: &str =
-    "FROM broker_credentials WHERE $1::jsonb IS NULL OR labels @> $1::jsonb";
+pub const CREDENTIAL_LIST_FROM: &str = "FROM broker_credentials \
+     WHERE ($1::jsonb IS NULL OR labels @> $1::jsonb) \
+       AND ($2::text IS NULL OR name ILIKE $2 OR foreign_id ILIKE $2 OR provider_email ILIKE $2 OR id = $3)";
 pub const CREDENTIAL_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
 
 /// The credentials of one app: the app id binds `$1` and the label filter `$2`.
@@ -382,14 +434,14 @@ impl BrokerCredential {
 
     /// The decrypted `token_endpoint_headers` object. A malformed value is an
     /// invalid row, not a credential that can be refreshed with.
-    pub fn token_endpoint_headers(
+    pub async fn token_endpoint_headers(
         &self,
         encryption: &OauthEncryption,
     ) -> Result<Map<String, Value>> {
         let Some(ciphertext) = &self.token_endpoint_headers else {
             return Ok(Map::new());
         };
-        let json = encryption.decrypt(ciphertext)?;
+        let json = encryption.decrypt(ciphertext).await?;
         match serde_json::from_str::<Value>(&json) {
             Ok(Value::Object(map)) => Ok(map),
             Ok(Value::Null) => Ok(Map::new()),
@@ -399,9 +451,13 @@ impl BrokerCredential {
         }
     }
 
-    pub fn token_endpoint_header_names(&self, encryption: &OauthEncryption) -> Result<Vec<String>> {
+    pub async fn token_endpoint_header_names(
+        &self,
+        encryption: &OauthEncryption,
+    ) -> Result<Vec<String>> {
         Ok(self
-            .token_endpoint_headers(encryption)?
+            .token_endpoint_headers(encryption)
+            .await?
             .keys()
             .cloned()
             .collect())
@@ -511,6 +567,7 @@ pub struct BrokerCredentialWrite {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_key: Option<String>,
+    pub private_key: Option<String>,
     pub token_endpoint_headers: Option<String>,
     pub refresh_token: Option<String>,
     pub early_refresh_fraction: f64,
@@ -542,6 +599,7 @@ pub async fn insert_broker_credential(
             "username",
             "password",
             "api_key",
+            "private_key",
             "token_endpoint_headers",
             "refresh_token",
             "early_refresh_slack_seconds",
@@ -566,6 +624,7 @@ pub async fn insert_broker_credential(
         .bind(&credential.username)
         .bind(&credential.password)
         .bind(&credential.api_key)
+        .bind(&credential.private_key)
         .bind(&credential.token_endpoint_headers)
         .bind(&credential.refresh_token)
         .bind(credential.early_refresh_slack_seconds)
@@ -604,6 +663,7 @@ pub async fn update_broker_credential(
             "username",
             "password",
             "api_key",
+            "private_key",
             "token_endpoint_headers",
             "refresh_token",
             "early_refresh_fraction",
@@ -625,6 +685,7 @@ pub async fn update_broker_credential(
         .bind(&values.username)
         .bind(&values.password)
         .bind(&values.api_key)
+        .bind(&values.private_key)
         .bind(&values.token_endpoint_headers)
         .bind(&values.refresh_token)
         .bind(values.early_refresh_fraction)
@@ -635,16 +696,27 @@ pub async fn update_broker_credential(
         .execute(&mut *tx)
         .await?;
     if values.reset_refresh_state {
-        // `apply_initial_values` revives the credential: it is no longer dead
-        // and is due for a refresh now.
+        // `apply_initial_values` revives the credential: it is no longer dead,
+        // clears any previously minted token, and is due for a refresh now.
         let sql = write::update_sql(
             BrokerCredentialModel::TABLE,
-            &["dead", "dead_reason", "failure_count", "next_attempt_at"],
+            &[
+                "dead",
+                "dead_reason",
+                "failure_count",
+                "access_token",
+                "expires_at",
+                "last_refresh",
+                "next_attempt_at",
+            ],
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(false)
             .bind(Option::<String>::None)
             .bind(0_i32)
+            .bind(Option::<String>::None)
+            .bind(Option::<PrimitiveDateTime>::None)
+            .bind(Option::<PrimitiveDateTime>::None)
             .bind(timestamp::now())
             .bind(id)
             .execute(&mut *tx)
@@ -701,14 +773,15 @@ pub async fn disconnect_broker_credential(
         tx.rollback().await?;
         return Ok(None);
     };
-    let decrypt = |value: Option<String>| -> Result<Option<String>> {
-        value
-            .map(|ciphertext| encryption.decrypt(&ciphertext))
-            .transpose()
-    };
     let tokens = DisconnectedTokens {
-        refresh_token: decrypt(refresh_token)?,
-        access_token: decrypt(access_token)?,
+        refresh_token: match refresh_token {
+            Some(ciphertext) => Some(encryption.decrypt(&ciphertext).await?),
+            None => None,
+        },
+        access_token: match access_token {
+            Some(ciphertext) => Some(encryption.decrypt(&ciphertext).await?),
+            None => None,
+        },
     };
     let sql = write::update_sql(
         BrokerCredentialModel::TABLE,

@@ -335,6 +335,29 @@ describe('slackbotv2', () => {
     })
   })
 
+  it("stops on a mention when the bot's Slack display name has several words", async () => {
+    // The Chat SDK puts the bot's cached display name in place of <@bot>.
+    slackApi.setUserProfile(BOT_USER_ID, { name: 'mybot', real_name: 'mybot (dev)', fields: {} })
+    let interrupts = 0
+    bot = createTestBot({
+      fetch: async (input, init) => {
+        if (String(input).endsWith('/interrupt')) {
+          interrupts += 1
+          return Response.json({ ok: true, interrupted: true, thread_key: 'unused' })
+        }
+        return globalThis.fetch(input, init)
+      }
+    })
+    const parent = await postUserMessage('Context before a stop.')
+    const stop = await sendMessage(`<@${BOT_USER_ID}> stop`, { threadTs: parent.ts })
+    expect(stop.response.status).toBe(200)
+    await stop.finished()
+
+    expect(interrupts).toBe(1)
+    expect(codexApi.appends).toHaveLength(0)
+    expect(codexApi.executes).toHaveLength(0)
+  })
+
   it('does not start an execution stopped during its handoff', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
@@ -1090,7 +1113,7 @@ describe('slackbotv2', () => {
         fetch: (async (_url: RequestInfo | URL, init?: RequestInit) => {
           const request = JSON.parse(String(init?.body))
           const text = String(request.input.at(-1).content)
-          const model = text.includes('use claude') ? 'claude-opus-5-5'
+          const model = text.includes('use claude') ? 'claude-opus-5-6'
             : text.includes('pro') ? 'gpt-5.4-pro' : 'gpt-5.5'
           return Response.json({ answers: [
             { name: 'selection_request', probability: 0.99, type: 'predicate' },
@@ -1102,7 +1125,7 @@ describe('slackbotv2', () => {
     const parent = await sendMessage(`<@${BOT_USER_ID}> --codex --model gpt-6.1-sol start here`)
     await parent.finished()
     for (const [text, harness, model] of [
-      ['use claude', 'claudecode', 'claude-opus-5-5'],
+      ['use claude', 'claudecode', 'claude-opus-5-6'],
       ['switch to codex 5.5', 'codex', 'gpt-5.5'],
       ['switch to codex 5.4 pro', 'codex', 'gpt-5.4-pro']
     ] as const) {
@@ -1496,7 +1519,7 @@ describe('slackbotv2', () => {
     expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['nanocode'])
     const executeBody = codexApi.executes[0]!.body
     const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
-    expect(inputLine.model).toBe('claude-opus-5-5')
+    expect(inputLine.model).toBe('claude-opus-5-6')
     expect(executeBody.metadata.harness_type).toBe('nanocode')
   })
 

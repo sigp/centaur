@@ -12,8 +12,8 @@ use k8s_openapi::{
         AppArmorProfile, Capabilities, Container, ContainerPort, EmptyDirVolumeSource,
         EnvFromSource, EnvVar, EnvVarSource, ExecAction, HTTPGetAction, KeyToPath,
         LocalObjectReference, Pod, PodSecurityContext, PodSpec, Probe, ProjectedVolumeSource,
-        SeccompProfile, Secret, SecretEnvSource, SecretKeySelector, SecretProjection,
-        SecurityContext, Toleration, Volume, VolumeMount, VolumeProjection,
+        SeccompProfile, Secret, SecretKeySelector, SecretProjection, SecurityContext, Toleration,
+        Volume, VolumeMount, VolumeProjection,
     },
     apimachinery::pkg::{
         api::resource::Quantity, apis::meta::v1::ObjectMeta, util::intstr::IntOrString,
@@ -64,6 +64,7 @@ const PROXY_TLS_MODE: &str = "mitm";
 const PROXY_TLS_CA_CERT_PATH: &str = "/etc/iron-proxy/ca.crt";
 const PROXY_TLS_CA_KEY_PATH: &str = "/etc/iron-proxy/ca.key";
 const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
+const PROXY_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const PROXY_LOG_LEVEL: &str = "info";
 const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
@@ -119,8 +120,8 @@ pub struct HandK8sConfig {
     pub iron_proxy_image: String,
     pub iron_proxy_image_pull_policy: Option<String>,
     pub iron_proxy_resources: Option<ResourceRequirements>,
-    pub iron_proxy_env_from_secret_names: Vec<String>,
-    pub iron_proxy_extra_env: BTreeMap<String, String>,
+    pub iron_proxy_env_from: Vec<EnvFromSource>,
+    pub iron_proxy_extra_env: Vec<EnvVar>,
     pub iron_proxy_upstream_deny_cidrs: Vec<String>,
     pub ca_cert_secret_name: String,
     pub ca_cert_secret_key: String,
@@ -642,6 +643,7 @@ impl KubernetesHandInfra {
                 "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
                 PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
             ),
+            ("IRON_PROXY_USER_AGENT", PROXY_USER_AGENT.to_owned()),
             // The hand resolves names through cluster DNS and reaches the
             // proxy through HTTP(S)_PROXY; the sidecar serves no DNS.
             ("IRON_DNS_ENABLED", "false".to_owned()),
@@ -661,27 +663,16 @@ impl KubernetesHandInfra {
                 ),
             );
         }
-        for (name, value) in &self.config.iron_proxy_extra_env {
-            env_vars.insert(name.clone(), env(name, value));
+        for var in &self.config.iron_proxy_extra_env {
+            env_vars.insert(var.name.clone(), var.clone());
         }
         Container {
             name: "iron-proxy".to_owned(),
             image: Some(self.config.iron_proxy_image.clone()),
             image_pull_policy: self.config.iron_proxy_image_pull_policy.clone(),
             env: Some(env_vars.into_values().collect()),
-            env_from: (!self.config.iron_proxy_env_from_secret_names.is_empty()).then(|| {
-                self.config
-                    .iron_proxy_env_from_secret_names
-                    .iter()
-                    .map(|name| EnvFromSource {
-                        secret_ref: Some(SecretEnvSource {
-                            name: name.clone(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })
-                    .collect()
-            }),
+            env_from: (!self.config.iron_proxy_env_from.is_empty())
+                .then(|| self.config.iron_proxy_env_from.clone()),
             resources: self
                 .config
                 .iron_proxy_resources

@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-active-record-encryption = { path = "../active-record-encryption" }
 aes-gcm = "0.11"
 async-trait.workspace = true
 axum = { workspace = true, features = ["ws"] }
@@ -15,6 +14,7 @@ bcrypt = "0.19"
 centaur-activity-summary.workspace = true
 centaur-codemode-protocol.workspace = true
 centaur-console-db.workspace = true
+centaur-crypto.workspace = true
 centaur-hands.workspace = true
 centaur-iron-control.workspace = true
 centaur-iron-proxy.workspace = true
@@ -35,7 +35,8 @@ getrandom = "0.4"
 pbkdf2 = "0.13"
 hmac.workspace = true
 hex.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
+k8s-openapi.workspace = true
 kube.workspace = true
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 reqwest = { workspace = true, features = ["query"] }

@@ -177,11 +177,6 @@ function Artifacts({ run }: { run: Run }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const remove = useSubmit(deleteArtifact);
 
-  useEffect(() => {
-    setSelectedId(null);
-    setConfirm(null);
-  }, [run.run_id]);
-
   if (files.isError) return <p className="p-6" role="alert">Could not load artifacts. Check your access and try again.</p>;
   if (!files.data) return <p className="p-6">Loading artifacts…</p>;
   if (!files.data.length) return <p className="p-6 text-muted-foreground">No saved files are available for this run.</p>;
@@ -529,7 +524,7 @@ export function Workspace({
             </div>
           )}
         </div>
-        {files && run.owner ? <Artifacts run={run} /> : !hand || (!canManage(run) && !connected) ? (
+        {files && run.owner ? <Artifacts key={run.run_id} run={run} /> : !hand || (!canManage(run) && !connected) ? (
           <Summary run={run} thread={thread} opener={opener} />
         ) : (
           <>

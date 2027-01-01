@@ -11,7 +11,6 @@ mod tokens;
 
 use std::{env, net::SocketAddr, str::FromStr, sync::Arc, time::Instant};
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     Json, Router,
     body::Body,
@@ -23,6 +22,7 @@ use axum::{
 };
 use cache::SyncCache;
 use centaur_console_db::oid;
+use centaur_crypto::SecretCipher;
 use chrono::Utc;
 use config::{build_config, config_hash};
 use database::load_proxy;
@@ -131,8 +131,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_name = env::var("IRON_CONTROL_DATABASE_NAME")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let primary_key = required_env("IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY")?;
-    let salt = required_env("IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT")?;
     let connect_options = database_connect_options(&database_url, database_name.as_deref())?;
     let pool = PgPoolOptions::new()
         .max_connections(
@@ -143,6 +141,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .connect_with(connect_options)
         .await?;
+    let encryption = std::sync::Arc::new(SecretCipher::from_env(
+        "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+        "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+    )?);
+    encryption.verify_kms_auth().await?;
     let mut api_hosts = configured_hosts("CENTAUR_API_SERVER_PROXY_HOSTS", "CENTAUR_API_URL");
     // The Console host is an api-rs host: both surfaces share one listener and
     // one sandbox token, injected once per host.
@@ -182,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
-        encryption: Arc::new(ActiveRecordEncryption::new(&primary_key, &salt)),
+        encryption,
         jwt_secret: env::var("CENTAUR_JWT_SIGNING_SECRET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
@@ -289,7 +292,7 @@ async fn sync(
         if let Some(config_hash) =
             state
                 .sync_cache
-                .matching_hash(&proxy, token_windows, client_hash)
+                .matching_hash(&proxy, token_windows, client_hash, now)
         {
             record_cache_lookup("hit");
             return Ok(Json(json!({ "config_hash": config_hash })));
@@ -304,9 +307,12 @@ async fn sync(
         "postgres": config.postgres,
     });
     let config_hash = config_hash(&proxy, &config_value)?;
-    state
-        .sync_cache
-        .store(&proxy, token_windows, config_hash.clone());
+    state.sync_cache.store(
+        &proxy,
+        token_windows,
+        config_hash.clone(),
+        config.earliest_broker_expiry,
+    );
     if request
         .config_hash
         .as_deref()

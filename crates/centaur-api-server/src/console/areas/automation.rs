@@ -8,7 +8,6 @@
 // A fallible handler's error type is the same `Response` as its success type.
 #![allow(clippy::result_large_err)]
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     Json,
     extract::{Path, State},
@@ -32,10 +31,12 @@ use centaur_console_db::{
     ssh_key::{derive_public_key, fingerprint},
     validation::ValidateFields,
 };
+use centaur_crypto::SecretCipher;
 use centaur_workflows::CreateWorkflowRunRequest;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::{
     ApiError, AppState,
@@ -430,6 +431,8 @@ struct ConsoleTaskData {
     schedule_preset: Option<Option<String>>,
     #[serde(default)]
     cron_expression: Option<String>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    run_at: Option<Option<String>>,
     #[serde(default)]
     custom_time: Option<String>,
     #[serde(default)]
@@ -459,20 +462,36 @@ async fn console_draft(
     };
     if let Some(preset) = &data.schedule_preset {
         let preset = preset.clone().unwrap_or_default();
-        let days = data.custom_days.clone().unwrap_or_default();
-        let cron = db::cron_for(
-            &preset,
-            data.cron_expression.as_deref(),
-            &days,
-            data.custom_time.as_deref(),
-        );
-        draft.cron_expression = Some(match cron {
-            Some(expression) if expression.is_empty() && preset == "custom" => {
-                Some(db::INVALID_CUSTOM_SCHEDULE.to_owned())
-            }
-            Some(expression) if expression.is_empty() => None,
-            other => other,
-        });
+        if preset == "once" {
+            draft.cron_expression = Some(None);
+            let run_at = data
+                .run_at
+                .clone()
+                .flatten()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            draft.run_at = Some(Some(
+                run_at.unwrap_or_else(|| db::INVALID_RUN_AT.to_owned()),
+            ));
+        } else {
+            let days = data.custom_days.clone().unwrap_or_default();
+            let cron = db::cron_for(
+                &preset,
+                data.cron_expression.as_deref(),
+                &days,
+                data.custom_time.as_deref(),
+            );
+            draft.cron_expression = Some(match cron {
+                Some(expression) if expression.is_empty() && preset == "custom" => {
+                    Some(db::INVALID_CUSTOM_SCHEDULE.to_owned())
+                }
+                Some(expression) if expression.is_empty() => None,
+                other => other,
+            });
+            draft.run_at = Some(None);
+        }
+    } else if let Some(run_at) = &data.run_at {
+        draft.run_at = Some(run_at.clone());
     }
     if data.delivery_mode.is_some() || data.delivery_channel.is_some() {
         let mode = data
@@ -873,26 +892,13 @@ async fn channel_requester(
     let Some(requester) = requester else {
         return Ok(None);
     };
-    if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
-    {
-        return Ok(None);
-    }
-    let Some(team_id) = requester
-        .slack_team_id
-        .as_deref()
-        .filter(|team| !team.is_empty())
-    else {
-        return Ok(None);
-    };
-    let home = centaur_console_db::slack_bot_home_team(pool, team_id)
-        .await
-        .map_err(internal)?;
-    Ok(home.then_some(requester))
+    // External Slack Connect guests are `external_slack_user`; only home-workspace
+    // `user` principals (1:1 with `users`) may act for a channel.
+    Ok((requester.kind == "user" && requester.console_user_id.is_some()).then_some(requester))
 }
 
-/// The active Console user attested by the current channel turn's requester,
-/// whose own Slack DM identity must match that requester. A request parameter
-/// can never name someone else.
+/// The active Console user attested by the current channel turn's requester.
+/// A request parameter can never name someone else.
 async fn personal_channel_author_user(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
@@ -909,16 +915,7 @@ async fn personal_channel_author_user(
     else {
         return Ok(None);
     };
-    if user.status != ConsoleUserStatus::Active {
-        return Ok(None);
-    }
-    let policy = db::slack_policy_for_user(pool, user.id)
-        .await
-        .map_err(internal)?;
-    let matches = policy.slack_user_id.as_deref().is_some_and(|identity| {
-        !identity.is_empty() && requester.slack_user_id.as_deref() == Some(identity)
-    });
-    Ok(matches.then_some(user))
+    Ok((user.status == ConsoleUserStatus::Active).then_some(user))
 }
 
 /// The owner of a personal task comes only from the attested identity of the
@@ -954,6 +951,8 @@ struct SandboxTaskData {
     delivery_channel: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_field")]
     cron_expression: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    run_at: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "nullable_field")]
@@ -980,6 +979,7 @@ async fn sandbox_draft(
         enabled: data.enabled,
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
+        run_at: data.run_at.clone(),
         harness: data.harness.clone(),
         model: data.model.clone(),
         reasoning: data.reasoning.clone(),
@@ -2989,8 +2989,8 @@ async fn sandbox_change_reader(
 /// The Active Record encryption keys Console stores secrets with. The Console
 /// database crate owns the single environment read; both the secrets area and
 /// this personal-key write share it.
-fn record_encryption() -> Result<&'static ActiveRecordEncryption, ApiError> {
-    centaur_console_db::areas::encryption::active_record_encryption()
+fn record_encryption() -> Result<Arc<SecretCipher>, ApiError> {
+    centaur_console_db::areas::encryption::global_cipher()
         .map_err(|_| ApiError::Internal("Console encryption keys are not configured".to_owned()))
 }
 
@@ -3119,7 +3119,7 @@ async fn ssh_key_update(
     let encryption = record_encryption()?;
     match db::save_personal_ssh_key(
         &pool,
-        encryption,
+        &encryption,
         user.id,
         name.as_deref(),
         submitted.as_deref(),
@@ -3195,6 +3195,8 @@ struct PrincipalPayload<'a> {
     foreign_id: Option<&'a str>,
     name: Option<&'a str>,
     kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slack_team_id: Option<&'a str>,
 }
 
 #[derive(serde::Serialize)]
@@ -3251,6 +3253,7 @@ async fn sandbox_permissions_show(
             foreign_id: record.foreign_id.as_deref(),
             name: record.name.as_deref(),
             kind: record.kind.as_str(),
+            slack_team_id: record.slack_team_id.as_deref(),
         },
         capabilities: CapabilitiesPayload {
             sandbox_repo_cache: record.sandbox_repo_cache.as_str(),

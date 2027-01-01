@@ -46,7 +46,12 @@ pub const MAX_CHANNEL_OPTIONS: i64 = 20;
 
 /// The message for a custom schedule the user typed but cannot parse.
 pub const INVALID_CUSTOM_SCHEDULE: &str = "invalid custom schedule";
+/// Sentinel for a one-shot schedule missing a timestamp.
+pub const INVALID_RUN_AT: &str = "invalid run_at";
 const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
+const RUN_AT_INVALID: &str = "must be an RFC 3339 timestamp with timezone";
+const RUN_AT_IN_PAST: &str = "must be in the future";
+const RUN_AT_CONFLICTS_WITH_CRON: &str = "cannot be set together with cron_expression";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
@@ -68,7 +73,7 @@ const REASONING_LEVELS: [&str; 8] = [
 ];
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, harness, model, reasoning, next_run_at, \
+     cron_expression, run_at, timezone, enabled, harness, model, reasoning, next_run_at, \
      last_enqueued_at, last_run_id, last_run_at, last_error, created_at, updated_at";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
@@ -81,6 +86,7 @@ pub struct ScheduledTask {
     pub principal_id: Option<i64>,
     pub delivery_channel: String,
     pub cron_expression: Option<String>,
+    pub run_at: Option<PrimitiveDateTime>,
     pub timezone: Option<String>,
     pub enabled: bool,
     /// The harness the task's agent turn requests; `None` runs the default.
@@ -278,6 +284,8 @@ pub struct ConsoleTaskPayload {
     pub direct_message_user_id: Option<String>,
     pub delivery_providers: Vec<&'static str>,
     pub cron_expression: Option<String>,
+    #[serde(with = "crate::timestamp::primitive_option")]
+    pub run_at: Option<PrimitiveDateTime>,
     pub timezone: String,
     pub schedule_preset: &'static str,
     pub schedule_label: String,
@@ -325,6 +333,7 @@ impl ConsoleTaskPayload {
             direct_message_user_id: direct_message.map(str::to_owned),
             delivery_providers: configured_delivery_providers(),
             cron_expression: task.cron_expression.clone(),
+            run_at: task.run_at,
             timezone: task
                 .timezone
                 .clone()
@@ -370,6 +379,7 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         direct_message_user_id: direct_message.map(str::to_owned),
         delivery_providers: configured_delivery_providers(),
         cron_expression: cron.to_owned(),
+        run_at: None,
         timezone: DEFAULT_TIMEZONE.to_owned(),
         schedule_preset: schedule_preset_for(Some(cron)),
         schedule_label: schedule_label(Some(cron)),
@@ -403,6 +413,8 @@ pub struct NewTaskPayload {
     pub direct_message_user_id: Option<String>,
     pub delivery_providers: Vec<&'static str>,
     pub cron_expression: String,
+    #[serde(with = "crate::timestamp::primitive_option")]
+    pub run_at: Option<PrimitiveDateTime>,
     pub timezone: String,
     pub schedule_preset: &'static str,
     pub schedule_label: String,
@@ -490,6 +502,8 @@ pub struct SandboxTaskPayload {
     pub prompt: String,
     pub delivery_channel: String,
     pub cron_expression: Option<String>,
+    #[serde(with = "crate::timestamp::primitive_option")]
+    pub run_at: Option<PrimitiveDateTime>,
     pub timezone: Option<String>,
     pub schedule_label: String,
     pub enabled: bool,
@@ -518,8 +532,9 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             prompt: task.prompt.clone(),
             delivery_channel: task.delivery_channel.clone(),
             cron_expression: task.cron_expression.clone(),
+            run_at: task.run_at,
             timezone: task.timezone.clone(),
-            schedule_label: schedule_label(task.cron_expression.as_deref()),
+            schedule_label: task.schedule_label(),
             enabled: task.enabled,
             harness: task.harness.clone(),
             model: task.model.clone(),
@@ -661,6 +676,25 @@ fn custom_schedule_label(cron: &str) -> Option<String> {
     ))
 }
 
+/// The human label of a one-shot run time, formatted in the task's timezone.
+fn one_shot_schedule_label(run_at: PrimitiveDateTime, timezone: Option<&str>) -> String {
+    let tz: chrono_tz::Tz = timezone
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| DEFAULT_TIMEZONE.parse().expect("valid default timezone"));
+    let utc = crate::timestamp::to_chrono(crate::timestamp::offset(run_at));
+    let local = utc.with_timezone(&tz);
+    format!("Once on {}", local.format("%b %-d, %Y at %-I:%M %p %Z"))
+}
+
+/// Parses an RFC 3339 timestamp with timezone offset into naive UTC.
+pub fn parse_run_at(raw: &str) -> Option<PrimitiveDateTime> {
+    chrono::DateTime::parse_from_rfc3339(raw).ok().map(|dt| {
+        crate::timestamp::datetime(crate::timestamp::from_chrono(
+            dt.with_timezone(&chrono::Utc),
+        ))
+    })
+}
+
 impl ScheduledTask {
     /// The days a custom expression selects.
     pub fn custom_schedule_days(&self) -> Vec<String> {
@@ -680,13 +714,19 @@ impl ScheduledTask {
             .unwrap_or_else(|| "09:00".to_owned())
     }
 
-    /// The preset this task's expression matches.
+    /// The preset this task's schedule matches.
     pub fn schedule_preset(&self) -> &'static str {
+        if self.run_at.is_some() {
+            return "once";
+        }
         schedule_preset_for(self.cron_expression.as_deref())
     }
 
-    /// The human label of this task's expression.
+    /// The human label of this task's schedule.
     pub fn schedule_label(&self) -> String {
+        if let Some(run_at) = self.run_at {
+            return one_shot_schedule_label(run_at, self.timezone.as_deref());
+        }
         schedule_label(self.cron_expression.as_deref())
     }
 }
@@ -699,7 +739,7 @@ pub fn cron_for(
     custom_time: Option<&str>,
 ) -> Option<String> {
     match preset {
-        "manual" => None,
+        "manual" | "once" => None,
         "cron" => Some(custom_expression.unwrap_or_default().trim().to_owned()),
         "custom" => Some(custom_cron(custom_days, custom_time)),
         _ => SCHEDULE_PRESETS
@@ -758,6 +798,7 @@ pub struct TaskDraft {
     pub enabled: Option<bool>,
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
+    pub run_at: Option<Option<String>>,
     pub harness: Option<Option<String>>,
     pub model: Option<Option<String>>,
     pub reasoning: Option<Option<String>>,
@@ -1176,16 +1217,7 @@ pub(crate) async fn slack_policy(
     for (subject, team_id) in rows {
         candidates.push((subject, team_id.unwrap_or_default()));
     }
-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT slack_user_id, slack_team_id FROM principals \
-         WHERE kind = 'console_user' AND console_user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *connection)
-    .await?;
-    for (subject, team_id) in rows {
-        candidates.push((subject.unwrap_or_default(), team_id.unwrap_or_default()));
-    }
+
     let rows: Vec<(Option<String>, Value, Value)> = sqlx::query_as(
         "SELECT broker_credentials.provider_subject, broker_credentials.labels, \
                 oauth_apps.labels AS app_labels \
@@ -1501,10 +1533,37 @@ async fn save_task(
     if let Some(delivery_channel) = draft.delivery_channel {
         candidate.delivery_channel = delivery_channel.unwrap_or_default().trim().to_owned();
     }
+    let cron_provided = draft.cron_expression.is_some();
+    let run_at_provided = draft.run_at.is_some();
     if let Some(cron_expression) = draft.cron_expression {
         candidate.cron_expression = cron_expression
             .map(|cron| cron.trim().to_owned())
             .filter(|cron| !cron.is_empty());
+        if candidate.cron_expression.is_some() && !run_at_provided {
+            candidate.run_at = None;
+        }
+    }
+    let mut invalid_run_at = false;
+    if let Some(run_at) = draft.run_at {
+        let trimmed = run_at
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        match trimmed {
+            Some(raw) => match parse_run_at(&raw) {
+                Some(parsed) => {
+                    candidate.run_at = Some(parsed);
+                    if !cron_provided {
+                        candidate.cron_expression = None;
+                    }
+                }
+                None => {
+                    invalid_run_at = true;
+                }
+            },
+            None => {
+                candidate.run_at = None;
+            }
+        }
     }
     // A blank harness, model, or reasoning level clears it, back to the default.
     if let Some(harness) = draft.harness {
@@ -1550,6 +1609,10 @@ async fn save_task(
     {
         candidate.timezone = Some(DEFAULT_TIMEZONE.to_owned());
     }
+    let now = chrono::Utc::now();
+    let now_primitive = crate::timestamp::datetime(crate::timestamp::from_chrono(now));
+    let run_at_changed =
+        existing.as_ref().map(|existing| existing.run_at) != Some(candidate.run_at);
     // `before_validation :refresh_next_run_at, if: :schedule_requires_refresh?`
     let refresh = !candidate.enabled
         || candidate.next_run_at.is_none()
@@ -1560,23 +1623,32 @@ async fn save_task(
             .as_ref()
             .map(|existing| existing.cron_expression.as_ref())
             != Some(candidate.cron_expression.as_ref())
+        || run_at_changed
         || existing.as_ref().map(|existing| existing.timezone.as_ref())
             != Some(candidate.timezone.as_ref());
     if refresh {
-        candidate.next_run_at = if candidate.enabled {
+        candidate.next_run_at = if !candidate.enabled {
+            None
+        } else if let Some(run_at) = candidate.run_at {
+            let already_enqueued = existing
+                .as_ref()
+                .is_some_and(|existing| existing.last_enqueued_at == Some(run_at));
+            if run_at > now_primitive && !already_enqueued {
+                Some(run_at)
+            } else {
+                None
+            }
+        } else {
             candidate
                 .cron_expression
                 .clone()
                 .zip(candidate.timezone.clone())
                 .and_then(|(cron, timezone)| {
-                    let now = chrono::Utc::now();
                     Schedule::parse(&cron, &timezone)
                         .ok()
                         .and_then(|schedule| schedule.next_after(now))
                         .map(|time| crate::timestamp::datetime(crate::timestamp::from_chrono(time)))
                 })
-        } else {
-            None
         };
     }
 
@@ -1585,6 +1657,9 @@ async fn save_task(
         owner,
         &candidate,
         existing.as_ref().map(|task| task.id),
+        invalid_run_at,
+        run_at_changed,
+        now_primitive,
     )
     .await?;
     if !errors.is_empty() {
@@ -1597,6 +1672,7 @@ async fn save_task(
                 || existing.prompt != candidate.prompt
                 || existing.delivery_channel != candidate.delivery_channel
                 || existing.cron_expression != candidate.cron_expression
+                || existing.run_at != candidate.run_at
                 || existing.timezone != candidate.timezone
                 || existing.enabled != candidate.enabled
                 || existing.harness != candidate.harness
@@ -1623,6 +1699,7 @@ async fn save_task(
                         "prompt",
                         "delivery_channel",
                         "cron_expression",
+                        "run_at",
                         "timezone",
                         "enabled",
                         "harness",
@@ -1637,6 +1714,7 @@ async fn save_task(
                 .bind(&candidate.prompt)
                 .bind(&candidate.delivery_channel)
                 .bind(&candidate.cron_expression)
+                .bind(candidate.run_at)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
                 .bind(&candidate.harness)
@@ -1662,6 +1740,7 @@ async fn save_task(
                     "prompt",
                     "delivery_channel",
                     "cron_expression",
+                    "run_at",
                     "timezone",
                     "enabled",
                     "harness",
@@ -1678,6 +1757,7 @@ async fn save_task(
                 .bind(&candidate.prompt)
                 .bind(&candidate.delivery_channel)
                 .bind(&candidate.cron_expression)
+                .bind(candidate.run_at)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
                 .bind(&candidate.harness)
@@ -1717,6 +1797,8 @@ struct Candidate {
     // Valid cron, read in the record's timezone.
     #[garde(custom(task_rules::cron_schedule(self.timezone.as_deref())))]
     cron_expression: Option<String>,
+    #[garde(skip)]
+    run_at: Option<PrimitiveDateTime>,
     // Present, and an IANA timezone name.
     #[garde(
         custom(rules::present_not_blank),
@@ -1747,6 +1829,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 prompt: task.prompt,
                 delivery_channel: task.delivery_channel,
                 cron_expression: task.cron_expression,
+                run_at: task.run_at,
                 timezone: task.timezone,
                 enabled: task.enabled,
                 harness: task.harness,
@@ -1759,6 +1842,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 prompt: String::new(),
                 delivery_channel: String::new(),
                 cron_expression: None,
+                run_at: None,
                 timezone: None,
                 enabled: true,
                 harness: None,
@@ -1843,9 +1927,19 @@ async fn validate(
     owner: TaskOwner,
     candidate: &Candidate,
     exclude_id: Option<i64>,
+    invalid_run_at: bool,
+    run_at_changed: bool,
+    now: PrimitiveDateTime,
 ) -> Result<FieldErrors> {
     let mut validation = Validation::new();
     validation.check(candidate);
+    if invalid_run_at {
+        validation.add("run_at", RUN_AT_INVALID);
+    } else if candidate.cron_expression.is_some() && candidate.run_at.is_some() {
+        validation.add("run_at", RUN_AT_CONFLICTS_WITH_CRON);
+    } else if run_at_changed && candidate.run_at.is_some_and(|run_at| run_at <= now) {
+        validation.add("run_at", RUN_AT_IN_PAST);
+    }
     // The name is unique per owner, by author or by principal.
     if let Some(name) = candidate.name.as_deref().filter(|name| !name.is_empty()) {
         let id = exclude_id.unwrap_or_default();
@@ -2752,6 +2846,12 @@ impl From<active_record_encryption::Error> for SkillWriteError {
     }
 }
 
+impl From<centaur_crypto::CryptoError> for SkillWriteError {
+    fn from(error: centaur_crypto::CryptoError) -> Self {
+        Self::Error(error.into())
+    }
+}
+
 pub type SkillWriteResult<T> = std::result::Result<T, SkillWriteError>;
 
 /// The skill validations, with `content` errors reported under `content` (the
@@ -3477,7 +3577,7 @@ mod key_rules {
 /// when the body sent one.
 pub async fn save_personal_ssh_key(
     pool: &PgPool,
-    encryption: &active_record_encryption::ActiveRecordEncryption,
+    encryption: &centaur_crypto::SecretCipher,
     owner_id: i64,
     name: Option<&str>,
     submitted: Option<&str>,
@@ -3562,7 +3662,7 @@ pub async fn save_personal_ssh_key(
                      WHERE ssh_key_secret_id = $1",
                 )
                 .bind(id)
-                .bind(encryption.encrypt(secret)?)
+                .bind(encryption.encrypt(secret).await?)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -3584,7 +3684,7 @@ pub async fn save_personal_ssh_key(
                  VALUES ($1, 'control_plane', $2, '{}'::jsonb, now(), now())",
             )
             .bind(id)
-            .bind(encryption.encrypt(secret.unwrap_or_default())?)
+            .bind(encryption.encrypt(secret.unwrap_or_default()).await?)
             .execute(&mut *tx)
             .await?;
         }
@@ -3634,28 +3734,13 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
     let Some(key_id) = key_id else {
         return Ok(0);
     };
-    // `owned_principals`: one OR relation over the caller's Console principal
-    // and the Slack DM that provably is the caller.
-    let principal_ids: Vec<i64> =
-        if let Some((subject, team_id)) = unambiguous_slack_identity(&mut tx, user_id).await? {
-            sqlx::query_scalar(
-                "SELECT id FROM principals WHERE \
-                 (kind = 'console_user' AND console_user_id = $1) OR \
-                 (kind = 'slack_dm' AND slack_user_id = $2 AND slack_team_id = $3)",
-            )
-            .bind(user_id)
-            .bind(&subject)
-            .bind(&team_id)
-            .fetch_all(&mut *tx)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT id FROM principals WHERE kind = 'console_user' AND console_user_id = $1",
-            )
-            .bind(user_id)
-            .fetch_all(&mut *tx)
-            .await?
-        };
+    // One unified `user` principal per Console user.
+    let principal_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM principals WHERE kind = 'user' AND console_user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let mut granted = 0;
     for principal_id in principal_ids {
         let inserted = sqlx::query(
@@ -3679,42 +3764,6 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
     Ok(granted)
 }
 
-/// `UserIdentity.unambiguous_slack_identity`: the user's one verified Slack
-/// identity, when it looks like a Slack user/team pair.
-async fn unambiguous_slack_identity(
-    executor: &mut PgConnection,
-    user_id: i64,
-) -> Result<Option<(String, String)>> {
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' \
-           AND subject <> '' AND team_id IS NOT NULL AND team_id <> '' \
-         ORDER BY subject, team_id",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *executor)
-    .await?;
-    if pairs.len() != 1 {
-        return Ok(None);
-    }
-    let (subject, team_id) = pairs.into_iter().next().unwrap_or_default();
-    if !slack_id(&subject, "UW") || !slack_id(&team_id, "TE") {
-        return Ok(None);
-    }
-    Ok(Some((subject, team_id)))
-}
-
-/// The user-id and team-id formats.
-fn slack_id(value: &str, prefixes: &str) -> bool {
-    let mut characters = value.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    prefixes.contains(first)
-        && value.len() >= 9
-        && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
 // ---------------------------------------------------------------------------
 // Sandbox permissions
 // ---------------------------------------------------------------------------
@@ -3727,6 +3776,7 @@ pub struct SandboxPrincipal {
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub kind: String,
+    pub slack_team_id: Option<String>,
     pub sandbox_repo_cache: String,
     pub sandbox_observability_enabled: bool,
     pub sandbox_sessions_read_enabled: bool,
@@ -3786,10 +3836,17 @@ pub async fn sandbox_permissions(
     principal_id: i64,
 ) -> Result<Option<SandboxPermissions>> {
     let Some(principal) = sqlx::query_as(
-        "SELECT id, foreign_id, name, kind, sandbox_repo_cache, \
-                sandbox_observability_enabled, sandbox_sessions_read_enabled, \
-                sandbox_workflows_read_enabled, sandbox_workflows_write_enabled \
-         FROM principals WHERE id = $1",
+        "SELECT p.id, p.foreign_id, p.name, p.kind, \
+                COALESCE( \
+                    NULLIF(btrim(p.slack_team_id), ''), \
+                    (SELECT NULLIF(btrim(ui.team_id), '') FROM user_identities ui \
+                     WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack' \
+                     ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1) \
+                ) AS slack_team_id, \
+                p.sandbox_repo_cache, \
+                p.sandbox_observability_enabled, p.sandbox_sessions_read_enabled, \
+                p.sandbox_workflows_read_enabled, p.sandbox_workflows_write_enabled \
+         FROM principals p WHERE p.id = $1",
     )
     .bind(principal_id)
     .fetch_optional(pool)
@@ -4025,6 +4082,7 @@ mod tests {
             prompt: "Summarize the channel".to_owned(),
             delivery_channel: "C0DIFF1234".to_owned(),
             cron_expression: Some("0 9 * * *".to_owned()),
+            run_at: None,
             timezone: Some(DEFAULT_TIMEZONE.to_owned()),
             enabled: true,
             harness: None,
@@ -4032,6 +4090,20 @@ mod tests {
             reasoning: None,
             next_run_at: None,
         }
+    }
+
+    #[test]
+    fn parse_run_at_requires_rfc3339_with_timezone() {
+        let utc = parse_run_at("2026-06-01T16:00:00Z").expect("Z timestamp");
+        let pdt = parse_run_at("2026-06-01T09:00:00-07:00").expect("offset timestamp");
+        assert_eq!(utc, pdt);
+        assert_eq!(
+            one_shot_schedule_label(utc, Some("America/Los_Angeles")),
+            "Once on Jun 1, 2026 at 9:00 AM PDT"
+        );
+        assert_eq!(cron_for("once", None, &[], None), None);
+        assert!(parse_run_at("2026-06-01T09:00:00").is_none());
+        assert!(parse_run_at("tomorrow at 9am").is_none());
     }
 
     #[test]

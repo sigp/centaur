@@ -724,9 +724,13 @@ async fn create_or_get_session(
     let mut bot_model: Option<String> = None;
     let outcome = match api_client {
         Some(Extension(client)) => {
-            if matches!(target, SessionTarget::SlackBot { .. }) {
+            if matches!(
+                target,
+                SessionTarget::SlackBot { .. } | SessionTarget::McpSubagent
+            ) {
                 return Err(ApiError::Forbidden(
-                    "named Slack bot sessions may only be created by Slack ingress".to_owned(),
+                    "named Slack bot and MCP subagent sessions are not accessible to API clients"
+                        .to_owned(),
                 ));
             }
             let bound = match runtime.session(&thread_key).await {
@@ -790,7 +794,7 @@ async fn create_or_get_session(
                             .await?
                     } else {
                         // In a new 1:1 DM with a named Slack bot, bind the
-                        // session to the user's `slack_dm` principal so user
+                        // session to the user's `user` principal so user
                         // permissions come first and the bot's principal layers
                         // underneath at turn time. Fall back to the bot's own
                         // principal when preapproved-only admission rejects an
@@ -858,8 +862,16 @@ async fn create_or_get_session(
     };
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
+    let brain_has_history = if request.include_brain_history
+        && outcome.session.harness_type == centaur_session_core::HarnessType::Nanocode
+    {
+        runtime.brain_thread_status(&thread_key).await?.has_history
+    } else {
+        None
+    };
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
+        brain_has_history,
         harness_switched: outcome.harness_switched,
         unavailable_requested_persona_id: outcome.unavailable_requested_persona_id,
         persona_model,
@@ -1093,6 +1105,7 @@ async fn get_active_slack_bots(
 enum SessionTarget<'a> {
     Default,
     SlackBot { slug: &'a str },
+    McpSubagent,
 }
 
 struct AdmittedBotCaller {
@@ -1108,6 +1121,9 @@ impl AdmittedBotCaller {
 
 impl<'a> SessionTarget<'a> {
     fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+        if thread_key.as_str().starts_with("mcp-subagent:") {
+            return Self::McpSubagent;
+        }
         match thread_key.slack_bot_slug() {
             Some(slug) => Self::SlackBot { slug },
             None => Self::Default,
@@ -1115,15 +1131,21 @@ impl<'a> SessionTarget<'a> {
     }
 
     fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::SlackBot { .. } = *self else {
-            return Ok(());
-        };
-        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
-            return Err(ApiError::Forbidden(
-                "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
-            ));
+        match *self {
+            Self::Default => Ok(()),
+            Self::McpSubagent => Err(ApiError::Forbidden(
+                "MCP subagent sessions may only be accessed via /api/v1/sandbox/subagents"
+                    .to_owned(),
+            )),
+            Self::SlackBot { .. } => {
+                if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+                    return Err(ApiError::Forbidden(
+                        "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     async fn admit(
@@ -1133,21 +1155,27 @@ impl<'a> SessionTarget<'a> {
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
     ) -> Result<Option<AdmittedBotCaller>, ApiError> {
-        let Self::SlackBot { slug } = *self else {
-            return Ok(None);
-        };
-        self.admit_ingress_only(caller)?;
-        let admitted = admit_slack_bot(state, slug, thread_key, metadata).await?;
-        Ok(Some(admitted))
+        match *self {
+            Self::Default => Ok(None),
+            Self::McpSubagent => {
+                self.admit_ingress_only(caller)?;
+                Ok(None)
+            }
+            Self::SlackBot { slug } => {
+                self.admit_ingress_only(caller)?;
+                let admitted = admit_slack_bot(state, slug, thread_key, metadata).await?;
+                Ok(Some(admitted))
+            }
+        }
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
-        let Self::SlackBot { .. } = *self else {
-            return Ok(());
-        };
-        if matches!(caller.class(), CallerClass::ApiClient) {
+        if matches!(self, Self::SlackBot { .. } | Self::McpSubagent)
+            && matches!(caller.class(), CallerClass::ApiClient)
+        {
             return Err(ApiError::Forbidden(
-                "named Slack bot sessions are not accessible to API clients".to_owned(),
+                "named Slack bot and MCP subagent sessions are not accessible to API clients"
+                    .to_owned(),
             ));
         }
         Ok(())
@@ -1232,10 +1260,12 @@ fn sanitize_execute_metadata(
 
 async fn interrupt_session_execution(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<InterruptSessionExecutionRequest>,
 ) -> Result<Json<InterruptSessionExecutionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     let reason = request
         .reason
         .as_deref()
