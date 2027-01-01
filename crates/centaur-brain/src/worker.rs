@@ -162,11 +162,12 @@ pub enum Command {
     },
 }
 
-/// The turns a thread has not finished, from its durable log.
-#[derive(Debug)]
+/// Unfinished turns and whether the brain has context for the next one.
+#[derive(Debug, Default, serde::Serialize)]
 pub struct ThreadStatus {
     pub running: Option<String>,
     pub queued: Vec<String>,
+    pub has_history: bool,
 }
 
 #[derive(Debug)]
@@ -461,11 +462,8 @@ impl Brain {
             }
             Command::Status { thread, reply } => {
                 let outcome = match self.thread(&thread, Open::Existing).await {
-                    Ok(Some(thread)) => thread.status().await,
-                    Ok(None) => Ok(ThreadStatus {
-                        running: None,
-                        queued: Vec::new(),
-                    }),
+                    Ok(Some(thread)) => thread.status(&self.storage.gates).await,
+                    Ok(None) => Ok(ThreadStatus::default()),
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = reply.send(outcome);
@@ -1027,16 +1025,23 @@ impl Thread {
             .map(|record| record.request_id))
     }
 
-    async fn status(&self) -> Result<ThreadStatus, String> {
+    async fn status(&self, gates: &SharedGates) -> Result<ThreadStatus, String> {
         let pending = self
             .inbox
             .log()
             .pending()
             .await
             .map_err(|error| error.to_string())?;
+        // A session ID, prompt pin or cutover event can outlive the actual
+        // conversation. A pending turn already carries its own context.
         let mut status = ThreadStatus {
-            running: None,
-            queued: Vec::new(),
+            has_history: !pending.is_empty()
+                || gates
+                    .tip(&GateSession::new(&self.session_id))
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_some(),
+            ..ThreadStatus::default()
         };
         for record in pending {
             match record.state {

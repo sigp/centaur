@@ -349,11 +349,7 @@ async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -
         Err(response) => return *response,
     };
     match ask(&state, |reply| Command::Status { thread, reply }).await {
-        Some(Ok(status)) => Json(json!({
-            "running": status.running,
-            "queued": status.queued,
-        }))
-        .into_response(),
+        Some(Ok(status)) => Json(status).into_response(),
         Some(Err(message)) => error(StatusCode::INTERNAL_SERVER_ERROR, &message),
         None => unavailable(),
     }
@@ -1231,7 +1227,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             status.json::<Value>().await.unwrap(),
-            json!({"running": null, "queued": []})
+            json!({"running": null, "queued": [], "has_history": false})
         );
         let follower = tokio::spawn({
             let client = brain.client.clone();
@@ -1276,6 +1272,21 @@ mod tests {
             assert!(tools < custom, "the custom prompt comes last");
             assert!(!text.contains("poet"), "{text}");
         }
+
+        let status: Value = brain
+            .client
+            .get(format!("{}/v1/threads/{thread}", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            json!({"running": null, "queued": [], "has_history": true})
+        );
 
         let other = "slack:T:C:other";
         let (status, body) = brain
@@ -1346,7 +1357,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             status.json::<Value>().await.unwrap(),
-            json!({"running": null, "queued": []})
+            json!({"running": null, "queued": [], "has_history": false})
         );
         let interrupt = brain
             .client

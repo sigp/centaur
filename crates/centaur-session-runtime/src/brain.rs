@@ -444,6 +444,9 @@ pub struct ThreadStatus {
     pub running: Option<String>,
     #[serde(default)]
     pub queued: Vec<String>,
+    /// Absent when talking to a brain without history reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_history: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -623,6 +626,7 @@ mod tests {
         brain.set_thread_status(json!({
             "running": "exe_running",
             "queued": ["exe_queued_a", "exe_queued_b"],
+            "has_history": true,
         }));
         let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
@@ -632,6 +636,7 @@ mod tests {
             ThreadStatus {
                 running: Some("exe_running".to_owned()),
                 queued: vec!["exe_queued_a".to_owned(), "exe_queued_b".to_owned()],
+                has_history: Some(true),
             }
         );
 

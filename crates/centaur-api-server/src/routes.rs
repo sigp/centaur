@@ -862,8 +862,16 @@ async fn create_or_get_session(
     };
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
+    let brain_has_history = if request.include_brain_history
+        && outcome.session.harness_type == centaur_session_core::HarnessType::Nanocode
+    {
+        runtime.brain_thread_status(&thread_key).await?.has_history
+    } else {
+        None
+    };
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
+        brain_has_history,
         harness_switched: outcome.harness_switched,
         unavailable_requested_persona_id: outcome.unavailable_requested_persona_id,
         persona_model,

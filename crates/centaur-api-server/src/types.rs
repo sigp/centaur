@@ -31,6 +31,9 @@ pub struct CreateSessionRequest {
     /// as. It must be attached to the client; omitted, the client's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Ask the brain whether this nanocode session still has conversation history.
+    #[serde(default)]
+    pub include_brain_history: bool,
     /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
     /// when the session is created. Only supported for `nanocode` sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +61,9 @@ pub struct CreateSessionResponse {
     /// runs on it; requested models and providers are ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persona_model: Option<String>,
+    /// Absent unless requested and supported by the current brain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brain_has_history: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]

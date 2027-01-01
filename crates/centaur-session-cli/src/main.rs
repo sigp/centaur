@@ -133,6 +133,7 @@ async fn main() -> Result<()> {
                 })),
                 on_harness_conflict: None,
                 principal: None,
+                include_brain_history: false,
                 as_of: None,
             },
         )
