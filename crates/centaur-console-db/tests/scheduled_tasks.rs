@@ -1243,6 +1243,39 @@ async fn mattermost_dm_public_private_and_channel_tasks() {
     assert_eq!(dm_input["principal"], json!(oid("prn", principal_id)));
     assert!(dm_input.get("slack_user_id").is_none());
 
+    let run_at = Utc::now() + chrono::Duration::hours(1);
+    let reminder = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            run_at: Some(Some(run_at.to_rfc3339())),
+            ..draft("One-time DM", &mm_dm)
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .expect("one-time Mattermost DM should save");
+    let once = Starter::ok();
+    for offset in [1, 60] {
+        scheduled_tasks::run_due(
+            &fixture.pool,
+            run_at + chrono::Duration::seconds(offset),
+            once.start(),
+        )
+        .await
+        .unwrap();
+    }
+    let requests = once.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].input["scheduled_task_id"],
+        json!(oid("tsk", reminder.id))
+    );
+    assert_eq!(requests[0].input["delivery_platform"], "mattermost");
+    assert_eq!(requests[0].input["channel"], mm_dm);
+    assert_eq!(requests[0].input["principal"], oid("prn", principal_id));
+
     // Removing the author from the private channel prevents future runs.
     sqlx::query("UPDATE mattermost_bot_channels SET member_emails = '{}' WHERE channel_id = $1")
         .bind(&mm_priv)
